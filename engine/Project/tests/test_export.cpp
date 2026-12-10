@@ -305,6 +305,37 @@ void TestExportParamRanges() {
 	Check(s.find("kParamSteps[] = { 10 }") != std::string::npos, "ranges steps emitted");
 	Check(s.find("kParamUnits[] = { \"Hz\" }") != std::string::npos,
 		  "ranges units emitted");
+
+	// Untouched 0-100 knob (decomposer default): first parameter keeps the
+	// template unity-gain default as a REAL value of 1.0.
+	Path dir2 = File::TempDirectory().Value().Child("ae_export_default100_test");
+	File::RemoveAll(dir2);
+	ExportRequest req2 = MakeRequest(dir2);
+	AeuTree t2;
+	t2.root.kind = AeuNodeKind::Panel;
+	t2.root.w = 320.0f;
+	t2.root.h = 240.0f;
+	AeuNode knob2;
+	knob2.kind = AeuNodeKind::Knob;
+	knob2.text = "Gain";
+	knob2.parameterIndex = 0;
+	knob2.minValue = 0.0f;
+	knob2.maxValue = 100.0f;
+	t2.root.children.push_back(knob2);
+	req2.aeu = t2;
+	auto r2 = ExportBundle::Export(req2);
+	Check(r2.HasValue(), "default100 export ok");
+	if (r2) {
+		auto src2 = File::ReadAllText(r2.Value().pluginSourceFile);
+		Check(src2.HasValue(), "default100 source readable");
+		if (src2) {
+			const std::string& s2 = src2.Value().Std();
+			Check(s2.find("kParamMaxs[] = { 100 }") != std::string::npos,
+				  "default100 max emitted");
+			Check(s2.find("kParamDefaults[] = { 1 }") != std::string::npos,
+				  "default100 unity-gain real default");
+		}
+	}
 }
 
 void TestValidationGate() {

@@ -77,6 +77,8 @@ void TestDecomposeGrid() {
 		const AeuNode& first = r.Value().root.children[0];
 		Check(first.kind == AeuNodeKind::Knob, "knob kind");
 		Check(first.parameterIndex == 0, "first binds param 0");
+		Check(first.minValue == 0.0f && first.maxValue == 100.0f,
+			  "knob defaults to 0-100 range");
 		const AeuNode& last = r.Value().root.children[8];
 		Check(last.parameterIndex == 8, "last binds param 8");
 		// All nodes within the image bounds.

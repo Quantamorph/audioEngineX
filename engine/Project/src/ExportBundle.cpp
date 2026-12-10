@@ -171,7 +171,7 @@ std::vector<std::string> SplitTrim(const std::string& in, char sep) {
 
 // Parameter info collected from knobs/sliders in tree order (mirrors
 // CountParameters). Unlabeled widgets get a generated "Parameter N" name.
-// The first parameter keeps the template's unity-gain default (normalized
+// The first parameter keeps the template's unity-gain default (real-world
 // 1.0) unless the design set an explicit default.
 struct ParamInfo {
 	std::string name;
@@ -191,8 +191,12 @@ void CollectParamInfos(const AeuNode& n, std::vector<ParamInfo>& out) {
 		info.minValue = n.minValue;
 		info.maxValue = n.maxValue;
 		info.defaultNorm = n.defaultValue;
-		if (out.empty() && info.defaultNorm == 0.5)
-			info.defaultNorm = 1.0; // template unity-gain first parameter
+		if (out.empty() && info.defaultNorm == 0.5) {
+			// Template unity-gain first parameter: real-world default 1.0.
+			const double span = info.maxValue - info.minValue;
+			double norm = span > 0.0 ? (1.0 - info.minValue) / span : 0.0;
+			info.defaultNorm = norm < 0.0 ? 0.0 : (norm > 1.0 ? 1.0 : norm);
+		}
 		info.step = n.stepValue;
 		info.unit = n.unit.Std();
 		out.push_back(std::move(info));

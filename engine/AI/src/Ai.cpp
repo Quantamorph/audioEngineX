@@ -43,6 +43,8 @@ Result<AeuTree> DefaultHeuristicDecomposer::Decompose(const gfx::Image& image,
 			node.w = cellW - pad * 2.0f;
 			node.h = cellH - pad * 2.0f;
 			node.parameterIndex = produced; // each node binds its own param slot
+			node.minValue = 0.0f;
+			node.maxValue = 100.0f; // default 0-100 range (percent-style)
 			tree.root.children.push_back(std::move(node));
 			++produced;
 		}
