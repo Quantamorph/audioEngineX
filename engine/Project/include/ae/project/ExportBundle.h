@@ -1,0 +1,67 @@
+#pragma once
+
+// audioEngine Project - export bundle generation (M10.2).
+//
+// Turns an approved design (a Project + its generated AEUIS) into an on-disk
+// export bundle: the project file, a generated CMake build skeleton, the
+// ae_add_plugin CMake helper, plugin source templates (CLAP + VST3 + AAX), an asset
+// manifest, CMake presets, and VS Code workspace recommendations
+// (.vscode/extensions.json + settings.json). This is the bridge from the AI/Designer
+// flow (§14.10) to the build/export stage: the user keeps a variation, and the
+// platform emits a ready-to-build project skeleton for the target formats.
+//
+// Export is the gate before packaging: it runs plugin::ValidateExport (M6.3) on
+// the description and sanity-checks the AEUIS, failing with a readable reason
+// instead of emitting a broken bundle. Pure data in, files out; UI/setup-thread
+// only, NOT real-time safe (uses ae::File). No SDK dependency - the real
+// format wrappers (VST3/AU/AAX/CLAP) are added by the generated build, not here.
+
+#include <ae/core/Path.h>
+#include <ae/core/Result.h>
+#include <ae/core/String.h>
+#include <ae/core/Types.h>
+#include <ae/project/AeuIS.h>
+#include <ae/project/Project.h>
+
+namespace ae {
+
+// Input to an export: the project identity/config plus the generated UI.
+struct ExportRequest {
+	Project project;
+	AeuTree aeu;
+	Path outputDir; // directory to write the bundle into (created if missing)
+	// Optional: directory containing the vendored CLAP headers (clap/clap.h)
+	// and the SDK layout (../../cmake/AEPlugin.cmake relative to it). When
+	// set, the headers are copied into the bundle (third_party/clap/include)
+	// and the real AEPlugin.cmake is copied to cmake/AEPlugin.cmake so the
+	// bundle builds standalone. Empty = skip both (placeholder written).
+	Path clapIncludeDir;
+};
+
+// Summary of what was written (paths relative to outputDir are FileName-only).
+struct ExportManifest {
+	Path outputDir;
+	Path projectFile;   // <name>.aeproj
+	Path cmakeFile;     // CMakeLists.txt
+	Path ideShimFile;   // cmake/AEPlugin.cmake (real ae_add_plugin, copied from SDK)
+	Path assetManifest; // assets/manifest.json
+	Path metadataFile;  // plugin-metadata.json (extended developer metadata)
+	Path vscodeExtensionsFile; // .vscode/extensions.json (recommended extensions)
+	Path vscodeSettingsFile;   // .vscode/settings.json (CMake/C++ workspace settings)
+	Path pluginSourceFile;     // source/PluginEntry.cpp (CLAP + VST3 + AAX template)
+	Path aaxPagesFile;         // source/<name>Pages.xml (AAX page table)
+	Path presetsFile;          // CMakePresets.json (VS 2026 / VS Code presets)
+	Path readmeFile;           // README-BUILD.md (how to build the bundle)
+	Path workspaceFile;        // <name>.code-workspace (VS Code workspace)
+	Path clapIncludeDir;       // third_party/clap/include (empty if not copied)
+	u32 widgetCount = 0;
+};
+
+// Generate an export bundle. Validates first; on success writes the files and
+// returns their paths. On failure writes nothing and returns the first Error.
+class AE_PROJECT_API ExportBundle {
+public:
+	[[nodiscard]] static Result<ExportManifest> Export(const ExportRequest& req);
+};
+
+} // namespace ae

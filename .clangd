@@ -1,0 +1,9 @@
+# IntelliSense / clangd configuration for audioEngine.
+#
+# The real build is CMake + Ninja; the compile database it generates contains
+# every include path and define (Qt, engine headers, MSVC flags). Pointing the
+# language server at that database fixes false "cannot open source file
+# 'QFontMetrics'/'QString'" and "identifier is undefined" errors in the IDE
+# without touching the actual build.
+CompileFlags:
+  CompilationDatabase: build/windows-x64-qt

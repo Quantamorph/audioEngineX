@@ -1,0 +1,514 @@
+# AEPlugin.cmake - audioEngine plugin packaging helpers.
+#
+# ae_add_plugin(<target> [FORMATS vst3 clap ...] [PLUGIN_NAME <name>]
+#               [VENDOR <vendor>] [BUNDLE_ID <id>] [UNIQUE_ID <id>])
+#
+# Registers a plugin target, computes its per-format bundle layouts for the
+# current platform, and writes:
+#   <build>/bundles/<name>.<fmt>/bundle.manifest   (per format, POST_BUILD)
+#   <build>/bundles/build-manifest.json            (configure time, all formats)
+#
+# Two modes: packaging mode (no SOURCES, target must already exist) writes
+# bundle skeletons + manifests. Binary mode (SOURCES <files>...) creates real
+# per-format targets: a CLAP module (<name>.clap, headers vendored with the
+# SDK) and, when AE_VST3_SDK_DIR points at a VST3 SDK checkout, a real .vst3
+# bundle via the SDK's smtg_add_vst3plugin. Without the VST3 SDK the .vst3
+# target is skipped with a warning; CLAP still builds. Likewise, when
+# AE_AAX_SDK_DIR points at an AAX SDK checkout, a real .aaxplugin bundle
+# is built (AAXLibrary compiled from the SDK sources); without it the
+# .aaxplugin target is skipped with a warning. On macOS, AE_AU_SDK_DIR
+# pointing at an AudioUnitSDK checkout likewise enables a real AUv2
+# .component bundle; elsewhere AU is skipped.
+#
+# The pure helpers below (ae_plugin_bundle_name / ae_plugin_format_buildable /
+# ae_plugin_build_manifest) have no target dependency and are unit-tested in
+# script mode (tests/cmake/test_aeplugin.cmake).
+
+include_guard(GLOBAL)
+
+# Optional override for the CLAP headers location (directory containing
+# clap/clap.h). By default the vendored copy next to this file is used.
+set(AE_CLAP_INCLUDE_DIR "" CACHE PATH "Path to CLAP headers (dir containing clap/clap.h)")
+
+# Optional AAX SDK root (directory containing Interfaces/AAX.h). When set,
+# ae_add_plugin builds a real .aaxplugin bundle (AAXLibrary is compiled
+# from the SDK sources).
+set(AE_AAX_SDK_DIR "" CACHE PATH "Path to AAX SDK root (dir containing Interfaces/AAX.h)")
+
+# Optional AudioUnitSDK root (macOS). When set (and building on macOS),
+# ae_add_plugin builds a real AUv2 .component bundle from the AUBase
+# sources in the SDK.
+set(AE_AU_SDK_DIR "" CACHE PATH "Path to AudioUnitSDK root (AUBase sources)")
+
+# ae_plugin_bundle_name(<fmt> <plugin_name> <out_var>)
+# Sets <out_var> to the bundle file name for a format, e.g. "Gain.vst3".
+function(ae_plugin_bundle_name fmt plugin_name out_var)
+	string(TOLOWER "${fmt}" f)
+	if(f STREQUAL "vst3")
+		set(n "${plugin_name}.vst3")
+	elseif(f STREQUAL "clap")
+		set(n "${plugin_name}.clap")
+	elseif(f STREQUAL "au")
+		set(n "${plugin_name}.component")
+	elseif(f STREQUAL "aax")
+		set(n "${plugin_name}.aaxplugin")
+	elseif(f STREQUAL "standalone")
+		set(n "${plugin_name}")
+	else()
+		set(n "${plugin_name}.${f}")
+	endif()
+	set(${out_var} "${n}" PARENT_SCOPE)
+endfunction()
+
+# ae_plugin_format_buildable(<fmt> <out_var>)
+# Sets <out_var> to ON when a real binary can be produced for the format in
+# this build. VST3 and AAX have wired SDK seams; AU additionally requires
+# macOS (APPLE). The rest are skeleton-only.
+function(ae_plugin_format_buildable fmt out_var)
+	string(TOLOWER "${fmt}" f)
+	if((f STREQUAL "vst3" AND AE_VST3_SDK_DIR) OR (f STREQUAL "aax" AND AE_AAX_SDK_DIR) OR (f STREQUAL "au" AND AE_AU_SDK_DIR AND APPLE))
+		set(b ON)
+	else()
+		set(b OFF)
+	endif()
+	set(${out_var} "${b}" PARENT_SCOPE)
+endfunction()
+
+# ae_plugin_build_manifest(<plugin_name> <target> <formats_list> <out_var>)
+# Builds the build-manifest.json text (pure). <formats_list> is a CMake list.
+# Optional metadata (vendor/bundleId/uniqueId) is read from the AE_* cache vars
+# set by the enclosing ae_add_plugin call, when present.
+function(ae_plugin_build_manifest plugin_name target formats out_var)
+	# Optional 5th arg: TRUE when ae_add_plugin was given SOURCES (real
+	# per-format targets are created; CLAP is then buildable).
+	set(sources_given FALSE)
+	if(ARGC GREATER 4)
+		set(sources_given "${ARGV4}")
+	endif()
+	if(AE_VST3_SDK_DIR)
+		set(sdk_json "true")
+	else()
+		set(sdk_json "false")
+	endif()
+	if(AE_AAX_SDK_DIR)
+		set(aax_sdk_json "true")
+	else()
+		set(aax_sdk_json "false")
+	endif()
+	if(AE_AU_SDK_DIR AND APPLE)
+		set(au_sdk_json "true")
+	else()
+		set(au_sdk_json "false")
+	endif()
+
+	set(items "")
+	foreach(f IN LISTS formats)
+		ae_plugin_bundle_name("${f}" "${plugin_name}" bn)
+		ae_plugin_format_buildable("${f}" buildable)
+		string(TOLOWER "${f}" f_l)
+		if(sources_given AND f_l STREQUAL "clap")
+			set(buildable ON)
+		endif()
+		if(buildable)
+			set(buildable_json "true")
+		else()
+			set(buildable_json "false")
+		endif()
+		string(APPEND items
+			"    {\"format\": \"${f}\", \"bundle\": \"${bn}\", \"buildable\": ${buildable_json}},\n")
+	endforeach()
+	# Trim the trailing comma+newline from the last item.
+	string(REGEX REPLACE ",\n$" "\n" items "${items}")
+
+	set(json
+"{\n")
+	string(APPEND json
+"  \"plugin\": \"${plugin_name}\",\n")
+	string(APPEND json
+"  \"target\": \"${target}\",\n")
+	string(APPEND json
+"  \"vendor\": \"${AE_VENDOR}\",\n")
+	string(APPEND json
+"  \"bundleId\": \"${AE_BUNDLE_ID}\",\n")
+	string(APPEND json
+"  \"uniqueId\": \"${AE_UNIQUE_ID}\",\n")
+	string(APPEND json
+"  \"vst3Sdk\": ${sdk_json},\n")
+	string(APPEND json
+"  \"aaxSdk\": ${aax_sdk_json},\n")
+	string(APPEND json
+"  \"auSdk\": ${au_sdk_json},\n")
+	string(APPEND json
+"  \"formats\": [\n")
+	string(APPEND json "${items}")
+	string(APPEND json
+"  ]\n")
+	string(APPEND json
+"}\n")
+
+	set(${out_var} "${json}" PARENT_SCOPE)
+endfunction()
+
+# ae_plugin_add_format_targets(<target> <formats_list> <bundle_root>)
+# Binary mode: creates the real per-format library targets from AE_SOURCES
+# (read from the enclosing ae_add_plugin call). CLAP always builds (vendored
+# headers); VST3 builds when AE_VST3_SDK_DIR is configured; AAX builds when
+# AE_AAX_SDK_DIR is configured; AU builds on macOS when AE_AU_SDK_DIR is
+# configured.
+function(ae_plugin_add_format_targets target formats bundle_root)
+	foreach(fmt IN LISTS formats)
+		string(TOLOWER "${fmt}" fmt_l)
+		if(fmt_l STREQUAL "clap")
+			# Locate CLAP headers: explicit override, bundle-local copy, then
+			# SDK-relative layouts (repo tree and installed SDK).
+			set(_clap_inc "")
+			foreach(_cand
+					"${AE_CLAP_INCLUDE_DIR}"
+					"${CMAKE_CURRENT_LIST_DIR}/third_party/clap/include"
+					"${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../third_party/clap/include"
+					"${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../include")
+				if(_cand AND EXISTS "${_cand}/clap/clap.h")
+					set(_clap_inc "${_cand}")
+					break()
+				endif()
+			endforeach()
+			if(NOT _clap_inc)
+				message(FATAL_ERROR
+					"ae_add_plugin: CLAP headers not found. Copy them to "
+					"<bundle>/third_party/clap/include or set AE_CLAP_INCLUDE_DIR "
+					"to the directory containing clap/clap.h.")
+			endif()
+			add_library(${target}_clap MODULE ${AE_SOURCES})
+			target_include_directories(${target}_clap PRIVATE "${_clap_inc}")
+			target_compile_definitions(${target}_clap PRIVATE AE_FORMAT_CLAP)
+			target_compile_features(${target}_clap PRIVATE cxx_std_17)
+			if(APPLE)
+				set(_clap_out "${bundle_root}/${AE_PLUGIN_NAME}.clap/Contents/MacOS")
+			else()
+				set(_clap_out "${bundle_root}")
+			endif()
+			set_target_properties(${target}_clap PROPERTIES
+				OUTPUT_NAME "${AE_PLUGIN_NAME}"
+				PREFIX ""
+				SUFFIX ".clap"
+				LIBRARY_OUTPUT_DIRECTORY "${_clap_out}"
+				RUNTIME_OUTPUT_DIRECTORY "${_clap_out}")
+			message(STATUS "ae_add_plugin: CLAP target ${target}_clap -> ${_clap_out}/${AE_PLUGIN_NAME}.clap")
+		elseif(fmt_l STREQUAL "vst3")
+			if(NOT AE_VST3_SDK_DIR)
+				message(WARNING "ae_add_plugin: VST3 SDK not configured (set AE_VST3_SDK_DIR to the VST3 SDK root) - skipping .vst3 target for ${AE_PLUGIN_NAME}")
+			else()
+				if(NOT TARGET sdk)
+					set(SMTG_ENABLE_VSTGUI_SUPPORT OFF CACHE BOOL "" FORCE)
+					set(SMTG_ENABLE_VST3_PLUGIN_EXAMPLES OFF CACHE BOOL "" FORCE)
+					set(SMTG_ENABLE_VST3_HOSTING_EXAMPLES OFF CACHE BOOL "" FORCE)
+					set(SMTG_RUN_VST_VALIDATOR OFF CACHE BOOL "" FORCE)
+					if(NOT DEFINED SMTG_CREATE_BUNDLE_FOR_WINDOWS)
+						set(SMTG_CREATE_BUNDLE_FOR_WINDOWS ON CACHE BOOL "" FORCE)
+					endif()
+					add_subdirectory("${AE_VST3_SDK_DIR}" "${CMAKE_BINARY_DIR}/vst3sdk" EXCLUDE_FROM_ALL)
+				endif()
+				smtg_add_vst3plugin(${target}_vst3 PACKAGE_NAME "${AE_PLUGIN_NAME}" SOURCES_LIST ${AE_SOURCES})
+				target_link_libraries(${target}_vst3 PRIVATE sdk)
+				# SingleComponentEffect (used by the export template) is not
+				# part of the sdk lib; add its implementation, like the
+				# SDK's again_simple example does.
+				if(EXISTS "${AE_VST3_SDK_DIR}/public.sdk/source/vst/vstsinglecomponenteffect.cpp")
+					target_sources(${target}_vst3 PRIVATE
+						"${AE_VST3_SDK_DIR}/public.sdk/source/vst/vstsinglecomponenteffect.cpp")
+				endif()
+				# The SDK sets LIBRARY_OUTPUT_DIRECTORY_<CONFIG> by iterating
+				# CMAKE_CONFIGURATION_TYPES, which is empty for single-config
+				# generators (Ninja): the .vst3 DLL then lands outside the
+				# bundle and moduleinfotool cannot load it. Set it for the
+				# active build type, mirroring the SDK's per-config path.
+				if(WIN32 AND NOT CMAKE_CONFIGURATION_TYPES AND CMAKE_BUILD_TYPE)
+					get_target_property(_ae_bin_dir ${target}_vst3 SMTG_PLUGIN_BINARY_DIR)
+					get_target_property(_ae_pkg_name ${target}_vst3 SMTG_PLUGIN_PACKAGE_NAME)
+					get_target_property(_ae_win_arch ${target}_vst3 SMTG_WIN_ARCHITECTURE_NAME)
+					if(_ae_bin_dir AND _ae_pkg_name AND _ae_win_arch)
+						string(TOUPPER "${CMAKE_BUILD_TYPE}" _ae_cfg_upper)
+						set_target_properties(${target}_vst3 PROPERTIES
+							LIBRARY_OUTPUT_DIRECTORY_${_ae_cfg_upper}
+								"${_ae_bin_dir}/${CMAKE_BUILD_TYPE}/${_ae_pkg_name}/Contents/${_ae_win_arch}")
+					endif()
+				endif()
+				target_compile_definitions(${target}_vst3 PRIVATE AE_FORMAT_VST3)
+				target_compile_features(${target}_vst3 PRIVATE cxx_std_17)
+				get_target_property(_pkg_path ${target}_vst3 SMTG_PLUGIN_PACKAGE_PATH)
+				if(_pkg_path)
+					add_custom_command(TARGET ${target}_vst3 POST_BUILD
+						COMMAND ${CMAKE_COMMAND} -E copy_directory "${_pkg_path}" "${bundle_root}/${AE_PLUGIN_NAME}.vst3"
+						COMMENT "Copying VST3 bundle for ${AE_PLUGIN_NAME} -> ${bundle_root}/${AE_PLUGIN_NAME}.vst3"
+						VERBATIM)
+				endif()
+			endif()
+		elseif(fmt_l STREQUAL "aax")
+			if(NOT AE_AAX_SDK_DIR)
+				message(WARNING "ae_add_plugin: AAX SDK not configured (set AE_AAX_SDK_DIR to the AAX SDK root) - skipping .aaxplugin target for ${AE_PLUGIN_NAME}")
+			elseif(NOT EXISTS "${AE_AAX_SDK_DIR}/Interfaces/AAX.h")
+				message(WARNING "ae_add_plugin: AE_AAX_SDK_DIR '${AE_AAX_SDK_DIR}' does not contain Interfaces/AAX.h - skipping .aaxplugin target for ${AE_PLUGIN_NAME}")
+			else()
+				# AAXLibrary ships as sources in the SDK (no prebuilt .lib);
+				# build it once as a static library from the SDK sources.
+				if(NOT TARGET ae_aaxlibrary)
+					file(GLOB _aax_lib_srcs
+						"${AE_AAX_SDK_DIR}/Libs/AAXLibrary/source/*.cpp"
+						"${AE_AAX_SDK_DIR}/Interfaces/ACF/CACFClassFactory.cpp")
+					if(APPLE)
+						file(GLOB _aax_lib_srcs_mm
+							"${AE_AAX_SDK_DIR}/Libs/AAXLibrary/source/*.mm")
+						list(APPEND _aax_lib_srcs ${_aax_lib_srcs_mm})
+					endif()
+					add_library(ae_aaxlibrary STATIC ${_aax_lib_srcs})
+					target_include_directories(ae_aaxlibrary PUBLIC
+						"${AE_AAX_SDK_DIR}/Interfaces"
+						"${AE_AAX_SDK_DIR}/Interfaces/ACF"
+						"${AE_AAX_SDK_DIR}/Libs/AAXLibrary/include")
+					target_compile_definitions(ae_aaxlibrary PRIVATE
+						I18N_LIB PLUGIN_SDK_BUILD AAX_PLUGIN_BUILD
+						_CRT_SECURE_NO_DEPRECATE _SCL_SECURE_NO_DEPRECATE)
+					if(WIN32)
+						target_compile_definitions(ae_aaxlibrary PRIVATE WIN32 _WINDOWS)
+					endif()
+					target_compile_features(ae_aaxlibrary PRIVATE cxx_std_17)
+					if(WIN32)
+						target_link_libraries(ae_aaxlibrary PUBLIC odbc32 odbccp32 psapi)
+					endif()
+					if(APPLE)
+						target_link_libraries(ae_aaxlibrary PUBLIC "-framework Foundation")
+					endif()
+				endif()
+				add_library(${target}_aax MODULE ${AE_SOURCES}
+					"${AE_AAX_SDK_DIR}/Interfaces/AAX_Exports.cpp")
+				target_include_directories(${target}_aax PRIVATE
+					"${AE_AAX_SDK_DIR}/Interfaces"
+					"${AE_AAX_SDK_DIR}/Interfaces/ACF"
+					"${AE_AAX_SDK_DIR}/Libs/AAXLibrary/include")
+				target_compile_definitions(${target}_aax PRIVATE AE_FORMAT_AAX
+					_CRT_SECURE_NO_DEPRECATE _SCL_SECURE_NO_DEPRECATE)
+				if(WIN32)
+					target_compile_definitions(${target}_aax PRIVATE WIN32 _WINDOWS WINDOWS_VERSION)
+				endif()
+				target_link_libraries(${target}_aax PRIVATE ae_aaxlibrary)
+				target_compile_features(${target}_aax PRIVATE cxx_std_17)
+				if(APPLE)
+					set(_aax_platform_dir "MacOS")
+				else()
+					set(_aax_platform_dir "x64")
+				endif()
+				set(_aax_out "${bundle_root}/${AE_PLUGIN_NAME}.aaxplugin/Contents/${_aax_platform_dir}")
+				set_target_properties(${target}_aax PROPERTIES
+					OUTPUT_NAME "${AE_PLUGIN_NAME}"
+					PREFIX ""
+					SUFFIX ".aaxplugin")
+				# Multi-config generators append the configuration name to
+				# LIBRARY_OUTPUT_DIRECTORY; pin every config to the bundle
+				# layout Pro Tools expects (Contents/<platform>/).
+				if(CMAKE_CONFIGURATION_TYPES)
+					foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES)
+						string(TOUPPER "${_cfg}" _cfg_upper)
+						set_target_properties(${target}_aax PROPERTIES
+							LIBRARY_OUTPUT_DIRECTORY_${_cfg_upper} "${_aax_out}"
+							RUNTIME_OUTPUT_DIRECTORY_${_cfg_upper} "${_aax_out}")
+					endforeach()
+				else()
+					set_target_properties(${target}_aax PROPERTIES
+						LIBRARY_OUTPUT_DIRECTORY "${_aax_out}"
+						RUNTIME_OUTPUT_DIRECTORY "${_aax_out}")
+				endif()
+				# Bundle resources: page table next to the first source,
+				# plus the SDK's PlugIn.ico at the bundle root.
+				set(_aax_resources "${bundle_root}/${AE_PLUGIN_NAME}.aaxplugin/Contents/Resources")
+				add_custom_command(TARGET ${target}_aax POST_BUILD
+					COMMAND ${CMAKE_COMMAND} -E make_directory "${_aax_resources}"
+					COMMENT "Packaging AAX bundle for ${AE_PLUGIN_NAME} -> ${bundle_root}/${AE_PLUGIN_NAME}.aaxplugin"
+					VERBATIM)
+				list(GET AE_SOURCES 0 _aax_first_src)
+				get_filename_component(_aax_src_dir "${_aax_first_src}" DIRECTORY)
+				if(_aax_src_dir AND NOT IS_ABSOLUTE "${_aax_src_dir}")
+					set(_aax_src_dir "${CMAKE_CURRENT_SOURCE_DIR}/${_aax_src_dir}")
+				endif()
+				if(_aax_src_dir AND EXISTS "${_aax_src_dir}/${AE_PLUGIN_NAME}Pages.xml")
+					add_custom_command(TARGET ${target}_aax POST_BUILD
+						COMMAND ${CMAKE_COMMAND} -E copy_if_different
+							"${_aax_src_dir}/${AE_PLUGIN_NAME}Pages.xml"
+							"${_aax_resources}/${AE_PLUGIN_NAME}Pages.xml"
+						VERBATIM)
+				endif()
+				if(EXISTS "${AE_AAX_SDK_DIR}/Utilities/PlugIn.ico")
+					add_custom_command(TARGET ${target}_aax POST_BUILD
+						COMMAND ${CMAKE_COMMAND} -E copy_if_different
+							"${AE_AAX_SDK_DIR}/Utilities/PlugIn.ico"
+							"${bundle_root}/${AE_PLUGIN_NAME}.aaxplugin/PlugIn.ico"
+						VERBATIM)
+				endif()
+				message(STATUS "ae_add_plugin: AAX target ${target}_aax -> ${_aax_out}/${AE_PLUGIN_NAME}.aaxplugin")
+			endif()
+		elseif(fmt_l STREQUAL "au")
+			if(NOT APPLE)
+				message(STATUS "ae_add_plugin: AU requires macOS - skipping .component target for ${AE_PLUGIN_NAME}")
+			elseif(NOT AE_AU_SDK_DIR)
+				message(WARNING "ae_add_plugin: AudioUnitSDK not configured (set AE_AU_SDK_DIR to the AudioUnitSDK root) - skipping .component target for ${AE_PLUGIN_NAME}")
+			else()
+				# AUBase ships as sources in the AudioUnitSDK; compile the
+				# AUBase implementation files (under the SDK's AUBase folder)
+				# into the plugin module.
+				file(GLOB_RECURSE _au_srcs
+					"${AE_AU_SDK_DIR}/*.cpp"
+					"${AE_AU_SDK_DIR}/*.mm")
+				list(FILTER _au_srcs INCLUDE REGEX "/AUBase/[^/]+\\.(cpp|mm)$")
+				if(NOT _au_srcs)
+					message(WARNING "ae_add_plugin: no AUBase sources found under AE_AU_SDK_DIR '${AE_AU_SDK_DIR}' (expected an AudioUnitSDK checkout) - skipping .component target for ${AE_PLUGIN_NAME}")
+				else()
+					set(_au_inc_dirs "")
+					foreach(_au_hdr IN ITEMS AUBase.h AUEffectBase.h AUInputElement.h AUOutputElement.h AUBuffer.h AUDispatch.h)
+						file(GLOB_RECURSE _au_hdr_found "${AE_AU_SDK_DIR}/${_au_hdr}")
+						foreach(_f IN LISTS _au_hdr_found)
+							get_filename_component(_d "${_f}" DIRECTORY)
+							list(APPEND _au_inc_dirs "${_d}")
+						endforeach()
+					endforeach()
+					if(EXISTS "${AE_AU_SDK_DIR}/CoreAudio/Public")
+						list(APPEND _au_inc_dirs "${AE_AU_SDK_DIR}/CoreAudio/Public")
+					endif()
+					if(_au_inc_dirs)
+						list(REMOVE_DUPLICATES _au_inc_dirs)
+					endif()
+					add_library(${target}_au MODULE ${AE_SOURCES} ${_au_srcs})
+					target_include_directories(${target}_au PRIVATE ${_au_inc_dirs})
+					target_compile_definitions(${target}_au PRIVATE AE_FORMAT_AU)
+					target_compile_features(${target}_au PRIVATE cxx_std_17)
+					target_link_libraries(${target}_au PRIVATE
+						"-framework AudioUnit"
+						"-framework CoreAudio"
+						"-framework CoreFoundation")
+					set(_au_out "${bundle_root}/${AE_PLUGIN_NAME}.component/Contents/MacOS")
+					set_target_properties(${target}_au PROPERTIES
+						OUTPUT_NAME "${AE_PLUGIN_NAME}"
+						PREFIX ""
+						SUFFIX "")
+					# Multi-config generators append the configuration name to
+					# LIBRARY_OUTPUT_DIRECTORY; pin every config to the bundle
+					# layout hosts expect (Contents/MacOS/).
+					if(CMAKE_CONFIGURATION_TYPES)
+						foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES)
+							string(TOUPPER "${_cfg}" _cfg_upper)
+							set_target_properties(${target}_au PROPERTIES
+								LIBRARY_OUTPUT_DIRECTORY_${_cfg_upper} "${_au_out}"
+								RUNTIME_OUTPUT_DIRECTORY_${_cfg_upper} "${_au_out}")
+						endforeach()
+					else()
+						set_target_properties(${target}_au PROPERTIES
+							LIBRARY_OUTPUT_DIRECTORY "${_au_out}"
+							RUNTIME_OUTPUT_DIRECTORY "${_au_out}")
+					endif()
+					# Info.plist (AUv2 component registration) generated from
+					# the Plugin Setup AU fields. factoryFunction must match
+					# AeAUFactory in PluginEntry.cpp. The Designer stores the
+					# AU type as a kAudioUnitType_* token; the plist needs
+					# the FourCC, so map it here (FourCCs pass through).
+					set(_au_type "${AE_AU_MAIN_TYPE}")
+					if(_au_type STREQUAL "kAudioUnitType_Effect")
+						set(_au_type "aufx")
+					elseif(_au_type STREQUAL "kAudioUnitType_MusicEffect")
+						set(_au_type "aumf")
+					elseif(_au_type STREQUAL "kAudioUnitType_MusicDevice")
+						set(_au_type "aumu")
+					elseif(_au_type STREQUAL "kAudioUnitType_Generator")
+						set(_au_type "aupr")
+					elseif(_au_type STREQUAL "kAudioUnitType_FormatConverter")
+						set(_au_type "aufc")
+					elseif(_au_type STREQUAL "kAudioUnitType_MIDIProcessor")
+						set(_au_type "aumi")
+					endif()
+					# Info.plist (AUv2 component registration) generated from
+					# the Plugin Setup AU fields. factoryFunction must match
+					# AeAUFactory in PluginEntry.cpp.
+					file(WRITE "${bundle_root}/${AE_PLUGIN_NAME}.component/Contents/Info.plist"
+"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>CFBundleDevelopmentRegion</key>\n\t<string>en</string>\n\t<key>CFBundleExecutable</key>\n\t<string>${AE_PLUGIN_NAME}</string>\n\t<key>CFBundleIdentifier</key>\n\t<string>${AE_BUNDLE_ID}</string>\n\t<key>CFBundleInfoDictionaryVersion</key>\n\t<string>6.0</string>\n\t<key>CFBundleName</key>\n\t<string>${AE_PLUGIN_NAME}</string>\n\t<key>CFBundlePackageType</key>\n\t<string>BNDL</string>\n\t<key>CFBundleShortVersionString</key>\n\t<string>${AE_VERSION}</string>\n\t<key>CFBundleVersion</key>\n\t<string>${AE_VERSION}</string>\n\t<key>AudioComponents</key>\n\t<array>\n\t\t<dict>\n\t\t\t<key>type</key>\n\t\t\t<string>${_au_type}</string>\n\t\t\t<key>subtype</key>\n\t\t\t<string>${AE_AU_SUBTYPE}</string>\n\t\t\t<key>manufacturer</key>\n\t\t\t<string>${AE_MANUFACTURER_CODE}</string>\n\t\t\t<key>name</key>\n\t\t\t<string>${AE_VENDOR}: ${AE_PLUGIN_NAME}</string>\n\t\t\t<key>factoryFunction</key>\n\t\t\t<string>AeAUFactory</string>\n\t\t\t<key>sandboxSafe</key>\n\t\t\t<true/>\n\t\t\t<key>version</key>\n\t\t\t<string>${AE_VERSION}</string>\n\t\t</dict>\n\t</array>\n</dict>\n</plist>\n")
+					message(STATUS "ae_add_plugin: AU target ${target}_au -> ${_au_out}/${AE_PLUGIN_NAME}")
+				endif()
+			endif()
+		else()
+			message(WARNING "ae_add_plugin: format '${fmt_l}' has no binary target yet (skeleton only) for ${AE_PLUGIN_NAME}")
+		endif()
+	endforeach()
+endfunction()
+
+function(ae_add_plugin target)
+	set(options "")
+	set(oneValueArgs PLUGIN_NAME VENDOR BUNDLE_ID UNIQUE_ID
+		VERSION DESCRIPTION COPYRIGHT WEBSITE EMAIL MANUFACTURER_CODE
+		AU_EXPORT_PREFIX AU_MAIN_TYPE AU_SUBTYPE VST3_CATEGORY AAX_CATEGORY
+		AAX_MANUFACTURER_ID AAX_PRODUCT_ID LV2_URI
+		NUM_INPUTS NUM_OUTPUTS CHANNEL_LAYOUT IS_SYNTH
+		MIDI_INPUT MIDI_OUTPUT MIDI_INPUTS MIDI_OUTPUTS
+		LATENCY_SAMPLES TAIL_SAMPLES CLAP_FEATURES TEAM_ID
+		MIN_MACOS MIN_WINDOWS SUPPORTS_PRESETS)
+	set(multiValueArgs FORMATS SOURCES)
+	cmake_parse_arguments(AE "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+	if(NOT AE_PLUGIN_NAME)
+		set(AE_PLUGIN_NAME ${target})
+	endif()
+	if(NOT AE_FORMATS)
+		set(AE_FORMATS vst3 clap)
+	endif()
+
+	set(_ae_has_sources OFF)
+	if(AE_SOURCES)
+		set(_ae_has_sources ON)
+	endif()
+
+	# Without SOURCES the plugin library target is expected to already exist
+	# and link ae::plugin. With SOURCES, ae_add_plugin creates the real
+	# per-format targets itself and <target> is just a name prefix.
+	if(NOT _ae_has_sources AND NOT TARGET ${target})
+		message(FATAL_ERROR "ae_add_plugin: target '${target}' does not exist")
+	endif()
+
+	set(bundle_root "${CMAKE_BINARY_DIR}/bundles")
+
+	# Write the aggregate build manifest at configure time (Designer/CI read it).
+	ae_plugin_build_manifest("${AE_PLUGIN_NAME}" "${target}" "${AE_FORMATS}" manifest_json ${_ae_has_sources})
+	file(WRITE "${bundle_root}/build-manifest.json" "${manifest_json}")
+
+	if(_ae_has_sources)
+		ae_plugin_add_format_targets(${target} "${AE_FORMATS}" "${bundle_root}")
+		set(AE_PLUGIN_BUNDLE_ROOT "${bundle_root}" PARENT_SCOPE)
+		return()
+	endif()
+
+	foreach(fmt IN LISTS AE_FORMATS)
+		string(TOLOWER "${fmt}" fmt_l)
+		ae_plugin_bundle_name("${fmt_l}" "${AE_PLUGIN_NAME}" bundle_name)
+		ae_plugin_format_buildable("${fmt_l}" buildable)
+		set(out_dir "${bundle_root}/${bundle_name}")
+
+		# Emit the bundle skeleton directory + a metadata manifest. Real binary
+		# placement is added when the corresponding SDK is available.
+		add_custom_command(TARGET ${target} POST_BUILD
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${out_dir}"
+			COMMAND ${CMAKE_COMMAND} -E echo
+				"format=${fmt_l} name=${AE_PLUGIN_NAME} bundle=${bundle_name} vendor=${AE_VENDOR} bundleId=${AE_BUNDLE_ID} uniqueId=${AE_UNIQUE_ID} version=${AE_VERSION} manufacturer=${AE_MANUFACTURER_CODE} auPrefix=${AE_AU_EXPORT_PREFIX} auType=${AE_AU_MAIN_TYPE} auSubtype=${AE_AU_SUBTYPE} vst3Cat=${AE_VST3_CATEGORY} aaxCat=${AE_AAX_CATEGORY} aaxManuf=${AE_AAX_MANUFACTURER_ID} aaxProd=${AE_AAX_PRODUCT_ID} lv2=${AE_LV2_URI} numIn=${AE_NUM_INPUTS} numOut=${AE_NUM_OUTPUTS} layout=${AE_CHANNEL_LAYOUT} synth=${AE_IS_SYNTH} midiIn=${AE_MIDI_INPUT} midiOut=${AE_MIDI_OUTPUT} midiIns=${AE_MIDI_INPUTS} midiOuts=${AE_MIDI_OUTPUTS} latency=${AE_LATENCY_SAMPLES} tail=${AE_TAIL_SAMPLES} clapFeatures=${AE_CLAP_FEATURES} teamId=${AE_TEAM_ID} minMacOS=${AE_MIN_MACOS} minWindows=${AE_MIN_WINDOWS} presets=${AE_SUPPORTS_PRESETS} buildable=${buildable}"
+				> "${out_dir}/bundle.manifest"
+			COMMENT "Packaging ${AE_PLUGIN_NAME} (${fmt_l}) -> ${out_dir}"
+			VERBATIM)
+
+		if(fmt_l STREQUAL "vst3" AND AE_VST3_SDK_DIR)
+			# Real VST3: place the built binary at the documented entry path.
+			add_custom_command(TARGET ${target} POST_BUILD
+				COMMAND ${CMAKE_COMMAND} -E make_directory
+					"${out_dir}/Contents/x86_64-win"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different
+					"$<TARGET_FILE:${target}>"
+					"${out_dir}/Contents/x86_64-win/${AE_PLUGIN_NAME}.vst3"
+				COMMENT "Placing VST3 binary for ${AE_PLUGIN_NAME}"
+				VERBATIM)
+		endif()
+	endforeach()
+
+	# Expose the bundle root to parent scope for the Designer/CI.
+	set(AE_PLUGIN_BUNDLE_ROOT "${bundle_root}" PARENT_SCOPE)
+endfunction()

@@ -1,0 +1,46 @@
+# Build output
+build/
+install/
+out/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+
+# Visual Studio
+.vs/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+
+# Local SDKs (downloaded separately, licensed - never commit)
+third_party/vst3sdk/
+third_party/aaxsdk/
+third_party/_dl/
+
+# Install/package test output
+audioEngine 1.0/
+
+# Session artifacts + test scratch
+session-state/
+Testing/
+
+# IDE / misc
+.vscode/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini
+
+# Root-level generated/scratch (VS folder-open output, session scratch, logs)
+/*.aigen
+/*.log
+/*.slnx
+/*.vcxproj
+/*.vcxproj.filters

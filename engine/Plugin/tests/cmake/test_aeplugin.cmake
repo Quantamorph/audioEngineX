@@ -1,0 +1,121 @@
+# Script-mode test for AEPlugin.cmake pure helpers.
+# Invoked via: cmake -DAE_PLUGIN_CMAKE=<abs path> -P test_aeplugin.cmake
+# (The ae_add_plugin end-to-end run is driven by the wrapping add_test, which
+#  configures tests/cmake/project; here we validate the pure helpers + the
+#  build-manifest.json that configure step produced.)
+
+include("${AE_PLUGIN_CMAKE}")
+
+# --- pure helper: bundle names ---
+ae_plugin_bundle_name("vst3" "Gain" n)
+if(NOT n STREQUAL "Gain.vst3")
+	message(FATAL_ERROR "FAIL: vst3 name (got '${n}')")
+endif()
+ae_plugin_bundle_name("clap" "Gain" n)
+if(NOT n STREQUAL "Gain.clap")
+	message(FATAL_ERROR "FAIL: clap name (got '${n}')")
+endif()
+ae_plugin_bundle_name("au" "Gain" n)
+if(NOT n STREQUAL "Gain.component")
+	message(FATAL_ERROR "FAIL: au name (got '${n}')")
+endif()
+ae_plugin_bundle_name("aax" "Gain" n)
+if(NOT n STREQUAL "Gain.aaxplugin")
+	message(FATAL_ERROR "FAIL: aax name (got '${n}')")
+endif()
+ae_plugin_bundle_name("standalone" "Gain" n)
+if(NOT n STREQUAL "Gain")
+	message(FATAL_ERROR "FAIL: standalone name (got '${n}')")
+endif()
+
+# --- pure helper: buildable (no VST3 SDK in this test) ---
+set(AE_VST3_SDK_DIR "")
+ae_plugin_format_buildable("vst3" b)
+if(b)
+	message(FATAL_ERROR "FAIL: vst3 buildable without sdk")
+endif()
+ae_plugin_format_buildable("clap" b)
+if(b)
+	message(FATAL_ERROR "FAIL: clap buildable")
+endif()
+set(AE_AAX_SDK_DIR "")
+ae_plugin_format_buildable("aax" b)
+if(b)
+	message(FATAL_ERROR "FAIL: aax buildable without sdk")
+endif()
+set(AE_AAX_SDK_DIR "/nonexistent/aaxsdk")
+ae_plugin_format_buildable("aax" b)
+if(NOT b)
+	message(FATAL_ERROR "FAIL: aax not buildable with sdk")
+endif()
+set(AE_AAX_SDK_DIR "")
+set(AE_AU_SDK_DIR "")
+ae_plugin_format_buildable("au" b)
+if(b)
+	message(FATAL_ERROR "FAIL: au buildable without sdk")
+endif()
+set(AE_AU_SDK_DIR "/nonexistent/AudioUnitSDK")
+ae_plugin_format_buildable("au" b)
+if(APPLE AND NOT b)
+	message(FATAL_ERROR "FAIL: au not buildable with sdk on macOS")
+endif()
+if(NOT APPLE AND b)
+	message(FATAL_ERROR "FAIL: au buildable on non-macOS")
+endif()
+set(AE_AU_SDK_DIR "")
+
+# --- build manifest text is well-formed and complete ---
+ae_plugin_build_manifest("Gain" "gain" "vst3;clap;au" js)
+string(FIND "${js}" "\"plugin\": \"Gain\"" p1)
+if(p1 EQUAL -1)
+	message(FATAL_ERROR "FAIL: manifest plugin")
+endif()
+string(FIND "${js}" "\"format\": \"vst3\"" p2)
+if(p2 EQUAL -1)
+	message(FATAL_ERROR "FAIL: manifest vst3")
+endif()
+string(FIND "${js}" "Gain.vst3" p5)
+if(p5 EQUAL -1)
+	message(FATAL_ERROR "FAIL: manifest vst3 bundle")
+endif()
+
+# --- verify the build-manifest.json produced by the mini-project configure ---
+if(AE_MANIFEST_DIR)
+	# Stage 1: configure the mini-project so ae_add_plugin runs end-to-end.
+	file(MAKE_DIRECTORY "${AE_MANIFEST_DIR}")
+	execute_process(
+		COMMAND "${CMAKE_COMMAND}"
+			-DAE_PLUGIN_CMAKE=${AE_PLUGIN_CMAKE}
+			-S "${CMAKE_CURRENT_LIST_DIR}/project"
+			-B "${AE_MANIFEST_DIR}"
+		RESULT_VARIABLE cfg_rc
+		OUTPUT_VARIABLE cfg_out
+		ERROR_VARIABLE cfg_err)
+	if(NOT cfg_rc EQUAL 0)
+		message(FATAL_ERROR "FAIL: mini-project configure failed:\n${cfg_out}\n${cfg_err}")
+	endif()
+
+	set(mani "${AE_MANIFEST_DIR}/bundles/build-manifest.json")
+	if(NOT EXISTS "${mani}")
+		message(FATAL_ERROR "FAIL: build-manifest.json not written by configure")
+	endif()
+	file(READ "${mani}" mani_text)
+	string(FIND "${mani_text}" "\"target\": \"ae_plugin_packaging_dummy\"" t1)
+	if(t1 EQUAL -1)
+		message(FATAL_ERROR "FAIL: manifest target")
+	endif()
+	string(FIND "${mani_text}" "\"format\": \"vst3\"" t2)
+	if(t2 EQUAL -1)
+		message(FATAL_ERROR "FAIL: manifest has vst3")
+	endif()
+	string(FIND "${mani_text}" "\"format\": \"clap\"" t3)
+	if(t3 EQUAL -1)
+		message(FATAL_ERROR "FAIL: manifest has clap")
+	endif()
+	string(FIND "${mani_text}" "com.aether.gain" t4)
+	if(t4 EQUAL -1)
+		message(FATAL_ERROR "FAIL: manifest bundleId (ae_add_plugin arg)")
+	endif()
+endif()
+
+message(STATUS "ae_plugin_test_cmake: all checks passed")

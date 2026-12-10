@@ -1,0 +1,298 @@
+// M10.2 tests - ExportBundle (design -> on-disk export bundle).
+//
+// Builds a Project + AEUIS, exports it, and verifies the emitted files and their
+// contents. Also covers the validation gate (bad identity / empty UI).
+#include <ae/project/ExportBundle.h>
+
+#include <ae/core/File.h>
+
+#include <cstdio>
+
+using namespace ae;
+
+namespace {
+
+int g_failures = 0;
+
+void Check(bool cond, const char* what) {
+	if (!cond) {
+		std::printf("FAIL: %s\n", what);
+		++g_failures;
+	}
+}
+
+AeuTree MakeAeu(i32 knobs) {
+	AeuTree t;
+	t.root.kind = AeuNodeKind::Panel;
+	t.root.w = 320.0f;
+	t.root.h = 240.0f;
+	for (i32 i = 0; i < knobs; ++i) {
+		AeuNode k;
+		k.kind = AeuNodeKind::Knob;
+		k.x = 10.0f * i;
+		k.y = 10.0f;
+		k.w = 40.0f;
+		k.h = 40.0f;
+		k.parameterIndex = i;
+		t.root.children.push_back(k);
+	}
+	return t;
+}
+
+ExportRequest MakeRequest(const Path& out) {
+	ExportRequest req;
+	req.project.description.name = "WarmEQ";
+	req.project.description.vendor = "Acme";
+	req.project.description.bundleId = "com.acme.warmeq";
+	req.project.description.uniqueId = "WmEq";
+	req.project.description.formats =
+		plugin::PluginFormat::Vst3 | plugin::PluginFormat::Clap;
+	req.project.description.version = "1.2.3";
+	req.project.description.manufacturerCode = "Acme";
+	req.project.description.auExportPrefix = "_WarmEQ";
+	req.project.description.vst3Category = "Fx, EQ";
+	req.project.description.aaxCategory = "Effect,EQ";
+	req.project.description.lv2Uri = "https://acme.dev/plugins/warmeq";
+	req.project.description.isSynth = false;
+	req.project.description.midiInput = true;
+	req.project.build.vst3SdkDir = "E:/sdk/vst3sdk";
+	req.project.build.aaxSdkDir = "E:/sdk/aaxsdk";
+	req.project.build.clapSdkDir = "E:/sdk/clap/include";
+	req.project.build.auSdkDir = "/opt/AudioUnitSDK";
+	req.aeu = MakeAeu(4);
+	req.outputDir = out;
+#ifdef AE_CLAP_INCLUDE_DIR
+	req.clapIncludeDir = Path(AE_CLAP_INCLUDE_DIR);
+#endif
+	return req;
+}
+
+void TestExportWritesBundle() {
+	Path dir = File::TempDirectory().Value().Child("ae_export_test");
+	File::RemoveAll(dir); // clean slate
+	ExportRequest req = MakeRequest(dir);
+
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "export ok");
+	if (!r) return;
+
+	Check(File::Exists(r.Value().projectFile), "project file exists");
+	Check(File::Exists(r.Value().cmakeFile), "cmake file exists");
+	Check(File::Exists(r.Value().ideShimFile), "ide shim exists");
+	Check(File::Exists(r.Value().assetManifest), "asset manifest exists");
+	Check(File::Exists(r.Value().pluginSourceFile), "plugin source exists");
+	Check(File::Exists(r.Value().aaxPagesFile), "aax pages exists");
+	Check(File::Exists(r.Value().presetsFile), "cmake presets exists");
+	Check(File::Exists(r.Value().readmeFile), "readme exists");
+	Check(r.Value().widgetCount == 5, "widget count = 4 knobs + root");
+
+	// Plugin source template carries the CLAP + VST3 entry points.
+	auto src = File::ReadAllText(r.Value().pluginSourceFile);
+	Check(src.HasValue(), "plugin source readable");
+	if (src) {
+		const std::string& s = src.Value().Std();
+		Check(s.find("clap_entry") != std::string::npos, "source has CLAP entry");
+		Check(s.find("com.acme.warmeq") != std::string::npos, "source has bundle id");
+		Check(s.find("BEGIN_FACTORY_DEF") != std::string::npos, "source has VST3 factory");
+		Check(s.find("AE_FORMAT_CLAP") != std::string::npos, "source guards CLAP");
+		Check(s.find("AE_FORMAT_VST3") != std::string::npos, "source guards VST3");
+		Check(s.find("AE_FORMAT_AAX") != std::string::npos, "source guards AAX");
+		Check(s.find("GetEffectDescriptions") != std::string::npos, "source has AAX describe");
+		Check(s.find("AE_FORMAT_AU") != std::string::npos, "source guards AU");
+		Check(s.find("AeAUFactory") != std::string::npos, "source has AU factory");
+	}
+
+	// CMake presets carry the VS 2026 + Ninja presets.
+	auto presets = File::ReadAllText(r.Value().presetsFile);
+	Check(presets.HasValue(), "presets readable");
+	if (presets) {
+		const std::string& s = presets.Value().Std();
+		Check(s.find("Visual Studio 18 2026") != std::string::npos, "presets has VS2026");
+		Check(s.find("vscode-ninja") != std::string::npos, "presets has ninja");
+		// Default buildType is Release: Ninja CMAKE_BUILD_TYPE + VS build
+		// preset configuration, with both explicit VS variants offered.
+		Check(s.find("\"CMAKE_BUILD_TYPE\": \"Release\"") != std::string::npos,
+			  "presets ninja defaults Release");
+		Check(s.find("\"configuration\": \"Release\"") != std::string::npos,
+			  "presets has VS Release build preset");
+		Check(s.find("\"configuration\": \"Debug\"") != std::string::npos,
+			  "presets has VS Debug build preset");
+		Check(s.find("\"AE_VST3_SDK_DIR\": \"E:/sdk/vst3sdk\"") != std::string::npos,
+			  "presets passes AE_VST3_SDK_DIR");
+		Check(s.find("\"AE_AAX_SDK_DIR\": \"E:/sdk/aaxsdk\"") != std::string::npos,
+			  "presets passes AE_AAX_SDK_DIR");
+		Check(s.find("\"AE_CLAP_INCLUDE_DIR\": \"E:/sdk/clap/include\"") != std::string::npos,
+			  "presets passes AE_CLAP_INCLUDE_DIR");
+		Check(s.find("\"AE_AU_SDK_DIR\": \"/opt/AudioUnitSDK\"") != std::string::npos,
+			  "presets passes AE_AU_SDK_DIR");
+	}
+
+	// AAX page table maps the generated parameters onto host pages.
+	auto pages = File::ReadAllText(r.Value().aaxPagesFile);
+	Check(pages.HasValue(), "aax pages readable");
+	if (pages) {
+		Check(pages.Value().Std().find("PageTables") != std::string::npos,
+			  "pages has PageTables");
+		Check(pages.Value().Std().find("knobID=\"Parameter 1\"") != std::string::npos,
+			  "pages maps first parameter");
+	}
+
+	// Real AEPlugin.cmake + CLAP headers copied when the SDK dir was given.
+	auto shim = File::ReadAllText(r.Value().ideShimFile);
+	Check(shim.HasValue(), "AEPlugin.cmake readable");
+	if (shim) {
+		Check(shim.Value().Std().find("ae_plugin_add_format_targets") != std::string::npos,
+			"AEPlugin.cmake is the real helper");
+	}
+#ifdef AE_CLAP_INCLUDE_DIR
+	Check(!r.Value().clapIncludeDir.Empty(), "clap headers copied");
+	Check(File::Exists(r.Value().clapIncludeDir.Child("clap").Child("clap.h")),
+		"clap.h in bundle");
+#endif
+
+	// Project file round-trips the AEUIS.
+	auto text = File::ReadAllText(r.Value().projectFile);
+	Check(text.HasValue(), "project readable");
+	auto json = Json::Parse(text.Value().Std());
+	Check(json.HasValue() && json.Value().Find("aeu") != nullptr, "project has AEUIS");
+
+	// CMake skeleton mentions the plugin + formats.
+	auto cm = File::ReadAllText(r.Value().cmakeFile);
+	Check(cm.HasValue(), "cmake readable");
+	Check(cm.Value().Std().find("ae_add_plugin") != std::string::npos, "cmake has ae_add_plugin");
+	Check(cm.Value().Std().find("WarmEQ") != std::string::npos, "cmake names plugin");
+	Check(cm.Value().Std().find("clap") != std::string::npos, "cmake lists clap format");
+	Check(cm.Value().Std().find("PLUGIN_NAME") != std::string::npos, "cmake uses PLUGIN_NAME");
+	Check(cm.Value().Std().find("AU_EXPORT_PREFIX _WarmEQ") != std::string::npos,
+		"cmake carries AU export prefix");
+	Check(cm.Value().Std().find("VST3_CATEGORY Fx;Fx|EQ") != std::string::npos,
+		"cmake carries VST3 category");
+
+	// plugin-metadata.json carries the extended developer metadata.
+	Check(File::Exists(r.Value().metadataFile), "metadata file exists");
+	auto md = File::ReadAllText(r.Value().metadataFile);
+	Check(md.HasValue(), "metadata readable");
+	auto mdj = Json::Parse(md.Value().Std());
+	Check(mdj.HasValue(), "metadata is json");
+	if (mdj) {
+		const Json* ver = mdj.Value().Find("version");
+		Check(ver != nullptr && ver->IsString() &&
+				ver->AsString().Std() == "1.2.3",
+				"metadata version");
+		const Json* au = mdj.Value().Find("auExportPrefix");
+		Check(au != nullptr && au->IsString() &&
+				au->AsString().Std() == "_WarmEQ",
+				"metadata au export prefix");
+		const Json* vst3 = mdj.Value().Find("vst3Category");
+		Check(vst3 != nullptr && vst3->IsString() &&
+				vst3->AsString().Std() == "Fx, Fx|EQ",
+				"metadata vst3 category normalized");
+		const Json* aax = mdj.Value().Find("aaxCategory");
+		Check(aax != nullptr && aax->IsString() &&
+				aax->AsString().Std() == "Effect, EQ",
+				"metadata aax category normalized");
+		const Json* mi = mdj.Value().Find("midiInput");
+		Check(mi != nullptr && mi->IsBool() && mi->AsBool(),
+				"metadata midi input");
+	}
+
+	// VS Code workspace recommendations + settings are written.
+	Check(File::Exists(r.Value().vscodeExtensionsFile), "vscode extensions file exists");
+	auto ext = File::ReadAllText(r.Value().vscodeExtensionsFile);
+	Check(ext.HasValue() &&
+			ext.Value().Std().find("ms-vscode.cmake-tools") != std::string::npos &&
+			ext.Value().Std().find("ms-vscode.cpptools") != std::string::npos,
+		"vscode extensions recommend cmake tools + cpptools");
+	Check(File::Exists(r.Value().vscodeSettingsFile), "vscode settings file exists");
+	auto vs = File::ReadAllText(r.Value().vscodeSettingsFile);
+	Check(vs.HasValue() &&
+			vs.Value().Std().find("C_Cpp.default.configurationProvider") != std::string::npos &&
+			vs.Value().Std().find("ms-vscode.cmake-tools") != std::string::npos,
+		"vscode settings configure cpptools via cmake tools");
+
+	// VS Code workspace file: opens exactly this folder with settings baked in.
+	Check(File::Exists(r.Value().workspaceFile), "vscode workspace file exists");
+	auto ws = File::ReadAllText(r.Value().workspaceFile);
+	Check(ws.HasValue(), "workspace readable");
+	if (ws) {
+		auto wsj = Json::Parse(ws.Value().Std());
+		Check(wsj.HasValue(), "workspace is json");
+		if (wsj) {
+			const Json* folders = wsj.Value().Find("folders");
+			Check(folders != nullptr && folders->IsArray() && folders->Size() == 1,
+				  "workspace has one folder");
+			if (folders && folders->IsArray() && folders->Size() == 1) {
+				const Json* p = folders->At(0).Find("path");
+				Check(p != nullptr && p->IsString() && p->AsString().Std() == ".",
+					  "workspace folder is bundle root");
+			}
+			const Json* exts = wsj.Value().Find("extensions");
+			const Json* recs = exts ? exts->Find("recommendations") : nullptr;
+			Check(recs != nullptr && recs->IsArray() && recs->Size() == 3,
+				  "workspace recommends extensions");
+		}
+	}
+
+	// Asset manifest is valid JSON with the widget count + formats.
+	auto am = File::ReadAllText(r.Value().assetManifest);
+	Check(am.HasValue(), "manifest readable");
+	auto amj = Json::Parse(am.Value().Std());
+	Check(amj.HasValue(), "manifest is json");
+	if (amj) {
+		const Json* wc = amj.Value().Find("widgetCount");
+		Check(wc != nullptr && wc->IsNumber() && wc->AsNumber() == 5.0, "manifest widgetCount");
+		const Json* fmts = amj.Value().Find("formats");
+		Check(fmts != nullptr && fmts->IsArray() && fmts->Size() == 2, "manifest has 2 formats");
+		if (fmts && fmts->IsArray() && fmts->Size() == 2) {
+			// Each format entry carries the host-loadable module entry metadata.
+			const Json& v = fmts->At(0);
+			const Json* es = v.Find("entrySymbol");
+			Check(es != nullptr && es->IsString() &&
+					  es->AsString().Std() == "GetPluginFactory",
+				  "vst3 entry symbol in manifest");
+			const Json* ep = v.Find("entryPath");
+			Check(ep != nullptr && ep->IsString() &&
+					  ep->AsString().Std().find("WarmEQ.vst3") != std::string::npos,
+				  "vst3 entry path in manifest");
+			const Json* he = v.Find("hasEntrySymbol");
+			Check(he != nullptr && he->IsBool() && he->AsBool(), "vst3 hasEntrySymbol true");
+		}
+	}
+
+	File::RemoveAll(dir);
+}
+
+void TestValidationGate() {
+	Path dir = File::TempDirectory().Value().Child("ae_export_bad");
+	File::RemoveAll(dir);
+
+	// Bad identity: empty name + bad uniqueId.
+	ExportRequest req = MakeRequest(dir);
+	req.project.description.name = "";
+	req.project.description.uniqueId = "toolong";
+	auto r = ExportBundle::Export(req);
+	Check(!r.HasValue(), "invalid identity rejected");
+	Check(!File::Exists(dir), "nothing written on validation failure");
+
+	// Empty UI rejected.
+	ExportRequest req2 = MakeRequest(dir);
+	req2.aeu = MakeAeu(0); // root only
+	auto r2 = ExportBundle::Export(req2);
+	Check(!r2.HasValue(), "empty UI rejected");
+
+	File::RemoveAll(dir);
+}
+
+} // namespace
+
+int main() {
+	TestExportWritesBundle();
+	TestValidationGate();
+
+	if (g_failures != 0) {
+		std::printf("%d test(s) failed\n", g_failures);
+		return 1;
+	}
+	std::printf("M10.2 project export tests passed\n");
+	return 0;
+}
