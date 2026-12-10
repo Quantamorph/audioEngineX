@@ -142,9 +142,9 @@ jobs:
             -DAE_BUILD_DESIGNER=ON \
             -DCMAKE_PREFIX_PATH="$QT_DIR"
 
-      - name: Build Designer app
+      - name: Build (Designer app + tests)
         shell: bash
-        run: cmake --build build --target ae_designer_app --parallel
+        run: cmake --build build --parallel
 
       - name: Test (Designer)
         shell: bash
