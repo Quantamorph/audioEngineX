@@ -104,23 +104,29 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/Qt
-          key: qt-win64-qtsvg-v3
+          key: qt-win64-qtsvg-v4
 
       - name: Install Qt via aqtinstall
         if: steps.qt-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           python -m pip install --upgrade pip aqtinstall
-          for ver_arch in "6.8.3 win64_msvc2022_64" "6.8.2 win64_msvc2022_64" "6.7.3 win64_msvc2019_64"; do
+          for ver_arch in "6.8.1 win64_msvc2022_64" "6.8.0 win64_msvc2022_64" "6.7.3 win64_msvc2019_64" "6.5.3 win64_msvc2022_64"; do
             set -- $ver_arch
             echo "=== Trying Qt $1 $2 ==="
+            python -m aqt list-qt windows desktop --arch "$1" || true
             python -m aqt list-qt windows desktop --modules "$1" "$2" || true
             if python -m aqt install-qt windows desktop "$1" "$2" -m qtsvg --outputdir "$RUNNER_TEMP/Qt"; then
-              echo "Installed Qt $1 $2"
+              echo "Installed Qt $1 $2 with qtsvg"
+              break
+            fi
+            if python -m aqt install-qt windows desktop "$1" "$2" --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 (no extra modules)"
               break
             fi
           done
-          find "$RUNNER_TEMP/Qt" -maxdepth 3 -type d | head -20
+          find "$RUNNER_TEMP/Qt" -maxdepth 3 -type d 2>/dev/null | head -20 || true
+          find "$RUNNER_TEMP/Qt" -name 'Qt6SvgConfig.cmake' 2>/dev/null || true
 
       - name: Setup MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
