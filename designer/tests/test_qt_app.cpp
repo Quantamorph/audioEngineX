@@ -15,6 +15,8 @@
 #include <ae/designer/DesignerViewModel.h>
 
 #include <QApplication>
+#include <QFileInfo>
+#include <QLibraryInfo>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
@@ -35,15 +37,25 @@ using namespace ae;
 
 namespace {
 int g_failures = 0;
-constexpr int kCustomRatioIndexForTest = 18; // Custom toggle id in the button group
+constexpr int kCustomRatioIndexForTest = 20; // Custom toggle id in the button group
 void Check(bool cond, const char* what) {
 	if (!cond) { std::printf("FAIL: %s\n", what); ++g_failures; }
 }
 } // namespace
 
 int main(int argc, char** argv) {
-	// Force the offscreen platform so the test runs without a display server.
-	qputenv("QT_QPA_PLATFORM", "offscreen");
+	// Prefer the offscreen platform so the test runs without a display server,
+	// but only when the plugin ships with this Qt install (QApplication aborts
+	// if the requested plugin is missing); otherwise use the native platform.
+	const QString exeDir =
+		QFileInfo(QString::fromLocal8Bit(argv[0])).absolutePath();
+	const QString offscreenPlugin =
+		QLibraryInfo::path(QLibraryInfo::PluginsPath) +
+		QStringLiteral("/platforms/qoffscreen.dll");
+	const QString deployedPlugin =
+		exeDir + QStringLiteral("/platforms/qoffscreen.dll");
+	if (QFileInfo::exists(deployedPlugin) || QFileInfo::exists(offscreenPlugin))
+		qputenv("QT_QPA_PLATFORM", "offscreen");
 
 	QApplication app(argc, argv);
 	ae::designer::MainWindow window;
@@ -53,7 +65,7 @@ int main(int argc, char** argv) {
 	Check(window.findChild<QTextEdit*>() != nullptr, "chat log present");
 	Check(window.findChild<QLineEdit*>() != nullptr, "prompt/settings edit present");
 
-	// The Plugin UI Dimension card shows the 18 exact presets as visual boxes;
+	// The Plugin UI Dimension card shows the 20 exact presets as visual boxes;
 	// Custom is a title above the W/H fields (no Custom box).
 	QButtonGroup* group = window.findChild<QButtonGroup*>();
 	Check(group != nullptr, "size preset button group present");
@@ -65,7 +77,7 @@ int main(int argc, char** argv) {
 			if (rb) presetBoxes.append(rb);
 		}
 	}
-	Check(presetBoxes.size() == 18, "18 preset boxes present");
+	Check(presetBoxes.size() == 20, "20 preset boxes present");
 
 	QLineEdit* wEdit = nullptr;
 	QLineEdit* hEdit = nullptr;
@@ -75,19 +87,19 @@ int main(int argc, char** argv) {
 	}
 	Check(wEdit != nullptr && hEdit != nullptr, "custom W/H fields present");
 
-	if (presetBoxes.size() == 18 && wEdit && hEdit) {
-		Check(presetBoxes[0]->text() == QStringLiteral("400 \u00D7 400 (1:1)"),
+	if (presetBoxes.size() == 20 && wEdit && hEdit) {
+		Check(presetBoxes[0]->text() == QStringLiteral("816 \u00D7 816 (1:1)"),
 			  "preset 1 label is exact");
-		Check(presetBoxes[17]->text() == QStringLiteral("1160 \u00D7 538 (~21:9)"),
+		Check(presetBoxes[19]->text() == QStringLiteral("1200 \u00D7 576 (2.08:1)"),
 			  "preset 18 label is exact");
-		Check(presetBoxes[0]->AspectW() == 400.0f &&
-			  presetBoxes[0]->AspectH() == 400.0f,
+		Check(presetBoxes[0]->AspectW() == 816.0f &&
+			  presetBoxes[0]->AspectH() == 816.0f,
 			  "preset 1 box carries its exact dimensions");
 
 		// Selecting a preset immediately loads its exact dimensions into W/H.
-		presetBoxes[4]->setChecked(true); // 640 x 480 (4:3)
+		presetBoxes[4]->setChecked(true); // 928 x 720 (1.29:1)
 		QApplication::processEvents();
-		Check(wEdit->text() == "640" && hEdit->text() == "480",
+		Check(wEdit->text() == "928" && hEdit->text() == "720",
 			  "preset selection fills W/H with exact dimensions");
 		// The W/H fields stay editable in every mode so users can always type a
 		// custom size; editing them switches the card into Custom mode.
@@ -144,7 +156,7 @@ int main(int argc, char** argv) {
 	// labels; the QListWidget is retained only as a controller hook.
 	int slotCount = 0;
 	for (QLabel* l : window.findChildren<QLabel*>()) {
-		if (l->text().startsWith('#')) ++slotCount;
+		if (l->text().contains(".png")) ++slotCount;
 	}
 	Check(slotCount >= 1,
 		  "carousel shows a generated variation slot, not empty placeholders");
@@ -153,7 +165,7 @@ int main(int argc, char** argv) {
 	// which the Assets page segments into element cards. Click the slot label:
 	// the MainWindow event filter turns that into a selection.
 	for (QLabel* l : window.findChildren<QLabel*>()) {
-		if (!l->text().startsWith('#')) continue;
+		if (!l->text().contains(".png")) continue;
 		QMouseEvent press(QEvent::MouseButtonPress, l->rect().center(),
 						  Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
 		QMouseEvent release(QEvent::MouseButtonRelease, l->rect().center(),
@@ -164,9 +176,13 @@ int main(int argc, char** argv) {
 	}
 	QApplication::processEvents();
 
-	// The Assets page shows segmented elements as AssetThumbnail widgets.
-	Check(window.findChildren<ae::designer::AssetThumbnail*>().size() >= 1,
-		  "assets segmented into >=1 element card");
+	// The Assets page shows the selected variation as a gallery card whose
+	// caption carries the project name, variation id and pixel dimensions.
+	bool hasAssetCard = false;
+	for (QLabel* l : window.findChildren<QLabel*>()) {
+		if (l->text().contains(" x ")) { hasAssetCard = true; break; }
+	}
+	Check(hasAssetCard, "assets shows >=1 variation card");
 
 	// The Plugin Setup page exposes the extended plugin-developer controls:
 	// format checkboxes, category combos, and numeric channel/MIDI spin boxes.

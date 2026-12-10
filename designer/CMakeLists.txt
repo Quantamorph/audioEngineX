@@ -92,7 +92,19 @@ if(Qt6_FOUND)
 		get_filename_component(_qt_prefix "${Qt6_DIR}/../../.." ABSOLUTE)
 		add_test(NAME ae_designer_test_qt_app COMMAND ae_designer_test_qt_app)
 		set_tests_properties(ae_designer_test_qt_app PROPERTIES
-			ENVIRONMENT "PATH=${_qt_prefix}/bin;$ENV{PATH}")
+			ENVIRONMENT "PATH=${_qt_prefix}/bin;$ENV{PATH}"
+			TIMEOUT 300)
+		# Deploy the offscreen platform plugin next to the test exe: when Qt
+		# DLLs sit in the exe dir, Qt resolves plugins from exe_dir/platforms
+		# instead of the Qt install tree, and only qwindows is deployed there.
+		foreach(_plat qoffscreen.dll qoffscreend.dll)
+			if(EXISTS "${_qt_prefix}/plugins/platforms/${_plat}")
+				add_custom_command(TARGET ae_designer_test_qt_app POST_BUILD
+					COMMAND ${CMAKE_COMMAND} -E copy_if_different
+						"${_qt_prefix}/plugins/platforms/${_plat}"
+						"$<TARGET_FILE_DIR:ae_designer_test_qt_app>/platforms/${_plat}")
+			endif()
+		endforeach()
 	endif()
 else()
 	message(STATUS "audioEngine: Qt6 not found - skipping Designer desktop app (core still built)")

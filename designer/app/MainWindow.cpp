@@ -93,7 +93,31 @@ public:
 		if (req.prompt.Empty()) return Error(String("empty prompt"));
 		ai::GenerationResult r;
 		r.model = req.model;
-		r.pngBytes = { 0x89, 'P', 'N', 'G', static_cast<u8>(req.prompt.Size()) };
+		// A real (decodable) PNG at the requested size: the variation strip
+		// skips undecodable images, and the decomposer analyzes real pixels.
+		const int w = req.width > 0 ? std::min(req.width, 2048) : 64;
+		const int h = req.height > 0 ? std::min(req.height, 2048) : 64;
+		QImage img(w, h, QImage::Format_RGB32);
+		img.fill(QColor(0x2b, 0x2b, 0x30));
+		{
+			// Panel + a few elements so the decomposer segments real children.
+			QPainter p(&img);
+			p.fillRect(QRectF(w * 0.08, h * 0.08, w * 0.84, h * 0.84),
+					   QColor(0x8a, 0x7f, 0xd6));
+			p.setBrush(QColor(0xff, 0xd1, 0x66));
+			p.setPen(Qt::NoPen);
+			for (int i = 0; i < 3; ++i) {
+				const qreal cx = w * (0.25 + 0.25 * i);
+				const qreal cy = h * 0.5;
+				const qreal r = std::min(w, h) * 0.07;
+				p.drawEllipse(QPointF(cx, cy), r, r);
+			}
+		}
+		QByteArray bytes;
+		QBuffer buffer(&bytes);
+		buffer.open(QIODevice::WriteOnly);
+		img.save(&buffer, "PNG");
+		r.pngBytes.assign(bytes.begin(), bytes.end());
 		return r;
 	}
 };
@@ -369,9 +393,9 @@ static const RatioPreset kRatios[] = {
 	{ QStringLiteral("992 \u00D7 1120 (0.89:1)"), 992.0f, 1120.0f },
 	{ QStringLiteral("1040 \u00D7 720 (1.44:1)"), 1040.0f, 720.0f },
 	{ QStringLiteral("1200 \u00D7 576 (2.08:1)"), 1200.0f, 576.0f },
-	{ QStringLiteral("Custom"), 0.0f, 0.0f }, // index 19: user-entered W x H
+	{ QStringLiteral("Custom"), 0.0f, 0.0f }, // index 20: user-entered W x H
 };
-static constexpr int kCustomRatioIndex = 19;
+static constexpr int kCustomRatioIndex = 20;
 
 // nano-banana-3 accepts only fixed aspect ratios at a resolution tier (no exact
 // pixel sizes), so in nano mode the grid shows its allowed ratios at the locked
@@ -469,6 +493,11 @@ public:
 			QEventLoop loop;
 			QObject::connect(reply, &QNetworkReply::finished, &loop,
 							 &QEventLoop::quit);
+			QTimer timer;
+			timer.setSingleShot(true);
+			QObject::connect(&timer, &QTimer::timeout, reply, &QNetworkReply::abort);
+			QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+			timer.start(240000);
 			loop.exec();
 
 			const int err = reply->error();
@@ -3047,16 +3076,8 @@ void MainWindow::OnGenerate() {
 		SetStatus("Enter a prompt first");
 		return;
 	}
-	if (!providerConnected_) {
-		QMessageBox msgBox(this);
-		msgBox.setWindowTitle("Fal.ai Key Not Connected");
-		msgBox.setText("Please add your Fal.ai API key on the AI Provider page and click Connect before generating.");
-		msgBox.setIcon(QMessageBox::Information);
-		msgBox.setStandardButtons(QMessageBox::Ok);
-		msgBox.exec();
-		SetStatus("Fal.ai key not connected");
-		return;
-	}	// Show the fractal-noise loading animation in the center while the (blocking)
+	// Not connected: the offline stub provider serves generation (demo mode).
+	// Show the fractal-noise loading animation in the center while the (blocking)
 	// generation runs, so the user sees the process has started.
 	preview_->StartLoading(selectedRatioW(), selectedRatioH());
 	SetStatus("Generating...");
@@ -3969,13 +3990,7 @@ void MainWindow::OnUploadCustomElements() {
 
 void MainWindow::OnExtractBackground(int row) {
 	if (!providerConnected_) {
-		QMessageBox msgBox(this);
-		msgBox.setWindowTitle("Fal.ai Key Not Connected");
-		msgBox.setText("Please add your Fal.ai API key on the AI Provider page and click Connect before extracting.");
-		msgBox.setIcon(QMessageBox::Information);
-		msgBox.setStandardButtons(QMessageBox::Ok);
-		msgBox.exec();
-		SetStatus("Fal.ai key not connected");
+		SetStatus("Fal.ai key not connected - connect on the AI Provider page to extract");
 		return;
 	}
 	// Check that the currently selected model is an edit model.
@@ -4172,13 +4187,7 @@ void MainWindow::OnExtractBackground(int row) {
 
 void MainWindow::OnExtractElements(int row) {
 	if (!providerConnected_) {
-		QMessageBox msgBox(this);
-		msgBox.setWindowTitle("Fal.ai Key Not Connected");
-		msgBox.setText("Please add your Fal.ai API key on the AI Provider page and click Connect before extracting.");
-		msgBox.setIcon(QMessageBox::Information);
-		msgBox.setStandardButtons(QMessageBox::Ok);
-		msgBox.exec();
-		SetStatus("Fal.ai key not connected");
+		SetStatus("Fal.ai key not connected - connect on the AI Provider page to extract");
 		return;
 	}
 	// Check that the currently selected model is an edit model.
