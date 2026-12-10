@@ -98,7 +98,8 @@ jobs:
         id: qt
         uses: jurplel/install-qt-action@v4
         with:
-          version: '6.8.*'
+          version: '6.7.3'
+          arch: 'win64_msvc2022_64'
           modules: qtsvg
           cache: true
 
