@@ -108,6 +108,16 @@ void TestExportWritesBundle() {
 			  "source uses VST3 RangeParameter");
 		Check(s.find("CLAP_EXT_STATE") != std::string::npos,
 			  "source has clap.state");
+		Check(s.find("CLAP_EXT_NOTE_PORTS") != std::string::npos,
+			  "source has clap.note-ports");
+		Check(s.find("kNoteOnEvent") != std::string::npos,
+			  "source handles VST3 notes");
+		Check(s.find("AddMIDINode") != std::string::npos,
+			  "source registers AAX MIDI node");
+		Check(s.find("TemplateSynth") != std::string::npos,
+			  "source has synth voice");
+		Check(s.find("p->toPlain(p->getNormalized())") != std::string::npos,
+			  "VST3 gain uses real value");
 	}
 
 	// CMake presets carry the VS 2026 + Ninja presets.
@@ -334,6 +344,25 @@ void TestExportParamRanges() {
 				  "default100 max emitted");
 			Check(s2.find("kParamDefaults[] = { 1 }") != std::string::npos,
 				  "default100 unity-gain real default");
+		}
+	}
+
+	// Synth + MIDI flags flow into the template constants.
+	Path dir3 = File::TempDirectory().Value().Child("ae_export_synth_test");
+	File::RemoveAll(dir3);
+	ExportRequest req3 = MakeRequest(dir3);
+	req3.project.description.isSynth = true;
+	auto r3 = ExportBundle::Export(req3);
+	Check(r3.HasValue(), "synth export ok");
+	if (r3) {
+		auto src3 = File::ReadAllText(r3.Value().pluginSourceFile);
+		Check(src3.HasValue(), "synth source readable");
+		if (src3) {
+			const std::string& s3 = src3.Value().Std();
+			Check(s3.find("kIsSynth = true") != std::string::npos,
+				  "synth constant emitted");
+			Check(s3.find("kMidiInput = true") != std::string::npos,
+				  "midi input constant emitted");
 		}
 	}
 }

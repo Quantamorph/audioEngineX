@@ -765,6 +765,8 @@ String PluginEntrySource(const ExportRequest& req) {
 // graphical editor when you are ready (see README-BUILD.md).
 
 #include <cstdint>
+#include <cmath>
+#include <vector>
 
 namespace {
 
@@ -792,6 +794,31 @@ constexpr double kParamMaxs[] = { @@PARAM_MAXS@@ };
 constexpr double kParamSteps[] = { @@PARAM_STEPS@@ };
 constexpr const char* kParamUnits[] = { @@PARAM_UNITS@@ };
 constexpr uint32_t kNumParams = @@NUM_PARAMS@@u;
+constexpr bool kIsSynth = @@IS_SYNTH@@;
+constexpr bool kMidiInput = @@MIDI_INPUT@@;
+
+// Minimal template synth voice: last-note sine with gate + velocity.
+// Rendered when the plugin is a synth (Plugin Setup "Is Synth"); replace
+// with real DSP. Note-off releases the gate (no envelope in the template).
+struct TemplateSynth {
+	bool gate = false;
+	float freq = 440.0f;
+	float velocity = 1.0f;
+	double phase = 0.0;
+
+	void NoteOn(int note, float vel) {
+		gate = true;
+		velocity = vel;
+		freq = static_cast<float>(440.0 * std::pow(2.0, (note - 69) / 12.0));
+	}
+	void NoteOff(int /*note*/) { gate = false; }
+	float Next(double sampleRate) {
+		if (!gate || sampleRate <= 0.0) return 0.0f;
+		phase += freq / sampleRate;
+		if (phase >= 1.0) phase -= 1.0;
+		return static_cast<float>(std::sin(6.283185307179586 * phase)) * velocity;
+	}
+};
 
 } // namespace
 
@@ -805,6 +832,7 @@ constexpr uint32_t kNumParams = @@NUM_PARAMS@@u;
 #include <clap/ext/audio-ports.h>
 #include <clap/ext/params.h>
 #include <clap/ext/state.h>
+#include <clap/ext/note-ports.h>
 #include <clap/factory/plugin-factory.h>
 
 #include <cstdio>
@@ -833,6 +861,8 @@ const clap_plugin_descriptor_t kDescriptor = {
 
 struct Instance {
 	std::vector<double> values;
+	TemplateSynth synth;
+	double sampleRate = 44100.0;
 	Instance() : values(kNumParams, 0.5) {
 		for (uint32_t i = 0; i < kNumParams; ++i) values[i] = kParamDefaults[i];
 	}
@@ -849,7 +879,10 @@ void PluginDestroy(const clap_plugin_t* plugin) {
 	delete plugin;
 }
 
-bool PluginActivate(const clap_plugin_t*, double, uint32_t, uint32_t) { return true; }
+bool PluginActivate(const clap_plugin_t* plugin, double sampleRate, uint32_t, uint32_t) {
+	GetInstance(plugin)->sampleRate = sampleRate;
+	return true;
+}
 void PluginDeactivate(const clap_plugin_t*) {}
 bool PluginStartProcessing(const clap_plugin_t*) { return true; }
 void PluginStopProcessing(const clap_plugin_t*) {}
@@ -860,18 +893,33 @@ void ApplyParamEvents(Instance* inst, const clap_input_events_t* in) {
 	const uint32_t count = in->size(in);
 	for (uint32_t i = 0; i < count; ++i) {
 		const clap_event_header_t* hdr = in->get(in, i);
-		if (!hdr || hdr->type != CLAP_EVENT_PARAM_VALUE) continue;
-		const auto* ev = reinterpret_cast<const clap_event_param_value_t*>(hdr);
-		if (ev->param_id >= 1 && ev->param_id <= kNumParams)
-			inst->values[ev->param_id - 1] = ev->value;
+		if (!hdr) continue;
+		if (hdr->type == CLAP_EVENT_PARAM_VALUE) {
+			const auto* ev = reinterpret_cast<const clap_event_param_value_t*>(hdr);
+			if (ev->param_id >= 1 && ev->param_id <= kNumParams)
+				inst->values[ev->param_id - 1] = ev->value;
+		} else if (hdr->type == CLAP_EVENT_NOTE_ON) {
+			const auto* ev = reinterpret_cast<const clap_event_note_t*>(hdr);
+			inst->synth.NoteOn(ev->key, static_cast<float>(ev->velocity));
+		} else if (hdr->type == CLAP_EVENT_NOTE_OFF) {
+			const auto* ev = reinterpret_cast<const clap_event_note_t*>(hdr);
+			inst->synth.NoteOff(ev->key);
+		}
 	}
 }
 
 clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_process_t* process) {
 	Instance* inst = GetInstance(plugin);
 	ApplyParamEvents(inst, process->in_events);
-	// Template DSP: the first parameter is a linear gain.
+	// Template DSP: the first parameter is a linear gain. Synths render the
+	// template voice instead of the input.
 	const float gain = kNumParams > 0 ? static_cast<float>(inst->values[0]) : 1.0f;
+	std::vector<float> mono;
+	if (kIsSynth) {
+		mono.resize(process->frames_count);
+		for (uint32_t i = 0; i < process->frames_count; ++i)
+			mono[i] = inst->synth.Next(inst->sampleRate) * gain;
+	}
 	for (uint32_t p = 0; p < process->audio_outputs_count; ++p) {
 		clap_audio_buffer_t* out = &process->audio_outputs[p];
 		if (!out->data32) return CLAP_PROCESS_ERROR; // template is 32-bit only
@@ -882,7 +930,7 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
 			const float* inCh =
 				(in && in->data32 && ch < in->channel_count) ? in->data32[ch] : nullptr;
 			for (uint32_t i = 0; i < process->frames_count; ++i)
-				outCh[i] = inCh ? inCh[i] * gain : 0.0f;
+				outCh[i] = kIsSynth ? mono[i] : (inCh ? inCh[i] * gain : 0.0f);
 		}
 	}
 	return CLAP_PROCESS_CONTINUE;
@@ -998,7 +1046,7 @@ bool StateSave(const clap_plugin_t* plugin, const clap_ostream_t* stream) {
 	return true;
 }
 
-bool StateLoad(clap_plugin_t* plugin, const clap_istream_t* stream) {
+bool StateLoad(const clap_plugin_t* plugin, const clap_istream_t* stream) {
 	Instance* inst = GetInstance(plugin);
 	for (uint32_t i = 0; i < kNumParams; ++i) {
 		double v = kParamDefaults[i];
@@ -1010,10 +1058,29 @@ bool StateLoad(clap_plugin_t* plugin, const clap_istream_t* stream) {
 
 const clap_plugin_state_t kStateExt = { StateSave, StateLoad };
 
+// --- clap.note-ports --------------------------------------------------------
+
+uint32_t NotePortsCount(const clap_plugin_t*, bool is_input) {
+	return (is_input && (kIsSynth || kMidiInput)) ? 1 : 0;
+}
+
+bool NotePortsGet(const clap_plugin_t*, uint32_t index, bool is_input,
+				  clap_note_port_info_t* info) {
+	if (index != 0 || !is_input) return false;
+	info->id = 0;
+	std::snprintf(info->name, sizeof(info->name), "%s", "Note In");
+	info->supported_dialects = CLAP_NOTE_DIALECT_CLAP;
+	info->preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
+	return true;
+}
+
+const clap_plugin_note_ports_t kNotePortsExt = { NotePortsCount, NotePortsGet };
+
 const void* PluginGetExtension(const clap_plugin_t*, const char* id) {
 	if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &kAudioPorts;
 	if (std::strcmp(id, CLAP_EXT_PARAMS) == 0) return &kParamsExt;
 	if (std::strcmp(id, CLAP_EXT_STATE) == 0) return &kStateExt;
+	if (std::strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) return &kNotePortsExt;
 	return nullptr;
 }
 
@@ -1080,6 +1147,7 @@ const clap_plugin_entry_t clap_entry = {
 
 #include "public.sdk/source/vst/vstsinglecomponenteffect.h"
 #include "public.sdk/source/vst/vstparameters.h"
+#include "pluginterfaces/vst/ivstevents.h"
 #include "public.sdk/source/main/pluginfactory.h"
 #include "pluginterfaces/base/funknownimpl.h"
 #include "pluginterfaces/base/ibstream.h"
@@ -1181,11 +1249,31 @@ public:
 
 	tresult PLUGIN_API process(ProcessData& data) SMTG_OVERRIDE {
 		if (data.numSamples == 0 || data.numOutputs == 0) return kResultOk;
-		// Template DSP: the first parameter is a linear gain.
+		// MIDI note events -> template synth voice (sample offsets ignored).
+		if (data.inputEvents) {
+			const int32 count = data.inputEvents->getEventCount();
+			for (int32 i = 0; i < count; ++i) {
+				Event ev{};
+				if (data.inputEvents->getEvent(i, ev) != kResultOk) continue;
+				if (ev.type == Event::kNoteOnEvent)
+					synth_.NoteOn(ev.noteOn.pitch,
+							   static_cast<float>(ev.noteOn.velocity));
+				else if (ev.type == Event::kNoteOffEvent)
+					synth_.NoteOff(ev.noteOff.pitch);
+			}
+		}
+		// Template DSP: the first parameter is a linear gain (real value).
+		// Synths render the template voice instead of the input.
 		float gain = 1.0f;
 		if (kNumParams > 0) {
 			if (auto* p = parameters.getParameter(1))
-				gain = static_cast<float>(p->getNormalized());
+				gain = static_cast<float>(p->toPlain(p->getNormalized()));
+		}
+		std::vector<float> mono;
+		if (kIsSynth) {
+			mono.resize(static_cast<size_t>(data.numSamples));
+			for (int32 i = 0; i < data.numSamples; ++i)
+				mono[static_cast<size_t>(i)] = synth_.Next(sampleRate_) * gain;
 		}
 		const int32 numInCh = data.numInputs > 0 ? data.inputs[0].numChannels : 0;
 		const int32 numOutCh = data.outputs[0].numChannels;
@@ -1194,7 +1282,8 @@ public:
 			const float* inCh =
 				(ch < numInCh) ? data.inputs[0].channelBuffers32[ch] : nullptr;
 			for (int32 i = 0; i < data.numSamples; ++i)
-				outCh[i] = inCh ? inCh[i] * gain : 0.0f;
+				outCh[i] = kIsSynth ? mono[static_cast<size_t>(i)]
+									: (inCh ? inCh[i] * gain : 0.0f);
 		}
 		return kResultOk;
 	}
@@ -1227,6 +1316,7 @@ public:
 
 private:
 	double sampleRate_ = 44100.0;
+	TemplateSynth synth_;
 };
 
 } // namespace Vst
@@ -1257,6 +1347,7 @@ END_FACTORY
 #include "AAX_IEffectDescriptor.h"
 #include "AAX_IPropertyMap.h"
 #include "AAX_CEffectParameters.h"
+#include "AAX_IMIDINode.h"
 #include "AAX_CParameter.h"
 #include "AAX_CBinaryTaperDelegate.h"
 #include "AAX_CBinaryDisplayDelegate.h"
@@ -1290,6 +1381,9 @@ struct AeAaxContext {
 	float** mInputPP;
 	float** mOutputPP;
 	int32_t* mBufferSizeP;
+	AAX_IMIDINode* mMidiInP;
+	TemplateSynth* mSynthP;
+	float* mSampleRateP;
 };
 
 enum AeAaxPort {
@@ -1298,6 +1392,9 @@ enum AeAaxPort {
 	eFieldAudioIn = AAX_FIELD_INDEX(AeAaxContext, mInputPP),
 	eFieldAudioOut = AAX_FIELD_INDEX(AeAaxContext, mOutputPP),
 	eFieldBufferSize = AAX_FIELD_INDEX(AeAaxContext, mBufferSizeP),
+	eFieldMidiIn = AAX_FIELD_INDEX(AeAaxContext, mMidiInP),
+	ePortSynth = AAX_FIELD_INDEX(AeAaxContext, mSynthP),
+	eFieldSampleRate = AAX_FIELD_INDEX(AeAaxContext, mSampleRateP),
 };
 
 void AAX_CALLBACK AeAaxProcess(AeAaxContext* const inInstancesBegin[],
@@ -1310,13 +1407,37 @@ void AAX_CALLBACK AeAaxProcess(AeAaxContext* const inInstancesBegin[],
 		float gain = 1.0f;
 		if (kNumParams > 0 && inst->mCoefsP)
 			gain = inst->mCoefsP->mValues[0];
+		// MIDI input -> template synth voice (AAX Native only).
+		if (inst->mMidiInP && inst->mSynthP) {
+			if (AAX_CMidiStream* stream = inst->mMidiInP->GetNodeBuffer()) {
+				for (uint32_t p = 0; p < stream->mBufferSize; ++p) {
+					const AAX_CMidiPacket& pkt = stream->mBuffer[p];
+					const unsigned status = pkt.mData[0] & 0xF0u;
+					if (status == 0x90u && pkt.mData[2] > 0)
+						inst->mSynthP->NoteOn(pkt.mData[1], pkt.mData[2] / 127.0f);
+					else if (status == 0x80u || status == 0x90u)
+						inst->mSynthP->NoteOff(pkt.mData[1]);
+				}
+			}
+		}
+		const bool useSynth = kIsSynth && inst->mSynthP;
+		const double sampleRate = inst->mSampleRateP ? *inst->mSampleRateP : 44100.0;
+		std::vector<float> mono;
+		if (useSynth) {
+			mono.resize(numSamples > 0 ? static_cast<size_t>(numSamples) : 0);
+			for (int32_t i = 0; i < numSamples; ++i)
+				mono[static_cast<size_t>(i)] =
+					inst->mSynthP->Next(sampleRate) * gain;
+		}
 		for (uint32_t ch = 0; ch < kNumOutputs; ++ch) {
 			float* outCh = inst->mOutputPP ? inst->mOutputPP[ch] : nullptr;
 			if (!outCh) continue;
 			const float* inCh =
 				(inst->mInputPP && ch < kNumInputs) ? inst->mInputPP[ch] : nullptr;
 			for (int32_t i = 0; i < numSamples; ++i)
-				outCh[i] = (inCh && !bypass) ? inCh[i] * gain : (inCh ? inCh[i] : 0.0f);
+				outCh[i] = useSynth ? mono[static_cast<size_t>(i)]
+									: ((inCh && !bypass) ? inCh[i] * gain
+													 : (inCh ? inCh[i] : 0.0f));
 		}
 	}
 }
@@ -1381,6 +1502,12 @@ void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc) {
 	err = outDesc->AddAudioBufferLength(eFieldBufferSize);
 	err = outDesc->AddDataInPort(ePortBypass, sizeof(int32_t));
 	err = outDesc->AddDataInPort(ePortCoefs, sizeof(AeAaxCoefs));
+	err = outDesc->AddSampleRate(eFieldSampleRate);
+	if (kIsSynth || kMidiInput) {
+		err = outDesc->AddMIDINode(eFieldMidiIn, AAX_eMIDINodeType_LocalInput,
+								   "MIDI In", 0xFFFFu);
+		err = outDesc->AddDataInPort(ePortSynth, sizeof(TemplateSynth));
+	}
 
 	AAX_IPropertyMap* const properties = outDesc->NewPropertyMap();
 	if (!properties) err = AAX_ERROR_NULL_OBJECT;
@@ -1440,6 +1567,9 @@ AAX_Result GetEffectDescriptions(AAX_ICollection* outCollection) {
 #include <AudioUnit/AudioUnit.h>
 #include "AUBase.h"
 #include "AUEffectBase.h"
+
+// Note: AUEffectBase receives no MIDI. Synth/MIDI AU (AUMusicDeviceBase)
+// is not generated yet; AU exports are effects.
 
 #include <cstring>
 
@@ -1567,6 +1697,8 @@ extern "C" void* AeAUFactory(void* inComponentInstanceStorage) {
 	ReplaceAll(s, "@@PARAM_STEPS@@", stepsInit);
 	ReplaceAll(s, "@@PARAM_UNITS@@", unitsInit);
 	ReplaceAll(s, "@@NUM_PARAMS@@", std::to_string(numParams));
+	ReplaceAll(s, "@@IS_SYNTH@@", d.isSynth ? "true" : "false");
+	ReplaceAll(s, "@@MIDI_INPUT@@", d.midiInput ? "true" : "false");
 	ReplaceAll(s, "@@FEATURES@@", featuresInit);
 	ReplaceAll(s, "@@VST3_UID@@", uidBuf);
 	ReplaceAll(s, "@@VST3_CATEGORY@@", EscapeCppString(Vst3PrimaryCategory(d)));
