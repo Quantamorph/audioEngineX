@@ -4,7 +4,7 @@
 # then configures + builds + runs a tiny find_package(ae CONFIG) consumer that
 # links ae::core + ae::project. Proves the exported SDK is self-contained.
 #
-# Inputs (-D): SDK_BUILD_DIR, SDK_IC_DIR, CMAKE_COMMAND.
+# Inputs (-D): SDK_BUILD_DIR, SDK_BUILD_TYPE, SDK_IC_DIR, CMAKE_COMMAND.
 # Exits non-zero (FATAL_ERROR) on any failure so ctest reports the test failed.
 
 if(NOT SDK_BUILD_DIR OR NOT SDK_IC_DIR OR NOT CMAKE_COMMAND)
@@ -13,6 +13,13 @@ endif()
 
 set(_prefix "${SDK_IC_DIR}/prefix")
 set(_build "${SDK_IC_DIR}/build")
+
+# The consumer must use the same configuration as the installed SDK
+# (imported locations are config-specific); default Release for
+# multi-config parents where CMAKE_BUILD_TYPE is empty.
+if(NOT SDK_BUILD_TYPE)
+	set(SDK_BUILD_TYPE Release)
+endif()
 
 # Clean slate (keep the configure-time CMakeLists.txt + main.cpp).
 file(REMOVE_RECURSE "${_prefix}" "${_build}")
@@ -33,7 +40,7 @@ endif()
 execute_process(
 	COMMAND "${CMAKE_COMMAND}" -S "${SDK_IC_DIR}" -B "${_build}"
 		-G "Ninja"
-		-DCMAKE_BUILD_TYPE=Debug
+		-DCMAKE_BUILD_TYPE=${SDK_BUILD_TYPE}
 		"-Dae_DIR=${_prefix}/lib/cmake/ae"
 		"-DCMAKE_PREFIX_PATH=${_prefix}"
 	RESULT_VARIABLE _rc

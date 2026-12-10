@@ -37,11 +37,11 @@ void TestPathBasics() {
 	ae::Path p("C:\\Users\\dev\\file.txt");
 	Check(p.IsAbsolute(), "win path absolute");
 	Check(p.HasRoot(), "win path has root");
-	Check(p.Root() == ae::String("C:\\"), "win root");
+	Check(p.Root() == ae::Path("C:\\").ToString(), "win root");
 	Check(p.Filename() == ae::String("file.txt"), "filename");
 	Check(p.Stem() == ae::String("file"), "stem");
 	Check(p.Extension() == ae::String(".txt"), "extension");
-	Check(p.Parent() == ae::String("C:\\Users\\dev"), "parent");
+	Check(p.Parent() == ae::Path("C:\\Users\\dev").ToString(), "parent");
 
 	auto elems = p.Elements();
 	Check(elems.size() == 3, "elements count");

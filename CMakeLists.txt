@@ -246,6 +246,7 @@ int main() {
 		add_test(NAME ae_install_consumer
 			COMMAND ${CMAKE_COMMAND}
 				-DSDK_BUILD_DIR=${CMAKE_BINARY_DIR}
+				-DSDK_BUILD_TYPE=${CMAKE_BUILD_TYPE}
 				-DSDK_IC_DIR=${_ae_ic}
 				-DCMAKE_COMMAND=${CMAKE_COMMAND}
 				-P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/AeInstallConsumer.cmake")
