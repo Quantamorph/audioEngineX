@@ -744,6 +744,7 @@ constexpr uint32_t kNumParams = @@NUM_PARAMS@@u;
 #include <clap/entry.h>
 #include <clap/ext/audio-ports.h>
 #include <clap/ext/params.h>
+#include <clap/ext/state.h>
 #include <clap/factory/plugin-factory.h>
 
 #include <cstdio>
@@ -898,9 +899,57 @@ const clap_plugin_params_t kParamsExt = {
 	ParamsValueToText, ParamsTextToValue, ParamsFlush,
 };
 
+// --- clap.state -------------------------------------------------------------
+// Session recall blob: one normalized double per parameter (same layout as
+// the VST3 getState/setState stream), so DAWs restore values on reload.
+
+bool WriteAll(const clap_ostream_t* stream, const void* data, uint64_t size) {
+	const auto* bytes = static_cast<const uint8_t*>(data);
+	uint64_t done = 0;
+	while (done < size) {
+		const int64_t n = stream->write(stream, bytes + done, size - done);
+		if (n <= 0) return false;
+		done += static_cast<uint64_t>(n);
+	}
+	return true;
+}
+
+bool ReadAll(const clap_istream_t* stream, void* data, uint64_t size) {
+	auto* bytes = static_cast<uint8_t*>(data);
+	uint64_t done = 0;
+	while (done < size) {
+		const int64_t n = stream->read(stream, bytes + done, size - done);
+		if (n <= 0) return false;
+		done += static_cast<uint64_t>(n);
+	}
+	return true;
+}
+
+bool StateSave(const clap_plugin_t* plugin, const clap_ostream_t* stream) {
+	Instance* inst = GetInstance(plugin);
+	for (uint32_t i = 0; i < kNumParams; ++i) {
+		const double v = inst->values[i];
+		if (!WriteAll(stream, &v, sizeof(v))) return false;
+	}
+	return true;
+}
+
+bool StateLoad(clap_plugin_t* plugin, const clap_istream_t* stream) {
+	Instance* inst = GetInstance(plugin);
+	for (uint32_t i = 0; i < kNumParams; ++i) {
+		double v = kParamDefaults[i];
+		if (!ReadAll(stream, &v, sizeof(v))) return false;
+		inst->values[i] = v;
+	}
+	return true;
+}
+
+const clap_plugin_state_t kStateExt = { StateSave, StateLoad };
+
 const void* PluginGetExtension(const clap_plugin_t*, const char* id) {
 	if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &kAudioPorts;
 	if (std::strcmp(id, CLAP_EXT_PARAMS) == 0) return &kParamsExt;
+	if (std::strcmp(id, CLAP_EXT_STATE) == 0) return &kStateExt;
 	return nullptr;
 }
 
