@@ -44,6 +44,22 @@ struct AE_PROJECT_API AeuNode {
 	// Parameter binding (by plugin parameter index). -1 = unbound.
 	i32 parameterIndex = -1;
 
+	// Parameter range (Knob/Slider only; mirrors plugin::PluginParameter).
+	// defaultValue is normalized [0,1]; min/max/step are real-world values.
+	f32 minValue = 0.0f;
+	f32 maxValue = 1.0f;
+	f32 defaultValue = 0.5f;
+	f32 stepValue = 0.0f; // 0 = continuous
+	String unit;          // e.g. "Hz", "dB", "%"
+
+	[[nodiscard]] f32 ToReal(f32 n) const noexcept {
+		return minValue + (maxValue - minValue) * n;
+	}
+	[[nodiscard]] f32 ToNormalized(f32 v) const noexcept {
+		const f32 span = maxValue - minValue;
+		return span <= 0.0f ? 0.0f : (v - minValue) / span;
+	}
+
 	// Children (panels/containers).
 	std::vector<AeuNode> children;
 

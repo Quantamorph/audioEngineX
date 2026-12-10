@@ -169,16 +169,35 @@ std::vector<std::string> SplitTrim(const std::string& in, char sep) {
 	return out;
 }
 
-// Collect parameter names from knobs/sliders in tree order (mirrors
+// Parameter info collected from knobs/sliders in tree order (mirrors
 // CountParameters). Unlabeled widgets get a generated "Parameter N" name.
-void CollectParams(const AeuNode& n, std::vector<std::string>& names) {
+// The first parameter keeps the template's unity-gain default (normalized
+// 1.0) unless the design set an explicit default.
+struct ParamInfo {
+	std::string name;
+	double minValue = 0.0;
+	double maxValue = 1.0;
+	double defaultNorm = 0.5;
+	double step = 0.0;
+	std::string unit;
+};
+
+void CollectParamInfos(const AeuNode& n, std::vector<ParamInfo>& out) {
 	if (n.kind == AeuNodeKind::Knob || n.kind == AeuNodeKind::Slider) {
-		std::string name = n.text.Std();
-		if (name.empty())
-			name = "Parameter " + std::to_string(names.size() + 1);
-		names.push_back(name);
+		ParamInfo info;
+		info.name = n.text.Std();
+		if (info.name.empty())
+			info.name = "Parameter " + std::to_string(out.size() + 1);
+		info.minValue = n.minValue;
+		info.maxValue = n.maxValue;
+		info.defaultNorm = n.defaultValue;
+		if (out.empty() && info.defaultNorm == 0.5)
+			info.defaultNorm = 1.0; // template unity-gain first parameter
+		info.step = n.stepValue;
+		info.unit = n.unit.Std();
+		out.push_back(std::move(info));
 	}
-	for (const AeuNode& ch : n.children) CollectParams(ch, names);
+	for (const AeuNode& ch : n.children) CollectParamInfos(ch, out);
 }
 
 // CLAP feature list for the descriptor: Plugin Setup tokens (trimmed,
@@ -375,8 +394,10 @@ int AaxPackageVersion(const plugin::PluginDescription& d) {
 // auto-GUI / D-Control layouts, modeled on the SDK's DemoGainPages.xml).
 String AaxPagesXml(const ExportRequest& req) {
 	const plugin::PluginDescription& d = req.project.description;
+	std::vector<ParamInfo> paramInfos;
+	CollectParamInfos(req.aeu.root, paramInfos);
 	std::vector<std::string> paramNames;
-	CollectParams(req.aeu.root, paramNames);
+	for (const ParamInfo& p : paramInfos) paramNames.push_back(p.name);
 
 	const std::string manId = FourCcToString(d.aaxManufacturerId);
 	const std::string prodId = FourCcToString(d.aaxProductId);
@@ -660,23 +681,51 @@ String ReadmeBuildMd(const ExportRequest& req) {
 String PluginEntrySource(const ExportRequest& req) {
 	const plugin::PluginDescription& d = req.project.description;
 
-	std::vector<std::string> paramNames;
-	CollectParams(req.aeu.root, paramNames);
-	const u32 numParams = static_cast<u32>(paramNames.size());
+	std::vector<ParamInfo> params;
+	CollectParamInfos(req.aeu.root, params);
+	const u32 numParams = static_cast<u32>(params.size());
 
+	auto fmtD = [](double v) {
+		char buf[64];
+		std::snprintf(buf, sizeof(buf), "%.9g", v);
+		return std::string(buf);
+	};
 	std::string namesInit;
 	std::string defaultsInit;
+	std::string defaultNormInit;
+	std::string minsInit;
+	std::string maxsInit;
+	std::string stepsInit;
+	std::string unitsInit;
 	for (u32 i = 0; i < numParams; ++i) {
+		const ParamInfo& p = params[i];
+		const double realDefault =
+			p.minValue + (p.maxValue - p.minValue) * p.defaultNorm;
 		if (i > 0) {
 			namesInit += ", ";
 			defaultsInit += ", ";
+			defaultNormInit += ", ";
+			minsInit += ", ";
+			maxsInit += ", ";
+			stepsInit += ", ";
+			unitsInit += ", ";
 		}
-		namesInit += "\"" + EscapeCppString(paramNames[i]) + "\"";
-		defaultsInit += (i == 0 ? "1.0" : "0.5");
+		namesInit += "\"" + EscapeCppString(p.name) + "\"";
+		defaultsInit += fmtD(realDefault);
+		defaultNormInit += fmtD(p.defaultNorm);
+		minsInit += fmtD(p.minValue);
+		maxsInit += fmtD(p.maxValue);
+		stepsInit += fmtD(p.step);
+		unitsInit += "\"" + EscapeCppString(p.unit) + "\"";
 	}
 	if (numParams == 0) {
 		namesInit = "\"\"";
 		defaultsInit = "0.5";
+		defaultNormInit = "0.5";
+		minsInit = "0";
+		maxsInit = "1";
+		stepsInit = "0";
+		unitsInit = "\"\"";
 	}
 
 	std::string featuresInit;
@@ -728,9 +777,16 @@ constexpr uint32_t kNumInputs = @@NUM_INPUTS@@u;
 constexpr uint32_t kNumOutputs = @@NUM_OUTPUTS@@u;
 
 // Parameters generated from the UI design (knobs/sliders, in tree order).
-// Values are normalized 0..1; the first parameter defaults to unity gain.
+// kParamDefaults/kParamMins/kParamMaxs/kParamSteps are real-world values;
+// kParamDefaultNorm is the normalized [0,1] default. The first parameter
+// defaults to unity gain.
 constexpr const char* kParamNames[] = { @@PARAM_NAMES@@ };
 constexpr double kParamDefaults[] = { @@PARAM_DEFAULTS@@ };
+constexpr double kParamDefaultNorm[] = { @@PARAM_DEFAULT_NORM@@ };
+constexpr double kParamMins[] = { @@PARAM_MINS@@ };
+constexpr double kParamMaxs[] = { @@PARAM_MAXS@@ };
+constexpr double kParamSteps[] = { @@PARAM_STEPS@@ };
+constexpr const char* kParamUnits[] = { @@PARAM_UNITS@@ };
 constexpr uint32_t kNumParams = @@NUM_PARAMS@@u;
 
 } // namespace
@@ -860,8 +916,8 @@ bool ParamsGetInfo(const clap_plugin_t*, uint32_t param_index, clap_param_info_t
 	info->cookie = nullptr;
 	std::snprintf(info->name, sizeof(info->name), "%s", kParamNames[param_index]);
 	info->module[0] = '\0';
-	info->min_value = 0.0;
-	info->max_value = 1.0;
+	info->min_value = kParamMins[param_index];
+	info->max_value = kParamMaxs[param_index];
 	info->default_value = kParamDefaults[param_index];
 	return true;
 }
@@ -875,7 +931,11 @@ bool ParamsGetValue(const clap_plugin_t* plugin, clap_id param_id, double* out_v
 bool ParamsValueToText(const clap_plugin_t*, clap_id param_id, double value,
 					   char* out_buffer, uint32_t out_buffer_capacity) {
 	if (param_id < 1 || param_id > kNumParams) return false;
-	std::snprintf(out_buffer, out_buffer_capacity, "%.3f", value);
+	if (kParamUnits[param_id - 1][0] != '\0')
+		std::snprintf(out_buffer, out_buffer_capacity, "%.3f %s", value,
+					  kParamUnits[param_id - 1]);
+	else
+		std::snprintf(out_buffer, out_buffer_capacity, "%.3f", value);
 	return true;
 }
 
@@ -1015,6 +1075,7 @@ const clap_plugin_entry_t clap_entry = {
 // ---------------------------------------------------------------------------
 
 #include "public.sdk/source/vst/vstsinglecomponenteffect.h"
+#include "public.sdk/source/vst/vstparameters.h"
 #include "public.sdk/source/main/pluginfactory.h"
 #include "pluginterfaces/base/funknownimpl.h"
 #include "pluginterfaces/base/ibstream.h"
@@ -1085,9 +1146,15 @@ public:
 @@EVENT_INPUT@@		for (uint32_t i = 0; i < kNumParams; ++i) {
 			TChar title[128];
 			Utf8ToTChar(kParamNames[i], title, 128);
-			parameters.addParameter(title, nullptr, kStepCountContinuous,
-									kParamDefaults[i], ParameterInfo::kCanAutomate,
-									static_cast<ParamID>(i + 1));
+			TChar units[128];
+			Utf8ToTChar(kParamUnits[i], units, 128);
+			const int32_t stepCount = kParamSteps[i] > 0.0
+				? static_cast<int32_t>((kParamMaxs[i] - kParamMins[i]) / kParamSteps[i])
+				: kStepCountContinuous;
+			parameters.addParameter(new RangeParameter(
+				title, static_cast<ParamID>(i + 1), units, kParamMins[i],
+				kParamMaxs[i], kParamDefaults[i], stepCount,
+				ParameterInfo::kCanAutomate));
 		}
 		return result;
 	}
@@ -1130,7 +1197,7 @@ public:
 
 	tresult PLUGIN_API setState(IBStream* state) SMTG_OVERRIDE {
 		for (uint32_t i = 0; i < kNumParams; ++i) {
-			double v = kParamDefaults[i];
+			double v = kParamDefaultNorm[i];
 			int32 read = 0;
 			if (state->read(&v, sizeof(v), &read) != kResultOk || read != sizeof(v))
 				return kResultFalse;
@@ -1142,7 +1209,7 @@ public:
 
 	tresult PLUGIN_API getState(IBStream* state) SMTG_OVERRIDE {
 		for (uint32_t i = 0; i < kNumParams; ++i) {
-			double v = kParamDefaults[i];
+			double v = kParamDefaultNorm[i];
 			if (auto* p = parameters.getParameter(static_cast<ParamID>(i + 1)))
 				v = p->getNormalized();
 			int32 written = 0;
@@ -1278,7 +1345,8 @@ public:
 			std::unique_ptr<AAX_IParameter> param(new AAX_CParameter<float>(
 				id, AAX_CString(kParamNames[i]),
 				static_cast<float>(kParamDefaults[i]),
-				AAX_CLinearTaperDelegate<float>(0.0f, 1.0f),
+				AAX_CLinearTaperDelegate<float>(static_cast<float>(kParamMins[i]),
+												static_cast<float>(kParamMaxs[i])),
 				AAX_CNumberDisplayDelegate<float>(), true));
 			param->SetType(AAX_eParameterType_Continuous);
 			mParameterManager.AddParameter(param.release());
@@ -1373,6 +1441,15 @@ AAX_Result GetEffectDescriptions(AAX_ICollection* outCollection) {
 
 namespace {
 
+AudioUnitParameterUnit UnitFromString(const char* u) {
+	if (std::strcmp(u, "Hz") == 0) return kAudioUnitParameterUnit_Hertz;
+	if (std::strcmp(u, "dB") == 0) return kAudioUnitParameterUnit_Decibels;
+	if (std::strcmp(u, "%") == 0) return kAudioUnitParameterUnit_Percent;
+	if (std::strcmp(u, "s") == 0) return kAudioUnitParameterUnit_Seconds;
+	if (std::strcmp(u, "ms") == 0) return kAudioUnitParameterUnit_Milliseconds;
+	return kAudioUnitParameterUnit_Generic;
+}
+
 class AeAU final : public AUEffectBase {
 public:
 	AeAU(AudioComponentInstanceStorage inInstanceStorage)
@@ -1400,9 +1477,11 @@ public:
 		std::strncpy(outParameterInfo.name, kParamNames[inParameterID - 1],
 					 sizeof(outParameterInfo.name) - 1);
 		outParameterInfo.name[sizeof(outParameterInfo.name) - 1] = '\0';
-		outParameterInfo.unit = kAudioUnitParameterUnit_Generic;
-		outParameterInfo.minValue = 0.0f;
-		outParameterInfo.maxValue = 1.0f;
+		outParameterInfo.unit = UnitFromString(kParamUnits[inParameterID - 1]);
+		outParameterInfo.minValue =
+			static_cast<Float32>(kParamMins[inParameterID - 1]);
+		outParameterInfo.maxValue =
+			static_cast<Float32>(kParamMaxs[inParameterID - 1]);
 		outParameterInfo.defaultValue =
 			static_cast<Float32>(kParamDefaults[inParameterID - 1]);
 		outParameterInfo.flags = kAudioUnitParameterFlag_IsWritable |
@@ -1478,6 +1557,11 @@ extern "C" void* AeAUFactory(void* inComponentInstanceStorage) {
 	ReplaceAll(s, "@@NUM_OUTPUTS@@", std::to_string(d.numOutputs));
 	ReplaceAll(s, "@@PARAM_NAMES@@", namesInit);
 	ReplaceAll(s, "@@PARAM_DEFAULTS@@", defaultsInit);
+	ReplaceAll(s, "@@PARAM_DEFAULT_NORM@@", defaultNormInit);
+	ReplaceAll(s, "@@PARAM_MINS@@", minsInit);
+	ReplaceAll(s, "@@PARAM_MAXS@@", maxsInit);
+	ReplaceAll(s, "@@PARAM_STEPS@@", stepsInit);
+	ReplaceAll(s, "@@PARAM_UNITS@@", unitsInit);
 	ReplaceAll(s, "@@NUM_PARAMS@@", std::to_string(numParams));
 	ReplaceAll(s, "@@FEATURES@@", featuresInit);
 	ReplaceAll(s, "@@VST3_UID@@", uidBuf);

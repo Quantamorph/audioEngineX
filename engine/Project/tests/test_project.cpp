@@ -151,6 +151,11 @@ void TestAeuRoundTrip() {
 	knob.w = 64.0f;
 	knob.h = 64.0f;
 	knob.parameterIndex = 0;
+	knob.minValue = 20.0f;
+	knob.maxValue = 20000.0f;
+	knob.defaultValue = 0.25f;
+	knob.stepValue = 10.0f;
+	knob.unit = "Hz";
 	t.root.children.push_back(knob);
 
 	AeuNode label;
@@ -167,6 +172,11 @@ void TestAeuRoundTrip() {
 		Check(r.Value().CountNodes() == 3, "count nodes");
 		const AeuNode& k = r.Value().root.children[0];
 		Check(k.kind == AeuNodeKind::Knob && k.parameterIndex == 0, "knob binding");
+		Check(k.minValue == 20.0f && k.maxValue == 20000.0f, "knob range roundtrip");
+		Check(k.defaultValue == 0.25f && k.stepValue == 10.0f, "knob default/step roundtrip");
+		Check(k.unit == "Hz", "knob unit roundtrip");
+		Check(k.ToReal(0.25f) == 5015.0f, "knob ToReal");
+		Check(k.ToNormalized(5015.0f) == 0.25f, "knob ToNormalized");
 		Check(r.Value().root.children[1].text == "Gain", "label text");
 	}
 }

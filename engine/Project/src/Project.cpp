@@ -228,6 +228,15 @@ Json AeuNode::ToJson() const {
 	n.Set("fontSize", Json(static_cast<int>(fontSize)));
 	n.Set("text", Json(text));
 	n.Set("parameterIndex", Json(parameterIndex));
+	if (minValue != 0.0f)
+		n.Set("minValue", Json(static_cast<double>(minValue)));
+	if (maxValue != 1.0f)
+		n.Set("maxValue", Json(static_cast<double>(maxValue)));
+	if (defaultValue != 0.5f)
+		n.Set("defaultValue", Json(static_cast<double>(defaultValue)));
+	if (stepValue != 0.0f)
+		n.Set("stepValue", Json(static_cast<double>(stepValue)));
+	if (!unit.Empty()) n.Set("unit", Json(unit));
 	if (!children.empty()) {
 		Json a = Json::Array();
 		for (const auto& c : children) a.PushBack(c.ToJson());
@@ -251,6 +260,11 @@ Result<AeuNode> AeuNode::FromJson(const Json& json) {
 	if (const Json* v = json.Find("fontSize")) if (v->IsNumber()) n.fontSize = static_cast<f32>(v->AsNumber());
 	if (const Json* v = json.Find("text")) if (v->IsString()) n.text = v->AsString();
 	if (const Json* v = json.Find("parameterIndex")) if (v->IsNumber()) n.parameterIndex = static_cast<i32>(v->AsNumber());
+	if (const Json* v = json.Find("minValue")) if (v->IsNumber()) n.minValue = static_cast<f32>(v->AsNumber());
+	if (const Json* v = json.Find("maxValue")) if (v->IsNumber()) n.maxValue = static_cast<f32>(v->AsNumber());
+	if (const Json* v = json.Find("defaultValue")) if (v->IsNumber()) n.defaultValue = static_cast<f32>(v->AsNumber());
+	if (const Json* v = json.Find("stepValue")) if (v->IsNumber()) n.stepValue = static_cast<f32>(v->AsNumber());
+	if (const Json* v = json.Find("unit")) if (v->IsString()) n.unit = v->AsString();
 
 	if (const Json* c = json.Find("children")) {
 		if (!c->IsArray()) return Error(String("AEU children must be an array"));

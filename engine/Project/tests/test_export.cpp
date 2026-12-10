@@ -100,6 +100,14 @@ void TestExportWritesBundle() {
 		Check(s.find("GetEffectDescriptions") != std::string::npos, "source has AAX describe");
 		Check(s.find("AE_FORMAT_AU") != std::string::npos, "source guards AU");
 		Check(s.find("AeAUFactory") != std::string::npos, "source has AU factory");
+		Check(s.find("kParamMins[] = { 0, 0, 0, 0 }") != std::string::npos,
+			  "source has param mins");
+		Check(s.find("kParamMaxs[] = { 1, 1, 1, 1 }") != std::string::npos,
+			  "source has param maxs");
+		Check(s.find("RangeParameter") != std::string::npos,
+			  "source uses VST3 RangeParameter");
+		Check(s.find("CLAP_EXT_STATE") != std::string::npos,
+			  "source has clap.state");
 	}
 
 	// CMake presets carry the VS 2026 + Ninja presets.
@@ -262,6 +270,43 @@ void TestExportWritesBundle() {
 	File::RemoveAll(dir);
 }
 
+void TestExportParamRanges() {
+	Path dir = File::TempDirectory().Value().Child("ae_export_ranges_test");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+
+	AeuTree t;
+	t.root.kind = AeuNodeKind::Panel;
+	t.root.w = 320.0f;
+	t.root.h = 240.0f;
+	AeuNode knob;
+	knob.kind = AeuNodeKind::Knob;
+	knob.text = "Frequency";
+	knob.parameterIndex = 0;
+	knob.minValue = 20.0f;
+	knob.maxValue = 20000.0f;
+	knob.defaultValue = 0.25f;
+	knob.stepValue = 10.0f;
+	knob.unit = "Hz";
+	t.root.children.push_back(knob);
+	req.aeu = t;
+
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "ranges export ok");
+	if (!r) return;
+	auto src = File::ReadAllText(r.Value().pluginSourceFile);
+	Check(src.HasValue(), "ranges source readable");
+	if (!src) return;
+	const std::string& s = src.Value().Std();
+	Check(s.find("kParamMins[] = { 20 }") != std::string::npos, "ranges mins emitted");
+	Check(s.find("kParamMaxs[] = { 20000 }") != std::string::npos, "ranges maxs emitted");
+	Check(s.find("kParamDefaults[] = { 5015 }") != std::string::npos,
+		  "ranges real default emitted");
+	Check(s.find("kParamSteps[] = { 10 }") != std::string::npos, "ranges steps emitted");
+	Check(s.find("kParamUnits[] = { \"Hz\" }") != std::string::npos,
+		  "ranges units emitted");
+}
+
 void TestValidationGate() {
 	Path dir = File::TempDirectory().Value().Child("ae_export_bad");
 	File::RemoveAll(dir);
@@ -287,6 +332,7 @@ void TestValidationGate() {
 
 int main() {
 	TestExportWritesBundle();
+	TestExportParamRanges();
 	TestValidationGate();
 
 	if (g_failures != 0) {
