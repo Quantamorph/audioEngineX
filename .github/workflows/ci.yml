@@ -104,18 +104,23 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/Qt
-          key: qt-6.7.3-win64-qtsvg-v2
+          key: qt-win64-qtsvg-v3
 
       - name: Install Qt via aqtinstall
         if: steps.qt-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           python -m pip install --upgrade pip aqtinstall
-          echo "Available architectures for Qt 6.7.3:"
-          python -m aqt list-qt windows desktop --arch 6.7.3 || true
-          python -m aqt install-qt windows desktop 6.7.3 win64_msvc2022_64 -m qtsvg --outputdir "$RUNNER_TEMP/Qt" || \
-          python -m aqt install-qt windows desktop 6.7.3 win64_msvc2019_64 -m qtsvg --outputdir "$RUNNER_TEMP/Qt"
-          ls "$RUNNER_TEMP/Qt/6.7.3"
+          for ver_arch in "6.8.3 win64_msvc2022_64" "6.8.2 win64_msvc2022_64" "6.7.3 win64_msvc2019_64"; do
+            set -- $ver_arch
+            echo "=== Trying Qt $1 $2 ==="
+            python -m aqt list-qt windows desktop --modules "$1" "$2" || true
+            if python -m aqt install-qt windows desktop "$1" "$2" -m qtsvg --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2"
+              break
+            fi
+          done
+          find "$RUNNER_TEMP/Qt" -maxdepth 3 -type d | head -20
 
       - name: Setup MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -123,7 +128,7 @@ jobs:
       - name: Configure
         shell: bash
         run: |
-          QT_DIR=$(echo "$RUNNER_TEMP/Qt/6.7.3"/*)
+          QT_DIR=$(find "$RUNNER_TEMP/Qt" -type d -path '*/lib/cmake/Qt6' | head -n1 | sed 's|/lib/cmake/Qt6$||')
           echo "Using Qt from $QT_DIR"
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
