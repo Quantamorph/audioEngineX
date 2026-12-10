@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    name: Engine (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja (macOS/Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            brew install ninja
+          else
+            sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build
+          fi
+
+      - name: Setup MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure
+        shell: bash
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DAE_BUILD_TESTS=ON
+          -DAE_BUILD_DESIGNER=OFF
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --parallel
+
+      - name: Test
+        shell: bash
+        run: ctest --test-dir build --output-on-failure
+
+      # AU CMake branch smoke test: on macOS without an AudioUnitSDK the
+      # .component target must skip cleanly (warning, configure succeeds)
+      # and the CLAP target in the same project must still build.
+      - name: AU branch smoke test (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -o pipefail
+          SMOKE="$RUNNER_TEMP/au-smoke"
+          mkdir -p "$SMOKE"
+          cat > "$SMOKE/CMakeLists.txt" <<EOF
+          cmake_minimum_required(VERSION 3.25)
+          project(au_smoke LANGUAGES CXX)
+          list(APPEND CMAKE_MODULE_PATH "${{ github.workspace }}/engine/Plugin/cmake")
+          include(AEPlugin)
+          ae_add_plugin(ausmoke
+            SOURCES dummy.cpp
+            PLUGIN_NAME "AuSmoke"
+            FORMATS au clap
+            VENDOR "audioEngine"
+            VERSION "1.0.0"
+            BUNDLE_ID "com.audioengine.ausmoke"
+            UNIQUE_ID "AuSm"
+            MANUFACTURER_CODE "AeMn"
+            AU_EXPORT_PREFIX "_AuSmoke"
+            AU_MAIN_TYPE "kAudioUnitType_Effect"
+            AU_SUBTYPE "AuSm"
+            NUM_INPUTS 2
+            NUM_OUTPUTS 2)
+          EOF
+          echo 'int ae_dummy() { return 0; }' > "$SMOKE/dummy.cpp"
+          cmake -S "$SMOKE" -B "$SMOKE/out" -G Ninja \
+            -DAE_CLAP_INCLUDE_DIR="${{ github.workspace }}/engine/Plugin/third_party/clap/include" \
+            2>&1 | tee "$SMOKE/configure.log"
+          grep -q "skipping .component target" "$SMOKE/configure.log"
+          cmake --build "$SMOKE/out" --target ausmoke_clap
+
+  designer:
+    name: Designer (Windows + Qt)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt
+        id: qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.*'
+          modules: qtsvg
+          cache: true
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure
+        shell: bash
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DAE_BUILD_TESTS=ON
+          -DAE_BUILD_DESIGNER=ON
+          -DCMAKE_PREFIX_PATH="${{ steps.qt.outputs.qtdir }}"
+
+      - name: Build Designer app
+        shell: bash
+        run: cmake --build build --target ae_designer_app --parallel
+
+      - name: Test (Designer)
+        shell: bash
+        run: ctest --test-dir build -R designer --output-on-failure
