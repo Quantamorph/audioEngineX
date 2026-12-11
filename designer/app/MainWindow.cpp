@@ -682,7 +682,7 @@ static Path FindClapIncludeDir() {
 	return Path();
 }
 
-Path MainWindow::ExportForIde(const Path& folder) {
+Path MainWindow::ExportForIde(const Path& folder, QString* errorOut) {
 	// Export into the project folder without wiping it: generated files are
 	// overwritten, but user edits, extra sources and build dirs (out/) stay.
 	File::CreateDirectories(folder);
@@ -693,7 +693,10 @@ Path MainWindow::ExportForIde(const Path& folder) {
 	req.outputDir = folder;
 	req.clapIncludeDir = FindClapIncludeDir();
 	auto manifest = ExportBundle::Export(req);
-	if (!manifest) return Path();
+	if (!manifest) {
+		if (errorOut) *errorOut = Qs(manifest.Error().Message());
+		return Path();
+	}
 	return folder;
 }
 
@@ -998,9 +1001,13 @@ void MainWindow::OnLaunchIde() {
 
 	// 3) Export the bundle into the project folder (no wipe: IDE edits and
 	// build outputs in the folder survive re-launches).
-	const Path outDir = ExportForIde(folder);
+	QString exportError;
+	const Path outDir = ExportForIde(folder, &exportError);
 	if (outDir.Empty()) {
-		SetStatus("Export failed - cannot launch IDE");
+		SetStatus("Export failed - cannot launch IDE: " + exportError);
+		// Show the offending fields on the Plugin Setup page (same as OnExport).
+		if (setupPage_)
+			setupPage_->RefreshValidation(controller_.GetProject().description);
 		return;
 	}
 

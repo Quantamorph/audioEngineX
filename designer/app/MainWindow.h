@@ -112,7 +112,9 @@ private:
 void SyncAssetsContext();     // push project path/name into the Assets page
 	void RefreshSetup();          // load project fields into the form
 	void SelectIde(int index);    // mark an IDE as the launch target
-	Path ExportForIde(const Path& folder); // export a build bundle into folder, return it
+	// Export a build bundle into folder, return it (empty on failure, with
+	// the export error optionally reported through errorOut).
+	Path ExportForIde(const Path& folder, QString* errorOut = nullptr);
 	// The plugin development folder: build.projectFolder, or prompt the user
 	// to choose one (stored back into the project). Empty Path = cancelled.
 	Path ResolveProjectFolder();
