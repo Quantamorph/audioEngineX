@@ -76,23 +76,24 @@ void PreviewCanvas::ClearConcept() {
 	update();
 }
 
-void PreviewCanvas::SetImage(const std::vector<unsigned char>& pngBytes) {
+bool PreviewCanvas::SetImage(const std::vector<unsigned char>& pngBytes) {
 	if (pngBytes.empty()) {
 		imageMode_ = false;
 		image_ = QImage();
 		update();
-		return;
+		return false;
 	}
 	QImage img = QImage::fromData(pngBytes.data(),
 								  static_cast<int>(pngBytes.size()));
 	if (img.isNull()) {
 		// Not a decodable image: keep the previous mode rather than blanking out.
-		return;
+		return false;
 	}
 	image_ = std::move(img);
 	imageMode_ = true;
 	concept_ = false;
 	update();
+	return true;
 }
 
 static QColor ToQ(u32 argb) {

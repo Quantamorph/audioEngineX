@@ -36,8 +36,10 @@ public:
 
 	// Image mode: show the actual generated PNG (the real AI result) fitted into
 	// the widget at its own aspect ratio, replacing the ratio placeholder. Pass
-	// empty bytes to drop back to the decomposed view-model rendering.
-	void SetImage(const std::vector<unsigned char>& pngBytes);
+	// empty bytes to drop back to the decomposed view-model rendering. Returns
+	// true when the image decoded and is now shown; false when the bytes were
+	// empty or not decodable (the previous mode is kept).
+	bool SetImage(const std::vector<unsigned char>& pngBytes);
 
 	// Loading mode: paint an animated fractal-noise grid of pastel squares while a
 	// generation is in progress. The aspect ratio matches the chosen Plugin Ratio.

@@ -2574,18 +2574,19 @@ void MainWindow::RefreshDesigner() {
 		ApplyConceptPreview();
 		return;
 	}
-	const DesignerViewModel& vm = controller_.BuildViewModel();
-	preview_->SetViewModel(vm);
 	// Show the actual generated image (the real AI result) in the center, in
 	// place of the ratio placeholder. Prefer the selected variation, else the
-	// newest one.
+	// newest one with a decodable image. A restored session can hold variations
+	// whose image files are missing or corrupt (e.g. a truncated stub write);
+	// with nothing usable to show, keep the concept frame rather than falling
+	// through to the placeholder view-model's black boxes.
 	const ai::Variation* sel = session_->Selected();
-	if (!sel && session_->NumVariations() > 0)
-		sel = session_->VariationAt(session_->NumVariations() - 1);
-	if (sel) {
-		const std::vector<u8>& img = VariationImage(sel->id);
-		if (!img.empty()) preview_->SetImage(img);
+	if (sel && preview_->SetImage(VariationImage(sel->id))) return;
+	for (usize i = session_->NumVariations(); i-- > 0;) {
+		const ai::Variation* var = session_->VariationAt(i);
+		if (var && preview_->SetImage(VariationImage(var->id))) return;
 	}
+	ApplyConceptPreview();
 }
 
 f32 MainWindow::selectedRatioW() const {
