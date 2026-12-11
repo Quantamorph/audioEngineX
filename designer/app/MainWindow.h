@@ -54,6 +54,7 @@ class QList;
 namespace ae::designer {
 
 class PreviewCanvas;   // renders a DesignerViewModel with QPainter
+class ProviderPage;    // BYOK Fal.ai connection form (AI Provider page)
 
 class MainWindow final : public QMainWindow {
 	Q_OBJECT
@@ -126,7 +127,6 @@ private:
 	void RefreshSetup();          // load project fields into the form
 	void RefreshSetupValidation(); // reflect export-readiness in the form
 	void PositionAttachPreview();  // keep the reference thumbnail pinned
-	void RefreshProvider();       // reflect connection status in the form
 	void ScanForIdes();           // probe the system for installed IDEs
 	void SelectIde(int index);    // mark an IDE as the launch target
 	void RefreshIdeLauncher();    // update the sidebar launcher + exporter list
@@ -318,10 +318,7 @@ private:
 	bool hoverUpdating_ = false; // reentrancy guard for hover button updates
 
 	// AI Provider page (BYOK Fal.ai).
-	QLineEdit* apiKeyEdit_ = nullptr;
-	QLineEdit* baseUrlEdit_ = nullptr;
-	QLabel* providerStatus_ = nullptr;
-	bool providerConnected_ = false;
+	ProviderPage* providerPage_ = nullptr;
 
 	// Exporter page (IDE scan + launch) and the sidebar launcher button.
 	QList<IdeChoice> ides_;      // detected IDEs, in display order

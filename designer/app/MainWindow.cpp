@@ -4,6 +4,7 @@
 #include "AssetThumbnail.h"
 #include "FlowLayout.h"
 #include "PreviewCanvas.h"
+#include "ProviderPage.h"
 #include "RatioBox.h"
 
 #include <ae/ai/AiPipeline.h>
@@ -614,7 +615,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 	RefreshDesigner();
 	RefreshSetup();
 	RefreshAssets();
-	RefreshProvider();
+	if (providerPage_) providerPage_->RefreshStatus();
 	SetStatus(projectDirty_ ? "Ready (unsaved changes)" : "Ready");
 }
 
@@ -729,7 +730,7 @@ void MainWindow::OnNewProject() {
 	RefreshDesigner();
 	RefreshSetup();
 	RefreshAssets();
-	RefreshProvider();
+	if (providerPage_) providerPage_->RefreshStatus();
 	ShowPage(0);
 	UpdateWindowTitle();
 	SetStatus("New project created");
@@ -770,7 +771,7 @@ void MainWindow::LoadProjectPath(const Path& path) {
 	RefreshDesigner();
 	RefreshSetup();
 	RefreshAssets();
-	RefreshProvider();
+	if (providerPage_) providerPage_->RefreshStatus();
 	ShowPage(0);
 	UpdateWindowTitle();
 	SetStatus("Opened project");
@@ -830,7 +831,7 @@ void MainWindow::OnCloseProject() {
 	RefreshDesigner();
 	RefreshSetup();
 	RefreshAssets();
-	RefreshProvider();
+	if (providerPage_) providerPage_->RefreshStatus();
 	ShowPage(0);
 	UpdateWindowTitle();
 	SetStatus("Project closed");
@@ -1772,90 +1773,20 @@ void MainWindow::BuildAssetsPage() {
 }
 
 void MainWindow::BuildProviderPage() {
-	auto* page = new QWidget(stack_);
-	page->setStyleSheet("QWidget { background:#ffffff; }");
-	auto* v = new QVBoxLayout(page);
-	v->setAlignment(Qt::AlignHCenter);
-	v->setContentsMargins(24, 40, 24, 24);
-	v->setSpacing(18);
-
-	auto* title = new QLabel("AI Provider", page);
-	title->setStyleSheet("color:#202123; font-size:22px; font-weight:600;");
-	v->addWidget(title);
-
-	auto* sub = new QLabel("Connect your own Fal.ai account (BYOK) to generate plugin UIs",
-						  page);
-	sub->setStyleSheet("color:#8a8a8f; font-size:14px;");
-	v->addWidget(sub);
-
-	auto* card = new QFrame(page);
-	card->setMaximumWidth(560);
-	card->setStyleSheet(
-		"QFrame { background:transparent; border:none; }");
-	auto* form = new QFormLayout(card);
-	form->setContentsMargins(28, 28, 28, 28);
-	form->setSpacing(14);
-	form->setLabelAlignment(Qt::AlignRight);
-
-	auto mk = [page](const QString& ph) {
-		auto* e = new QLineEdit(page);
-		e->setPlaceholderText(ph);
-		e->setStyleSheet(
-			"QLineEdit { background:#ffffff; border:1px solid #d9d9e0; border-radius:8px;"
-			" padding:8px 12px; color:#202123; font-size:14px; }");
-		return e;
-	};
-	apiKeyEdit_ = mk("Fal.ai API key (kebab-...)"); // never persisted
-	apiKeyEdit_->setEchoMode(QLineEdit::Password);
-	baseUrlEdit_ = mk("https://queue.fal.run");
-	baseUrlEdit_->setText("https://queue.fal.run");
-
-	providerStatus_ = new QLabel(card);
-	providerStatus_->setStyleSheet("color:#8a8a8f; font-size:13px;");
-
-	form->addRow("API Key", apiKeyEdit_);
-	form->addRow("Base URL", baseUrlEdit_);
-	form->addRow("Status", providerStatus_);
-	v->addWidget(card);
-
-	auto* connectBtn = new QPushButton("Connect", page);
-	connectBtn->setMaximumWidth(560);
-	connectBtn->setStyleSheet(
-		"QPushButton { background:#10a37f; color:white; border:none; border-radius:10px;"
-		" padding:11px; font-size:15px; font-weight:600; }"
-		"QPushButton:hover { background:#0e8e6d; }");
-	v->addWidget(connectBtn);
-	connect(connectBtn, &QPushButton::clicked, this, &MainWindow::OnConnectProvider);
-
-	auto* testBtn = new QPushButton("Test Key", page);
-	testBtn->setMaximumWidth(560);
-	testBtn->setStyleSheet(
-		"QPushButton { background:#ffffff; color:#202123; border:1px solid #d9d9e0;"
-		" border-radius:10px; padding:11px; font-size:15px; }"
-		"QPushButton:hover { background:#f0f0f3; }");
-	v->addWidget(testBtn);
-	connect(testBtn, &QPushButton::clicked, this, &MainWindow::OnTestProvider);
-
-	v->addStretch();
-	stack_->addWidget(page);
-}
-
-void MainWindow::RefreshProvider() {
-	if (!providerStatus_) return;
-	if (providerConnected_)
-		providerStatus_->setText("Connected - the Designer chat now uses Fal.ai");
-	else
-		providerStatus_->setText("Not connected - using the offline demo provider");
+	providerPage_ = new ProviderPage(stack_);
+	connect(providerPage_, &ProviderPage::connectRequested, this, &MainWindow::OnConnectProvider);
+	connect(providerPage_, &ProviderPage::testRequested, this, &MainWindow::OnTestProvider);
+	stack_->addWidget(providerPage_);
 }
 
 void MainWindow::OnConnectProvider() {
-	const String key(apiKeyEdit_->text().toStdString());
+	const String key(providerPage_->ApiKey().toStdString());
 	// The model id comes from the Designer chat picker so it stays switchable;
 	// fall back to a sensible default only if nothing is selected.
 	String model(modelCombo_ && !modelCombo_->currentData().isNull()
 					 ? modelCombo_->currentData().toString().toStdString()
 					 : String("openai/gpt-image-2"));
-	String base(baseUrlEdit_->text().toStdString());
+	String base(providerPage_->BaseUrl().toStdString());
 	if (base.Empty()) base = "https://queue.fal.run";
 
 	ai::FalProviderConfig cfg;
@@ -1863,10 +1794,8 @@ void MainWindow::OnConnectProvider() {
 	cfg.modelId = model;
 	cfg.baseUrl = base;
 	if (auto v = cfg.Validate(); !v) {
-		providerConnected_ = false;
-		RefreshProvider();
-		providerStatus_->setStyleSheet("color:#c0392b; font-size:13px;");
-		providerStatus_->setText(QString::fromStdString(v.Error().Message().Std()));
+		providerPage_->SetConnected(false);
+		providerPage_->ShowError(QString::fromStdString(v.Error().Message().Std()));
 		SetStatus("AI Provider: " + QString::fromStdString(v.Error().Message().Std()));
 		return;
 	}
@@ -1897,25 +1826,23 @@ void MainWindow::OnConnectProvider() {
 	if (variationList_) RebuildVariationList(false);
 	RefreshDesigner();
 
-	providerConnected_ = true;
-	providerStatus_->setStyleSheet("color:#10a37f; font-size:13px;");
-	RefreshProvider();
+	providerPage_->SetConnected(true);
+	providerPage_->ShowOk("Connected - the Designer chat now uses Fal.ai");
 	SetStatus("AI Provider connected (Fal.ai)");
 }
 
 void MainWindow::OnTestProvider() {
 	ai::FalProviderConfig cfg;
-	cfg.apiKey = String(apiKeyEdit_->text().toStdString());
+	cfg.apiKey = String(providerPage_->ApiKey().toStdString());
 	// Validate against the currently selected chat model (switchable).
 	cfg.modelId = modelCombo_ && !modelCombo_->currentData().isNull()
 					  ? String(modelCombo_->currentData().toString().toStdString())
 					  : String("openai/gpt-image-2");
-	cfg.baseUrl = baseUrlEdit_->text().isEmpty()
+	cfg.baseUrl = providerPage_->BaseUrl().isEmpty()
 					  ? String("https://queue.fal.run")
-					  : String(baseUrlEdit_->text().toStdString());
+					  : String(providerPage_->BaseUrl().toStdString());
 	if (auto v = cfg.Validate(); !v) {
-		providerStatus_->setStyleSheet("color:#c0392b; font-size:13px;");
-		providerStatus_->setText(QString::fromStdString(v.Error().Message().Std()));
+		providerPage_->ShowError(QString::fromStdString(v.Error().Message().Std()));
 		return;
 	}
 	QtHttpClient client;
@@ -1932,12 +1859,9 @@ void MainWindow::OnTestProvider() {
 					 cfg.modelId.Std().c_str());
 	}
 	if (r) {
-		providerStatus_->setStyleSheet("color:#10a37f; font-size:13px;");
-		providerStatus_->setText("Key valid - Fal.ai accepted the credentials");
+		providerPage_->ShowOk("Key valid - Fal.ai accepted the credentials");
 	} else {
-		providerStatus_->setStyleSheet("color:#c0392b; font-size:13px;");
-		providerStatus_->setText(
-			QString::fromStdString(r.Error().Message().Std()));
+		providerPage_->ShowError(QString::fromStdString(r.Error().Message().Std()));
 	}
 }
 
@@ -3998,7 +3922,7 @@ void MainWindow::OnUploadCustomElements() {
 }
 
 void MainWindow::OnExtractBackground(int row) {
-	if (!providerConnected_) {
+	if (!providerPage_ || !providerPage_->Connected()) {
 		SetStatus("Fal.ai key not connected - connect on the AI Provider page to extract");
 		return;
 	}
@@ -4195,7 +4119,7 @@ void MainWindow::OnExtractBackground(int row) {
 }
 
 void MainWindow::OnExtractElements(int row) {
-	if (!providerConnected_) {
+	if (!providerPage_ || !providerPage_->Connected()) {
 		SetStatus("Fal.ai key not connected - connect on the AI Provider page to extract");
 		return;
 	}
