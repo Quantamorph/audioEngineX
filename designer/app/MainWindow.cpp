@@ -1224,6 +1224,8 @@ void MainWindow::OnGenerate() {
 	ReloadVariationImages();
 	// Rebuild the carousel with the newest variation at the left.
 	RebuildVariationList(true);
+	// Refresh the MASTER PLUGIN UI gallery so the new variation shows there too.
+	RefreshAssets();
 	// Show the freshly generated image in the center preview.
 	RefreshDesigner();
 	designerPage_->ClearPrompt();
