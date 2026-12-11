@@ -1584,18 +1584,19 @@ AAX_Result GetEffectDescriptions(AAX_ICollection* outCollection) {
 
 #if defined(AE_FORMAT_AU)
 // ---------------------------------------------------------------------------
-// Audio Unit entry point (AUv2 .component via AUEffectBase; macOS only).
+// Audio Unit entry point (AUv2 .component; macOS only).
 // Requires the AudioUnitSDK (AUBase sources) - see AE_AU_SDK_DIR.
+// Effects use AUEffectBase; synths/MIDI inputs use AUMusicDeviceBase so
+// hosts can send notes (MusicDeviceStartNote -> StartNote/StopNote).
 // ---------------------------------------------------------------------------
 
 #include <AudioUnit/AudioUnit.h>
 #include "AUBase.h"
 #include "AUEffectBase.h"
-
-// Note: AUEffectBase receives no MIDI. Synth/MIDI AU (AUMusicDeviceBase)
-// is not generated yet; AU exports are effects.
+#include "AUMusicDeviceBase.h"
 
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -1693,11 +1694,130 @@ private:
 	float mValues[kNumParams > 0 ? kNumParams : 1];
 };
 
+// Synth/MIDI-input AU: AUMusicDeviceBase receives host notes via
+// StartNote/StopNote (dispatched by the base Render before
+// ProcessBufferLists). Renders the template voice when kIsSynth,
+// otherwise passes input through with the first parameter as gain
+// (same semantics as the CLAP/VST3 templates).
+class AeAUSynth final : public AUMusicDeviceBase {
+public:
+	AeAUSynth(AudioComponentInstanceStorage inInstanceStorage)
+		: AUMusicDeviceBase(inInstanceStorage) {
+		for (uint32_t i = 0; i < kNumParams; ++i)
+			mValues[i] = static_cast<float>(kParamDefaults[i]);
+	}
+
+	ComponentResult Initialize() override {
+		return AUMusicDeviceBase::Initialize();
+	}
+
+	bool SupportsTail() override { return true; }
+	Float64 GetTailTime() override { return 0.0; }
+
+	void StartNote(MusicNoteNumber inNoteNumber,
+				   MusicVelocity inVelocity,
+				   UInt32 /*inInstrumentNumber*/,
+				   UInt32 /*inChannel*/,
+				   MusicTimeStamp /*inNoteDuration*/,
+				   MusicTimeStamp /*inNoteOffset*/) override {
+		mSynth.NoteOn(static_cast<int>(inNoteNumber),
+					  static_cast<float>(inVelocity) / 127.0f);
+	}
+
+	void StopNote(MusicNoteNumber inNoteNumber,
+				  UInt32 /*inChannel*/,
+				  MusicTimeStamp /*inNoteOffset*/) override {
+		mSynth.NoteOff(static_cast<int>(inNoteNumber));
+	}
+
+	void GetParameterInfo(AudioUnitScope inScope,
+						  AudioUnitParameterID inParameterID,
+						  AudioUnitParameterInfo& outParameterInfo) override {
+		if (inScope != kAudioUnitScope_Global || inParameterID < 1 ||
+			inParameterID > kNumParams) {
+			outParameterInfo.name[0] = '\0';
+			outParameterInfo.flags = 0;
+			return;
+		}
+		std::strncpy(outParameterInfo.name, kParamNames[inParameterID - 1],
+					 sizeof(outParameterInfo.name) - 1);
+		outParameterInfo.name[sizeof(outParameterInfo.name) - 1] = '\0';
+		outParameterInfo.unit = UnitFromString(kParamUnits[inParameterID - 1]);
+		outParameterInfo.minValue =
+			static_cast<Float32>(kParamMins[inParameterID - 1]);
+		outParameterInfo.maxValue =
+			static_cast<Float32>(kParamMaxs[inParameterID - 1]);
+		outParameterInfo.defaultValue =
+			static_cast<Float32>(kParamDefaults[inParameterID - 1]);
+		outParameterInfo.flags = kAudioUnitParameterFlag_IsWritable |
+								 kAudioUnitParameterFlag_IsReadable;
+	}
+
+	ComponentResult GetParameter(AudioUnitParameterID inParameterID,
+								 AudioUnitScope inScope,
+								 AudioUnitElementInstance inElement,
+								 Float32& outValue) override {
+		if (inParameterID < 1 || inParameterID > kNumParams)
+			return kAudioUnitErr_InvalidParameter;
+		outValue = mValues[inParameterID - 1];
+		return noErr;
+	}
+
+	ComponentResult SetParameter(AudioUnitParameterID inParameterID,
+								 AudioUnitScope inScope,
+								 AudioUnitElementInstance inElement,
+								 Float32 inValue,
+								 UInt32 inBufferOffsetInFrames) override {
+		if (inParameterID < 1 || inParameterID > kNumParams)
+			return kAudioUnitErr_InvalidParameter;
+		mValues[inParameterID - 1] = inValue;
+		return noErr;
+	}
+
+	ComponentResult ProcessBufferLists(AudioBufferList* inBufferList,
+									   AudioBufferList* outBufferList,
+									   UInt32 inNumFrames,
+									   UInt32 inStartIoCycle) override {
+		const float gain = kNumParams > 0 ? mValues[0] : 1.0f;
+		const double sampleRate =
+			GetOutputElement()->GetStreamFormat().mSampleRate;
+		std::vector<float> mono;
+		if (kIsSynth) {
+			mono.resize(inNumFrames);
+			for (UInt32 i = 0; i < inNumFrames; ++i)
+				mono[i] = mSynth.Next(sampleRate) * gain;
+		}
+		const UInt32 numOut = outBufferList ? outBufferList->mNumberBuffers : 0;
+		for (UInt32 ch = 0; ch < numOut; ++ch) {
+			float* outCh = outBufferList->mBuffers[ch].mData
+				? static_cast<float*>(outBufferList->mBuffers[ch].mData)
+				: nullptr;
+			if (!outCh) continue;
+			const float* inCh =
+				(inBufferList && ch < inBufferList->mNumberBuffers &&
+				 inBufferList->mBuffers[ch].mData)
+					? static_cast<const float*>(inBufferList->mBuffers[ch].mData)
+					: nullptr;
+			for (UInt32 i = 0; i < inNumFrames; ++i)
+				outCh[i] = kIsSynth ? mono[i] : (inCh ? inCh[i] * gain : 0.0f);
+		}
+		return noErr;
+	}
+
+private:
+	float mValues[kNumParams > 0 ? kNumParams : 1];
+	TemplateSynth mSynth;
+};
+
 } // namespace
 
 // Bundle factory referenced by Info.plist (AudioComponents/factoryFunction).
+// Synths/MIDI inputs get the music-device class so hosts can send notes;
+// plain effects get AUEffectBase.
 extern "C" void* AeAUFactory(void* inComponentInstanceStorage) {
-	return new AeAU((AudioComponentInstanceStorage)inComponentInstanceStorage);
+	auto* storage = (AudioComponentInstanceStorage)inComponentInstanceStorage;
+	if (kIsSynth || kMidiInput) return new AeAUSynth(storage);
+	return new AeAU(storage);
 }
 
 #endif // AE_FORMAT_AU
