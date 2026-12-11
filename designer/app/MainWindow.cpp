@@ -1523,6 +1523,10 @@ void MainWindow::BuildSetupPage() {
 	fmtAax_ = mkCheck("AAX");
 	fmtClap_ = mkCheck("CLAP");
 	fmtStandalone_ = mkCheck("Standalone");
+	fmtStandalone_->setToolTip(
+		"Standalone console app: renders/processes WAV files without a DAW "
+		"(no audio device needed). Run it with no arguments to render a demo "
+		"signal through the plugin.");
 	synthCheck_ = mkCheck("Plugin is a Synth");
 	midiInCheck_ = mkCheck("MIDI Input");
 	midiOutCheck_ = mkCheck("MIDI Output");
@@ -1556,13 +1560,17 @@ void MainWindow::BuildSetupPage() {
 	aaxManufSpin_ = mkSpin(2147483647);
 	aaxProdSpin_ = mkSpin(2147483647);
 	lv2UriEdit_ = mkEdit("https://vendor.com/plugins/myplugin");
+	lv2UriEdit_->setEnabled(false);
+	lv2UriEdit_->setToolTip(
+		"LV2 export is coming soon. This field is reserved for the LV2 "
+		"plugin URI and is not used yet.");
 	contentV->addWidget(makeSection("Codes & IDs", {
 		{"Manufacturer Code", manufCodeEdit_},
 		{"AU Export Prefix", auPrefixEdit_},
 		{"AU Subtype", auSubtypeEdit_},
 		{"AAX Manufacturer ID", aaxManufSpin_},
 		{"AAX Product ID", aaxProdSpin_},
-		{"LV2 URI", lv2UriEdit_},
+		{"LV2 URI (coming soon)", lv2UriEdit_},
 	}));
 
 	// --- Categories & AU ---

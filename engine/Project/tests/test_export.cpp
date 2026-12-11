@@ -100,6 +100,11 @@ void TestExportWritesBundle() {
 		Check(s.find("GetEffectDescriptions") != std::string::npos, "source has AAX describe");
 		Check(s.find("AE_FORMAT_AU") != std::string::npos, "source guards AU");
 		Check(s.find("AeAUFactory") != std::string::npos, "source has AU factory");
+		Check(s.find("AE_FORMAT_STANDALONE") != std::string::npos,
+			  "source guards Standalone");
+		Check(s.find("int main(") != std::string::npos, "source has standalone main");
+		Check(s.find("AeReadWav") != std::string::npos,
+			  "source has standalone WAV reader");
 		Check(s.find("kParamMins[] = { 0, 0, 0, 0 }") != std::string::npos,
 			  "source has param mins");
 		Check(s.find("kParamMaxs[] = { 1, 1, 1, 1 }") != std::string::npos,
@@ -388,11 +393,41 @@ void TestValidationGate() {
 	File::RemoveAll(dir);
 }
 
+void TestExportStandaloneFormat() {
+	Path dir = File::TempDirectory().Value().Child("ae_export_standalone_test");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	req.project.description.formats =
+		req.project.description.formats | plugin::PluginFormat::Standalone;
+
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "standalone export ok");
+	if (!r) return;
+
+	auto cmake = File::ReadAllText(r.Value().cmakeFile);
+	Check(cmake.HasValue(), "standalone cmake readable");
+	if (cmake) {
+		Check(cmake.Value().Std().find("standalone") != std::string::npos,
+			  "cmake skeleton lists standalone format");
+	}
+	auto readme = File::ReadAllText(r.Value().readmeFile);
+	Check(readme.HasValue(), "standalone readme readable");
+	if (readme) {
+		const std::string& s = readme.Value().Std();
+		Check(s.find("Standalone") != std::string::npos,
+			  "readme documents standalone");
+		Check(s.find("skeleton-only") == std::string::npos,
+			  "readme no longer calls standalone skeleton-only");
+	}
+	File::RemoveAll(dir);
+}
+
 } // namespace
 
 int main() {
 	TestExportWritesBundle();
 	TestExportParamRanges();
+	TestExportStandaloneFormat();
 	TestValidationGate();
 
 	if (g_failures != 0) {

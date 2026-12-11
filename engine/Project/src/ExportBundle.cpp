@@ -76,7 +76,8 @@ String CMakeSkeleton(const ExportRequest& req) {
 	s += "# Real ae_add_plugin (copied from the audioEngine SDK at export time).\n";
 	s += "# Set AE_VST3_SDK_DIR / AE_AAX_SDK_DIR / AE_AU_SDK_DIR to SDK checkouts\n";
 	s += "# to also build the .vst3 / .aaxplugin / .component (CMake presets do\n";
-	s += "# this when configured; AU is macOS-only).\n";
+	s += "# this when configured; AU is macOS-only). The standalone console app\n";
+	s += "# (WAV render, no DAW) needs no SDK.\n";
 	s += "list(APPEND CMAKE_MODULE_PATH \"${CMAKE_CURRENT_SOURCE_DIR}/cmake\")\n";
 	s += "include(AEPlugin)\n\n";
 	s += "ae_add_plugin(" + target + "\n";
@@ -669,8 +670,11 @@ String ReadmeBuildMd(const ExportRequest& req) {
 	s += "  `cmake --preset vscode-ninja -DAE_AU_SDK_DIR=<path-to-AudioUnitSDK>`\n";
 	s += "  produces `bundles/" + d.name.Std() + ".component/` (AUv2). Without\n";
 	s += "  the SDK (or on Windows) configure skips .component with a message.\n";
-	s += "- Standalone is currently skeleton-only (see\n";
-	s += "  `bundles/build-manifest.json`).\n\n";
+	s += "- **Standalone** builds a console app (no DAW, no audio device):\n";
+	s += "  `bundles/" + d.name.Std() + "` (.exe on Windows) renders/processes\n";
+	s += "  WAV files: `<name> [input.wav] [output.wav]` (PCM16/float32 in,\n";
+	s += "  PCM16 out). With no input it renders a demo signal (440 Hz sine,\n";
+	s += "  or a note melody for synths) to smoke-test the DSP anywhere.\n\n";
 	s += "## Source template\n\n";
 	s += "`source/PluginEntry.cpp` contains working CLAP, VST3 and AAX entry points\n";
 	s += "with the descriptor, audio ports and parameters from this export.\n";
@@ -1677,6 +1681,210 @@ extern "C" void* AeAUFactory(void* inComponentInstanceStorage) {
 }
 
 #endif // AE_FORMAT_AU
+
+#if defined(AE_FORMAT_STANDALONE)
+// ---------------------------------------------------------------------------
+// Standalone console app: renders/processes WAV files without a DAW.
+//   <name> [input.wav] [output.wav]
+// With no input it renders a demo signal (440 Hz sine for effects, a short
+// note melody for synths) so the plugin can be smoke-tested anywhere.
+// Parameters use their real defaults (first parameter = linear gain, same
+// template semantics as the other formats). No audio device is opened.
+// ---------------------------------------------------------------------------
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+struct AeWavData {
+	uint32_t sampleRate = 48000;
+	uint32_t channels = 0;
+	std::vector<float> samples; // interleaved
+};
+
+uint32_t AeReadU32(const unsigned char* p) {
+	return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+		   (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint16_t AeReadU16(const unsigned char* p) {
+	return static_cast<uint16_t>(p[0] | (p[1] << 8));
+}
+
+// Minimal WAV reader: PCM16 and float32, interleaved. Returns false on any
+// unsupported/malformed file.
+bool AeReadWav(const char* path, AeWavData& out) {
+	FILE* f = std::fopen(path, "rb");
+	if (!f) return false;
+	std::fseek(f, 0, SEEK_END);
+	const long size = std::ftell(f);
+	std::fseek(f, 0, SEEK_SET);
+	if (size < 44) { std::fclose(f); return false; }
+	std::vector<unsigned char> bytes(static_cast<size_t>(size));
+	if (std::fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) {
+		std::fclose(f);
+		return false;
+	}
+	std::fclose(f);
+	if (std::memcmp(bytes.data(), "RIFF", 4) != 0 ||
+		std::memcmp(bytes.data() + 8, "WAVE", 4) != 0)
+		return false;
+	uint16_t format = 0, channels = 0, bits = 0;
+	uint32_t sampleRate = 0;
+	const unsigned char* data = nullptr;
+	uint32_t dataBytes = 0;
+	for (size_t off = 12; off + 8 <= bytes.size();) {
+		const unsigned char* chunk = bytes.data() + off;
+		const uint32_t chunkSize = AeReadU32(chunk + 4);
+		if (std::memcmp(chunk, "fmt ", 4) == 0 && chunkSize >= 16 &&
+			off + 8 + 16 <= bytes.size()) {
+			format = AeReadU16(chunk + 8);
+			channels = AeReadU16(chunk + 10);
+			sampleRate = AeReadU32(chunk + 12);
+			bits = AeReadU16(chunk + 22);
+		} else if (std::memcmp(chunk, "data", 4) == 0) {
+			data = chunk + 8;
+			dataBytes = chunkSize;
+			if (off + 8 + dataBytes > bytes.size())
+				dataBytes = static_cast<uint32_t>(bytes.size() - (off + 8));
+		}
+		off += 8 + chunkSize + (chunkSize & 1u);
+	}
+	if (!data || channels == 0 || sampleRate == 0) return false;
+	const bool isPcm16 = (format == 1 && bits == 16);
+	const bool isFloat = (format == 3 && bits == 32);
+	if (!isPcm16 && !isFloat) return false;
+	const uint32_t frameBytes = channels * (isPcm16 ? 2u : 4u);
+	const uint32_t frames = dataBytes / frameBytes;
+	out.sampleRate = sampleRate;
+	out.channels = channels;
+	out.samples.resize(static_cast<size_t>(frames) * channels);
+	for (uint32_t i = 0; i < frames * channels; ++i) {
+		if (isPcm16) {
+			const int16_t v = static_cast<int16_t>(AeReadU16(data + i * 2));
+			out.samples[i] = static_cast<float>(v) / 32768.0f;
+		} else {
+			float v = 0.0f;
+			std::memcpy(&v, data + i * 4, 4);
+			out.samples[i] = v;
+		}
+	}
+	return true;
+}
+
+void AeWriteU32(FILE* f, uint32_t v) {
+	const unsigned char b[4] = {static_cast<unsigned char>(v),
+								static_cast<unsigned char>(v >> 8),
+								static_cast<unsigned char>(v >> 16),
+								static_cast<unsigned char>(v >> 24)};
+	std::fwrite(b, 1, 4, f);
+}
+
+void AeWriteU16(FILE* f, uint16_t v) {
+	const unsigned char b[2] = {static_cast<unsigned char>(v),
+								static_cast<unsigned char>(v >> 8)};
+	std::fwrite(b, 1, 2, f);
+}
+
+// PCM16 WAV writer (interleaved float in [-1, 1]).
+bool AeWriteWav(const char* path, const AeWavData& in) {
+	FILE* f = std::fopen(path, "wb");
+	if (!f) return false;
+	const uint32_t dataBytes = static_cast<uint32_t>(in.samples.size() * 2);
+	const uint32_t byteRate = in.sampleRate * in.channels * 2;
+	std::fwrite("RIFF", 1, 4, f);
+	AeWriteU32(f, 36 + dataBytes);
+	std::fwrite("WAVE", 1, 4, f);
+	std::fwrite("fmt ", 1, 4, f);
+	AeWriteU32(f, 16);
+	AeWriteU16(f, 1); // PCM
+	AeWriteU16(f, static_cast<uint16_t>(in.channels));
+	AeWriteU32(f, in.sampleRate);
+	AeWriteU32(f, byteRate);
+	AeWriteU16(f, static_cast<uint16_t>(in.channels * 2));
+	AeWriteU16(f, 16);
+	std::fwrite("data", 1, 4, f);
+	AeWriteU32(f, dataBytes);
+	for (float s : in.samples) {
+		if (s > 1.0f) s = 1.0f;
+		if (s < -1.0f) s = -1.0f;
+		AeWriteU16(f, static_cast<uint16_t>(static_cast<int16_t>(s * 32767.0f)));
+	}
+	const bool ok = std::fclose(f) == 0;
+	return ok;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+	const char* inPath = argc > 1 ? argv[1] : nullptr;
+	const char* outPath = argc > 2 ? argv[2] : "@@PLUGIN_NAME@@_standalone.wav";
+
+	AeWavData in;
+	const bool haveInput = inPath && AeReadWav(inPath, in);
+	if (inPath && !haveInput) {
+		std::fprintf(stderr, "error: cannot read '%s' (PCM16/float32 WAV supported)\n", inPath);
+		return 1;
+	}
+	const uint32_t sampleRate = haveInput ? in.sampleRate : 48000;
+	uint32_t channels = haveInput ? in.channels
+								  : (kNumOutputs > 0 ? kNumOutputs : 2);
+	if (channels == 0) channels = 2;
+	if (channels > 16) channels = 16;
+
+	const float gain = kNumParams > 0 ? static_cast<float>(kParamDefaults[0]) : 1.0f;
+
+	AeWavData out;
+	out.sampleRate = sampleRate;
+	out.channels = channels;
+
+	if (kIsSynth) {
+		// Demo melody (C4 E4 G4 C5, 0.4 s per note) through the template synth.
+		const uint32_t noteLen = sampleRate * 2 / 5;
+		const int notes[4] = {60, 64, 67, 72};
+		out.samples.assign(static_cast<size_t>(noteLen) * 4 * channels, 0.0f);
+		TemplateSynth synth;
+		for (uint32_t n = 0; n < 4; ++n) {
+			synth.NoteOn(notes[n], 0.9f);
+			for (uint32_t i = 0; i < noteLen; ++i) {
+				const float v = synth.Next(static_cast<double>(sampleRate)) * gain;
+				const size_t base = (static_cast<size_t>(n) * noteLen + i) * channels;
+				for (uint32_t c = 0; c < channels; ++c) out.samples[base + c] = v;
+			}
+			synth.NoteOff(notes[n]);
+		}
+	} else if (haveInput) {
+		out.samples = in.samples;
+		for (float& s : out.samples) s *= gain;
+	} else {
+		// Demo signal: 1 s of 440 Hz sine at -6 dB.
+		out.samples.assign(static_cast<size_t>(sampleRate) * channels, 0.0f);
+		for (uint32_t i = 0; i < sampleRate; ++i) {
+			const float v = 0.5f * static_cast<float>(std::sin(6.283185307179586 * 440.0 *
+													static_cast<double>(i) /
+													static_cast<double>(sampleRate)));
+			for (uint32_t c = 0; c < channels; ++c)
+				out.samples[static_cast<size_t>(i) * channels + c] = v;
+		}
+		for (float& s : out.samples) s *= gain;
+	}
+
+	if (!AeWriteWav(outPath, out)) {
+		std::fprintf(stderr, "error: cannot write '%s'\n", outPath);
+		return 1;
+	}
+	const double seconds = channels > 0
+		? static_cast<double>(out.samples.size() / channels) / sampleRate
+		: 0.0;
+	std::printf("@@PLUGIN_NAME@@ standalone: wrote %s (%u Hz, %u ch, %.2f s)\n",
+				outPath, sampleRate, channels, seconds);
+	return 0;
+}
+
+#endif // AE_FORMAT_STANDALONE
 )AEPLUG";
 
 	ReplaceAll(s, "@@PLUGIN_ID@@", EscapeCppString(d.bundleId.Std()));

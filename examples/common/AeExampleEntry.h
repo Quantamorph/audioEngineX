@@ -634,3 +634,226 @@ DEF_CLASS2(INLINE_UID_FROM_FUID(Steinberg::Vst::kProcessorUID),
 END_FACTORY
 
 #endif // AE_FORMAT_VST3
+
+#if defined(AE_FORMAT_STANDALONE)
+// ---------------------------------------------------------------------------
+// Standalone console app: renders/processes WAV files without a DAW.
+//   <name> [input.wav] [output.wav]
+// With no input it renders a demo signal (440 Hz sine for effects, a short
+// note melody for synths) through the processor at its default parameters.
+// No audio device is opened.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct AeExWavData {
+	ae::u32 sampleRate = 48000;
+	ae::u32 channels = 0;
+	std::vector<float> samples; // interleaved
+};
+
+ae::u32 AeExReadU32(const unsigned char* p) {
+	return static_cast<ae::u32>(p[0]) | (static_cast<ae::u32>(p[1]) << 8) |
+		   (static_cast<ae::u32>(p[2]) << 16) | (static_cast<ae::u32>(p[3]) << 24);
+}
+
+uint16_t AeExReadU16(const unsigned char* p) {
+	return static_cast<uint16_t>(p[0] | (p[1] << 8));
+}
+
+// Minimal WAV reader: PCM16 and float32, interleaved. Returns false on any
+// unsupported/malformed file.
+bool AeExReadWav(const char* path, AeExWavData& out) {
+	FILE* f = std::fopen(path, "rb");
+	if (!f) return false;
+	std::fseek(f, 0, SEEK_END);
+	const long size = std::ftell(f);
+	std::fseek(f, 0, SEEK_SET);
+	if (size < 44) { std::fclose(f); return false; }
+	std::vector<unsigned char> bytes(static_cast<size_t>(size));
+	if (std::fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) {
+		std::fclose(f);
+		return false;
+	}
+	std::fclose(f);
+	if (std::memcmp(bytes.data(), "RIFF", 4) != 0 ||
+		std::memcmp(bytes.data() + 8, "WAVE", 4) != 0)
+		return false;
+	uint16_t format = 0, channels = 0, bits = 0;
+	ae::u32 sampleRate = 0;
+	const unsigned char* data = nullptr;
+	ae::u32 dataBytes = 0;
+	for (size_t off = 12; off + 8 <= bytes.size();) {
+		const unsigned char* chunk = bytes.data() + off;
+		const ae::u32 chunkSize = AeExReadU32(chunk + 4);
+		if (std::memcmp(chunk, "fmt ", 4) == 0 && chunkSize >= 16 &&
+			off + 8 + 16 <= bytes.size()) {
+			format = AeExReadU16(chunk + 8);
+			channels = AeExReadU16(chunk + 10);
+			sampleRate = AeExReadU32(chunk + 12);
+			bits = AeExReadU16(chunk + 22);
+		} else if (std::memcmp(chunk, "data", 4) == 0) {
+			data = chunk + 8;
+			dataBytes = chunkSize;
+			if (off + 8 + dataBytes > bytes.size())
+				dataBytes = static_cast<ae::u32>(bytes.size() - (off + 8));
+		}
+		off += 8 + chunkSize + (chunkSize & 1u);
+	}
+	if (!data || channels == 0 || sampleRate == 0) return false;
+	const bool isPcm16 = (format == 1 && bits == 16);
+	const bool isFloat = (format == 3 && bits == 32);
+	if (!isPcm16 && !isFloat) return false;
+	const ae::u32 frameBytes = channels * (isPcm16 ? 2u : 4u);
+	const ae::u32 frames = dataBytes / frameBytes;
+	out.sampleRate = sampleRate;
+	out.channels = channels;
+	out.samples.resize(static_cast<size_t>(frames) * channels);
+	for (ae::u32 i = 0; i < frames * channels; ++i) {
+		if (isPcm16) {
+			const int16_t v = static_cast<int16_t>(AeExReadU16(data + i * 2));
+			out.samples[i] = static_cast<float>(v) / 32768.0f;
+		} else {
+			float v = 0.0f;
+			std::memcpy(&v, data + i * 4, 4);
+			out.samples[i] = v;
+		}
+	}
+	return true;
+}
+
+void AeExWriteU32(FILE* f, ae::u32 v) {
+	const unsigned char b[4] = {static_cast<unsigned char>(v),
+								static_cast<unsigned char>(v >> 8),
+								static_cast<unsigned char>(v >> 16),
+								static_cast<unsigned char>(v >> 24)};
+	std::fwrite(b, 1, 4, f);
+}
+
+void AeExWriteU16(FILE* f, uint16_t v) {
+	const unsigned char b[2] = {static_cast<unsigned char>(v),
+								static_cast<unsigned char>(v >> 8)};
+	std::fwrite(b, 1, 2, f);
+}
+
+// PCM16 WAV writer (interleaved float in [-1, 1]).
+bool AeExWriteWav(const char* path, const AeExWavData& in) {
+	FILE* f = std::fopen(path, "wb");
+	if (!f) return false;
+	const ae::u32 dataBytes = static_cast<ae::u32>(in.samples.size() * 2);
+	const ae::u32 byteRate = in.sampleRate * in.channels * 2;
+	std::fwrite("RIFF", 1, 4, f);
+	AeExWriteU32(f, 36 + dataBytes);
+	std::fwrite("WAVE", 1, 4, f);
+	std::fwrite("fmt ", 1, 4, f);
+	AeExWriteU32(f, 16);
+	AeExWriteU16(f, 1); // PCM
+	AeExWriteU16(f, static_cast<uint16_t>(in.channels));
+	AeExWriteU32(f, in.sampleRate);
+	AeExWriteU32(f, byteRate);
+	AeExWriteU16(f, static_cast<uint16_t>(in.channels * 2));
+	AeExWriteU16(f, 16);
+	std::fwrite("data", 1, 4, f);
+	AeExWriteU32(f, dataBytes);
+	for (float s : in.samples) {
+		if (s > 1.0f) s = 1.0f;
+		if (s < -1.0f) s = -1.0f;
+		AeExWriteU16(f, static_cast<uint16_t>(static_cast<int16_t>(s * 32767.0f)));
+	}
+	const bool ok = std::fclose(f) == 0;
+	return ok;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+	const char* inPath = argc > 1 ? argv[1] : nullptr;
+	const char* outPath = argc > 2 ? argv[2] : AE_EX_NAME "_standalone.wav";
+
+	AeExWavData in;
+	const bool haveInput = inPath && AeExReadWav(inPath, in);
+	if (inPath && !haveInput) {
+		std::fprintf(stderr, "error: cannot read '%s' (PCM16/float32 WAV supported)\n", inPath);
+		return 1;
+	}
+	const ae::u32 sampleRate = haveInput ? in.sampleRate : 48000;
+	ae::u32 channels = haveInput ? in.channels
+								 : static_cast<ae::u32>(AE_EX_NUM_OUTPUTS > 0 ? AE_EX_NUM_OUTPUTS : 2);
+	if (channels == 0) channels = 2;
+	if (channels > 16) channels = 16;
+
+	// Build the input signal (planar). Synths render the demo melody into
+	// zeroed buffers; effects process the input file or a demo sine.
+	ae::u32 frames = 0;
+	std::vector<std::vector<float>> planar;
+	if (AE_EX_IS_SYNTH) {
+		frames = sampleRate * 8 / 5; // 4 notes x 0.4 s
+		planar.assign(channels, std::vector<float>(frames, 0.0f));
+	} else if (haveInput) {
+		frames = static_cast<ae::u32>(in.samples.size() / channels);
+		planar.assign(channels, std::vector<float>(frames, 0.0f));
+		for (ae::u32 i = 0; i < frames; ++i)
+			for (ae::u32 c = 0; c < channels; ++c)
+				planar[c][i] = in.samples[static_cast<size_t>(i) * channels + c];
+	} else {
+		frames = sampleRate; // 1 s demo sine at -6 dB
+		planar.assign(channels, std::vector<float>(frames, 0.0f));
+		for (ae::u32 i = 0; i < frames; ++i) {
+			const float v = 0.5f * static_cast<float>(std::sin(6.283185307179586 * 440.0 *
+				static_cast<double>(i) / static_cast<double>(sampleRate)));
+			for (ae::u32 c = 0; c < channels; ++c) planar[c][i] = v;
+		}
+	}
+
+	AE_EX_PROCESSOR_TYPE processor;
+	ae::ProcessSpec spec;
+	spec.sampleRate = sampleRate;
+	spec.numChannels = channels;
+	spec.maxBlockSize = 4096;
+	processor.Prepare(spec);
+
+	const ae::u32 blockSize = 4096;
+	const ae::u32 noteLen = sampleRate * 2 / 5;
+	const int notes[4] = {60, 64, 67, 72};
+	int currentNote = -1;
+	for (ae::u32 pos = 0; pos < frames; pos += blockSize) {
+		const ae::u32 n = (frames - pos < blockSize) ? (frames - pos) : blockSize;
+		if (AE_EX_IS_SYNTH) {
+			const int idx = static_cast<int>(pos / noteLen);
+			if (idx != currentNote) {
+				if (currentNote >= 0) processor.NoteOff(notes[currentNote]);
+				if (idx < 4) processor.NoteOn(notes[idx], 0.9f);
+				currentNote = idx;
+			}
+		}
+		const float* inPtrs[16] = {};
+		float* outPtrs[16] = {};
+		for (ae::u32 c = 0; c < channels; ++c) {
+			inPtrs[c] = planar[c].data() + pos;
+			outPtrs[c] = planar[c].data() + pos;
+		}
+		processor.ProcessBlock(AE_EX_IS_SYNTH ? nullptr : inPtrs, outPtrs, channels, n);
+	}
+	if (AE_EX_IS_SYNTH && currentNote >= 0 && currentNote < 4)
+		processor.NoteOff(notes[currentNote]);
+
+	AeExWavData out;
+	out.sampleRate = sampleRate;
+	out.channels = channels;
+	out.samples.resize(static_cast<size_t>(frames) * channels);
+	for (ae::u32 i = 0; i < frames; ++i)
+		for (ae::u32 c = 0; c < channels; ++c)
+			out.samples[static_cast<size_t>(i) * channels + c] = planar[c][i];
+
+	if (!AeExWriteWav(outPath, out)) {
+		std::fprintf(stderr, "error: cannot write '%s'\n", outPath);
+		return 1;
+	}
+	const double seconds = channels > 0
+		? static_cast<double>(frames) / static_cast<double>(sampleRate)
+		: 0.0;
+	std::printf("%s standalone: wrote %s (%u Hz, %u ch, %.2f s)\n",
+				AE_EX_NAME, outPath, sampleRate, channels, seconds);
+	return 0;
+}
+
+#endif // AE_FORMAT_STANDALONE

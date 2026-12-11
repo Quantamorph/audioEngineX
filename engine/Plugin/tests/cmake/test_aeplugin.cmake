@@ -64,6 +64,23 @@ if(NOT APPLE AND b)
 endif()
 set(AE_AU_SDK_DIR "")
 
+# Standalone needs no SDK, but the pure helper cannot know about SOURCES;
+# the manifest flips it to buildable when sources are given (like CLAP).
+ae_plugin_format_buildable("standalone" b)
+if(b)
+	message(FATAL_ERROR "FAIL: standalone buildable via pure helper (sources unknown)")
+endif()
+ae_plugin_build_manifest("Gain" "gain" "standalone" js_sa)
+string(FIND "${js_sa}" "\"format\": \"standalone\", \"bundle\": \"Gain\", \"buildable\": false" p_sa)
+if(p_sa EQUAL -1)
+	message(FATAL_ERROR "FAIL: standalone manifest not buildable without sources")
+endif()
+ae_plugin_build_manifest("Gain" "gain" "standalone" js_sa TRUE)
+string(FIND "${js_sa}" "\"format\": \"standalone\", \"bundle\": \"Gain\", \"buildable\": true" p_sa)
+if(p_sa EQUAL -1)
+	message(FATAL_ERROR "FAIL: standalone manifest not buildable with sources")
+endif()
+
 # --- build manifest text is well-formed and complete ---
 ae_plugin_build_manifest("Gain" "gain" "vst3;clap;au" js)
 string(FIND "${js}" "\"plugin\": \"Gain\"" p1)

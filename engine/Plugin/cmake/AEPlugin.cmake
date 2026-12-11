@@ -63,7 +63,8 @@ endfunction()
 # ae_plugin_format_buildable(<fmt> <out_var>)
 # Sets <out_var> to ON when a real binary can be produced for the format in
 # this build. VST3 and AAX have wired SDK seams; AU additionally requires
-# macOS (APPLE). The rest are skeleton-only.
+# macOS (APPLE). CLAP and Standalone need no SDK but do need plugin SOURCES;
+# ae_plugin_build_manifest accounts for that (sources_given).
 function(ae_plugin_format_buildable fmt out_var)
 	string(TOLOWER "${fmt}" f)
 	if((f STREQUAL "vst3" AND AE_VST3_SDK_DIR) OR (f STREQUAL "aax" AND AE_AAX_SDK_DIR) OR (f STREQUAL "au" AND AE_AU_SDK_DIR AND APPLE))
@@ -106,7 +107,7 @@ function(ae_plugin_build_manifest plugin_name target formats out_var)
 		ae_plugin_bundle_name("${f}" "${plugin_name}" bn)
 		ae_plugin_format_buildable("${f}" buildable)
 		string(TOLOWER "${f}" f_l)
-		if(sources_given AND f_l STREQUAL "clap")
+		if(sources_given AND (f_l STREQUAL "clap" OR f_l STREQUAL "standalone"))
 			set(buildable ON)
 		endif()
 		if(buildable)
@@ -187,12 +188,15 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 			else()
 				set(_clap_out "${bundle_root}")
 			endif()
+			# Per-target implib dir: CLAP/VST3/AAX share OUTPUT_NAME, so the
+			# default lib/<name>.lib would collide under parallel builds.
 			set_target_properties(${target}_clap PROPERTIES
 				OUTPUT_NAME "${AE_PLUGIN_NAME}"
 				PREFIX ""
 				SUFFIX ".clap"
 				LIBRARY_OUTPUT_DIRECTORY "${_clap_out}"
-				RUNTIME_OUTPUT_DIRECTORY "${_clap_out}")
+				RUNTIME_OUTPUT_DIRECTORY "${_clap_out}"
+				ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ae_implib/${target}_clap")
 			message(STATUS "ae_add_plugin: CLAP target ${target}_clap -> ${_clap_out}/${AE_PLUGIN_NAME}.clap")
 		elseif(fmt_l STREQUAL "vst3")
 			if(NOT AE_VST3_SDK_DIR)
@@ -209,6 +213,8 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 					add_subdirectory("${AE_VST3_SDK_DIR}" "${CMAKE_BINARY_DIR}/vst3sdk" EXCLUDE_FROM_ALL)
 				endif()
 				smtg_add_vst3plugin(${target}_vst3 PACKAGE_NAME "${AE_PLUGIN_NAME}" SOURCES_LIST ${AE_SOURCES})
+				set_target_properties(${target}_vst3 PROPERTIES
+					ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ae_implib/${target}_vst3")
 				target_link_libraries(${target}_vst3 PRIVATE sdk)
 				# SingleComponentEffect (used by the export template) is not
 				# part of the sdk lib; add its implementation, like the
@@ -301,7 +307,8 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 				set_target_properties(${target}_aax PROPERTIES
 					OUTPUT_NAME "${AE_PLUGIN_NAME}"
 					PREFIX ""
-					SUFFIX ".aaxplugin")
+					SUFFIX ".aaxplugin"
+					ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ae_implib/${target}_aax")
 				# Multi-config generators append the configuration name to
 				# LIBRARY_OUTPUT_DIRECTORY; pin every config to the bundle
 				# layout Pro Tools expects (Contents/<platform>/).
@@ -428,11 +435,35 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 					file(WRITE "${bundle_root}/${AE_PLUGIN_NAME}.component/Contents/Info.plist"
 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>CFBundleDevelopmentRegion</key>\n\t<string>en</string>\n\t<key>CFBundleExecutable</key>\n\t<string>${AE_PLUGIN_NAME}</string>\n\t<key>CFBundleIdentifier</key>\n\t<string>${AE_BUNDLE_ID}</string>\n\t<key>CFBundleInfoDictionaryVersion</key>\n\t<string>6.0</string>\n\t<key>CFBundleName</key>\n\t<string>${AE_PLUGIN_NAME}</string>\n\t<key>CFBundlePackageType</key>\n\t<string>BNDL</string>\n\t<key>CFBundleShortVersionString</key>\n\t<string>${AE_VERSION}</string>\n\t<key>CFBundleVersion</key>\n\t<string>${AE_VERSION}</string>\n\t<key>AudioComponents</key>\n\t<array>\n\t\t<dict>\n\t\t\t<key>type</key>\n\t\t\t<string>${_au_type}</string>\n\t\t\t<key>subtype</key>\n\t\t\t<string>${AE_AU_SUBTYPE}</string>\n\t\t\t<key>manufacturer</key>\n\t\t\t<string>${AE_MANUFACTURER_CODE}</string>\n\t\t\t<key>name</key>\n\t\t\t<string>${AE_VENDOR}: ${AE_PLUGIN_NAME}</string>\n\t\t\t<key>factoryFunction</key>\n\t\t\t<string>AeAUFactory</string>\n\t\t\t<key>sandboxSafe</key>\n\t\t\t<true/>\n\t\t\t<key>version</key>\n\t\t\t<string>${AE_VERSION}</string>\n\t\t</dict>\n\t</array>\n</dict>\n</plist>\n")
 					message(STATUS "ae_add_plugin: AU target ${target}_au -> ${_au_out}/${AE_PLUGIN_NAME}")
+					endif()
 				endif()
+			elseif(fmt_l STREQUAL "standalone")
+				# Console standalone: the plugin sources provide main() (WAV
+				# render/process, no audio device). Needs no SDK, but does need
+				# SOURCES (binary mode) - without them there is nothing to link.
+				if(NOT AE_SOURCES)
+					message(WARNING "ae_add_plugin: standalone format needs SOURCES (binary mode) - skipping standalone target for ${AE_PLUGIN_NAME}")
+				else()
+					add_executable(${target}_standalone ${AE_SOURCES})
+					target_compile_definitions(${target}_standalone PRIVATE AE_FORMAT_STANDALONE)
+					target_compile_features(${target}_standalone PRIVATE cxx_std_17)
+					set_target_properties(${target}_standalone PROPERTIES
+						OUTPUT_NAME "${AE_PLUGIN_NAME}"
+						RUNTIME_OUTPUT_DIRECTORY "${bundle_root}")
+					# Multi-config generators append the configuration name to
+					# RUNTIME_OUTPUT_DIRECTORY; pin every config to bundles/.
+					if(CMAKE_CONFIGURATION_TYPES)
+						foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES)
+							string(TOUPPER "${_cfg}" _cfg_upper)
+							set_target_properties(${target}_standalone PROPERTIES
+								RUNTIME_OUTPUT_DIRECTORY_${_cfg_upper} "${bundle_root}")
+						endforeach()
+					endif()
+					message(STATUS "ae_add_plugin: Standalone target ${target}_standalone -> ${bundle_root}/${AE_PLUGIN_NAME}")
+				endif()
+			else()
+				message(WARNING "ae_add_plugin: format '${fmt_l}' has no binary target yet (skeleton only) for ${AE_PLUGIN_NAME}")
 			endif()
-		else()
-			message(WARNING "ae_add_plugin: format '${fmt_l}' has no binary target yet (skeleton only) for ${AE_PLUGIN_NAME}")
-		endif()
 	endforeach()
 endfunction()
 

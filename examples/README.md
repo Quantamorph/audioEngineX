@@ -18,7 +18,8 @@ Each example is two files:
 - `PluginEntry.cpp` — declares the plugin identity (name, IDs, channel
   counts) and includes the shared scaffolding in `common/AeExampleEntry.h`,
   which provides the CLAP entry (params, state, note ports) and the VST3
-  entry (RangeParameters, note events, getState/setState).
+  entry (RangeParameters, note events, getState/setState). The same header
+  also provides a standalone console entry (WAV render, no DAW).
 
 **To start your own plugin:** copy one example folder, replace the processor
 header with your DSP, adjust the `AE_EX_*` macros in `PluginEntry.cpp`
@@ -45,12 +46,18 @@ cmake --build --preset windows-ninja-release
 - **CLAP always builds** (headers are vendored with the SDK).
 - **VST3 builds when `-DAE_VST3_SDK_DIR=<sdk-root>` is set**; without it the
   `.vst3` target is skipped with a warning.
+- **Standalone always builds**: a console app (`Gain.exe`, `Synth.exe`,
+  `EQ.exe` in `bundles/`) that renders/processes WAV files —
+  `<name> [input.wav] [output.wav]`, or a demo signal with no arguments.
+  No DAW or audio device needed.
 - Bundles land in `<build-dir>/bundles/` (`Gain.clap`, `Synth.clap`,
-  `EQ.clap`, and `Gain.vst3/` etc. when the VST3 SDK is configured).
+  `EQ.clap`, `Gain.vst3/` etc. when the VST3 SDK is configured, plus the
+  standalone console apps).
 
 The examples are also part of the main build (`AE_BUILD_EXAMPLES`, default
 ON): `cmake --build build\windows-x64-debug` builds them there too, and
-`ctest -R ae_examples` runs the processor tests (`tests/test_examples.cpp`).
+`ctest -R ae_examples` runs the processor tests (`tests/test_examples.cpp`)
+and the standalone smoke tests (each console app renders a demo WAV).
 
 ## Notes
 

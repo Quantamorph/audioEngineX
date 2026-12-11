@@ -75,7 +75,7 @@ endif()
 # Link the DSP/Plugin SDK targets into whichever per-format targets
 # ae_add_plugin created (VST3 only exists when AE_VST3_SDK_DIR is set).
 function(ae_examples_link base_target)
-	foreach(_fmt clap vst3 aax au)
+	foreach(_fmt clap vst3 aax au standalone)
 		if(TARGET ${base_target}_${_fmt})
 			target_link_libraries(${base_target}_${_fmt} PRIVATE ae::dsp ae::plugin)
 		endif()
@@ -85,7 +85,7 @@ endfunction()
 # --- Gain: stereo gain (dB) with one-pole smoothing --------------------------
 ae_add_plugin(ae_example_gain
 	PLUGIN_NAME "Gain"
-	FORMATS vst3 clap
+	FORMATS vst3 clap standalone
 	SOURCES Gain/PluginEntry.cpp
 	VENDOR "audioEngine"
 	VERSION "1.0.0"
@@ -106,7 +106,7 @@ ae_examples_link(ae_example_gain)
 # --- Synth: monophonic sine voice (oscillator + ADSR), MIDI-driven ----------
 ae_add_plugin(ae_example_synth
 	PLUGIN_NAME "Synth"
-	FORMATS vst3 clap
+	FORMATS vst3 clap standalone
 	SOURCES Synth/PluginEntry.cpp
 	VENDOR "audioEngine"
 	VERSION "1.0.0"
@@ -127,7 +127,7 @@ ae_examples_link(ae_example_synth)
 # --- EQ: stereo lowpass biquad (cutoff + resonance) --------------------------
 ae_add_plugin(ae_example_eq
 	PLUGIN_NAME "EQ"
-	FORMATS vst3 clap
+	FORMATS vst3 clap standalone
 	SOURCES EQ/PluginEntry.cpp
 	VENDOR "audioEngine"
 	VERSION "1.0.0"
@@ -150,4 +150,19 @@ if(AE_EXAMPLES_TESTS)
 	add_executable(ae_examples_test tests/test_examples.cpp)
 	target_link_libraries(ae_examples_test PRIVATE ae::dsp ae::plugin)
 	add_test(NAME ae_examples_test COMMAND ae_examples_test)
+endif()
+
+# --- Standalone smoke tests: run each console app (demo render) -------------
+if(AE_EXAMPLES_TESTS)
+	foreach(_ex gain synth eq)
+		if(TARGET ae_example_${_ex}_standalone)
+			set(_run_dir "${CMAKE_BINARY_DIR}/ae_examples_run/${_ex}")
+			file(MAKE_DIRECTORY "${_run_dir}")
+			add_test(NAME ae_examples_standalone_${_ex}
+				COMMAND ${CMAKE_COMMAND}
+					-DEXE=$<TARGET_FILE:ae_example_${_ex}_standalone>
+					-DWORKDIR=${_run_dir}
+					-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_standalone.cmake)
+		endif()
+	endforeach()
 endif()
