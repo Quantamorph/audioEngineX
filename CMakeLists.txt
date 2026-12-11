@@ -83,6 +83,14 @@ add_subdirectory(engine/Project)
 add_subdirectory(engine/AI)
 
 # ---------------------------------------------------------------------------
+# Examples (Gain/Synth/EQ sample plugins under examples/)
+# ---------------------------------------------------------------------------
+option(AE_BUILD_EXAMPLES "Build the example plugins" ON)
+if(AE_BUILD_EXAMPLES)
+	add_subdirectory(examples)
+endif()
+
+# ---------------------------------------------------------------------------
 # Designer (Qt) is opt-in and isolated under designer/
 # ---------------------------------------------------------------------------
 if(AE_BUILD_DESIGNER)
