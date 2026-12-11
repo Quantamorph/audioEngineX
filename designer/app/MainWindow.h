@@ -57,6 +57,7 @@ class PreviewCanvas;   // renders a DesignerViewModel with QPainter
 class ExporterPage;    // installed-IDE scan + launch target (Exporter page)
 class ProviderPage;    // BYOK Fal.ai connection form (AI Provider page)
 class AssetsPage;     // MASTER PLUGIN UI galleries (Assets page)
+class SetupPage;
 
 class MainWindow final : public QMainWindow {
 	Q_OBJECT
@@ -119,7 +120,6 @@ private:
 	void RefreshAssets();         // rebuild the asset gallery
 void SyncAssetsContext();     // push project path/name into the Assets page
 	void RefreshSetup();          // load project fields into the form
-	void RefreshSetupValidation(); // reflect export-readiness in the form
 	void PositionAttachPreview();  // keep the reference thumbnail pinned
 	void SelectIde(int index);    // mark an IDE as the launch target
 	Path ExportForIde(const Path& folder); // export a build bundle into folder, return it
@@ -219,57 +219,8 @@ void SyncAssetsContext();     // push project path/name into the Assets page
 	QString savedCustomH_;
 	bool hasGenerated_ = false;  // flips to true after the first generation
 
-	// Plugin Setup page.
-	QLineEdit* nameEdit_ = nullptr;
-	QLineEdit* vendorEdit_ = nullptr;
-	QLineEdit* versionEdit_ = nullptr;
-	QLineEdit* bundleEdit_ = nullptr;
-	QLineEdit* uniqueEdit_ = nullptr;
-	QLabel* formatsLabel_ = nullptr;
-	QLineEdit* projectFolderEdit_ = nullptr; // Plugin Setup: dev folder on disk
-	QComboBox* buildTypeCombo_ = nullptr; // Plugin Setup: Release/Debug default
-	QLineEdit* vst3SdkEdit_ = nullptr; // Plugin Setup: optional VST3 SDK root
-	QLineEdit* aaxSdkEdit_ = nullptr; // Plugin Setup: optional AAX SDK root
-	QLineEdit* clapSdkEdit_ = nullptr; // Plugin Setup: optional CLAP headers dir
-	QLineEdit* auSdkEdit_ = nullptr; // Plugin Setup: optional AudioUnitSDK root
-	QLabel* projectIdeLabel_ = nullptr;      // Plugin Setup: folder/IDE status
-
-	// Extended plugin-developer fields.
-	QLineEdit* copyrightEdit_ = nullptr;
-	QLineEdit* websiteEdit_ = nullptr;
-	QLineEdit* emailEdit_ = nullptr;
-	QLineEdit* descEdit_ = nullptr;
-	QLineEdit* manufCodeEdit_ = nullptr;
-	QLineEdit* auPrefixEdit_ = nullptr;
-	QComboBox* auMainTypeCombo_ = nullptr;
-	QLineEdit* lv2UriEdit_ = nullptr;
-	QSpinBox* numInputsSpin_ = nullptr;
-	QSpinBox* numOutputsSpin_ = nullptr;
-	QSpinBox* midiInSpin_ = nullptr;
-	QSpinBox* midiOutSpin_ = nullptr;
-	QLineEdit* auSubtypeEdit_ = nullptr;
-	QSpinBox* aaxManufSpin_ = nullptr;
-	QSpinBox* aaxProdSpin_ = nullptr;
-	QComboBox* layoutCombo_ = nullptr;
-	QSpinBox* latencySpin_ = nullptr;
-	QSpinBox* tailSpin_ = nullptr;
-	QLineEdit* clapFeaturesEdit_ = nullptr;
-	QLineEdit* teamIdEdit_ = nullptr;
-	QLineEdit* minMacOsEdit_ = nullptr;
-	QLineEdit* minWindowsEdit_ = nullptr;
-	QCheckBox* presetsCheck_ = nullptr;
-	QCheckBox* synthCheck_ = nullptr;
-	QCheckBox* midiInCheck_ = nullptr;
-	QCheckBox* midiOutCheck_ = nullptr;
-	QCheckBox* fmtVst3_ = nullptr;
-	QCheckBox* fmtAu_ = nullptr;
-	QCheckBox* fmtAax_ = nullptr;
-	QCheckBox* fmtClap_ = nullptr;
-	QCheckBox* fmtStandalone_ = nullptr;
-	QList<QCheckBox*> vst3CatChecks_;
-	QList<QCheckBox*> aaxCatChecks_;
-	QLabel* validationLabel_ = nullptr;
-	bool setupLoading_ = false; // guard: suppress auto-save while loading fields
+	// Plugin Setup page (identity/formats/build settings form).
+	SetupPage* setupPage_ = nullptr;
 
 	// Assets page (galleries + on-disk asset libraries).
 	AssetsPage* assetsPage_ = nullptr;

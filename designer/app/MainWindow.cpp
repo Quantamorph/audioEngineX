@@ -8,6 +8,7 @@
 #include "PreviewCanvas.h"
 #include "ProviderPage.h"
 #include "RatioBox.h"
+#include "SetupPage.h"
 
 #include <ae/ai/AiPipeline.h>
 #include <ae/ai/FalImageProvider.h>
@@ -168,31 +169,9 @@ QIcon MakePlusIcon(int buttonSize, const QColor& normalColor,
 	return icon;
 }
 
-// Painter-drawn triangle (up or down) with rounded corners, for spinbox
-// up/down arrows and combobox dropdown arrows. Drawn at 2x for crispness.
-QPixmap MakeTrianglePixmap(bool up, const QColor& color) {
-	const int w = 24, h = 16;
-	QPixmap pm(w, h);
-	pm.fill(Qt::transparent);
-	QPainter p(&pm);
-	p.setRenderHint(QPainter::Antialiasing);
-	QPolygonF poly;
-	if (up)
-		poly << QPointF(4, 11) << QPointF(20, 11) << QPointF(12, 5);
-	else
-		poly << QPointF(4, 5) << QPointF(20, 5) << QPointF(12, 11);
-	QPainterPath path;
-	path.addPolygon(poly);
-	path.closeSubpath();
-	p.setPen(QPen(color, 2.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-	p.setBrush(color);
-	p.drawPath(path);
-	return pm;
-}
-
 // A single-row strip of variation thumbnails with horizontal scrolling.
 // Tiles are laid out in a QHBoxLayout inside a QScrollArea so the strip never
-// grows wider than its max width — instead a horizontal scrollbar appears.
+// grows wider than its max width вЂ” instead a horizontal scrollbar appears.
 // Vertical mouse wheel is translated to horizontal scroll for a ChatGPT-like feel.
 // Edge fade gradients hint that more tiles exist off-screen.
 class VariationStrip final : public QWidget {
@@ -260,7 +239,7 @@ public:
 		return QSize(clampedW, qMax(maxH, 68) + m.top() + m.bottom());
 	}
 	QSize minimumSizeHint() const override {
-		// Never demand more than kMaxWidth_ — this is the key fix that prevents
+		// Never demand more than kMaxWidth_ вЂ” this is the key fix that prevents
 		// the strip from shifting the Plugin UI Dimension card.
 		QSize s = sizeHint();
 		s.setWidth(qMin(s.width(), kMaxWidth_));
@@ -1242,441 +1221,12 @@ void MainWindow::SelectVariation(int row) {
 }
 
 void MainWindow::BuildSetupPage() {
-	auto* page = new QWidget(stack_);
-	page->setStyleSheet("QWidget { background:#ffffff; }");
-	auto* v = new QVBoxLayout(page);
-	v->setAlignment(Qt::AlignTop);
-	v->setContentsMargins(24, 40, 24, 24);
-	v->setSpacing(18);
-
-	auto* title = new QLabel("Plugin Setup", page);
-	title->setAlignment(Qt::AlignHCenter);
-	title->setStyleSheet("color:#202123; font-size:22px; font-weight:600;");
-	v->addWidget(title);
-
-	// Page-filling scroll area: the sections stack vertically and the whole page
-	// scrolls (like a regular software settings page), not a small inner window.
-	auto* scroll = new QScrollArea(page);
-	scroll->setWidgetResizable(true);
-	scroll->setFrameShape(QFrame::NoFrame);
-	// Full-width scroll area so the scrollbar sits at the right edge of the
-	// window; the 840px settings column is centered inside the content.
-	scroll->setStyleSheet(
-		"QScrollArea { background:transparent; }"
-		"QScrollArea > QWidget > QWidget { background:transparent; }"
-		"QScrollBar:vertical { background:transparent; width:6px; }"
-		"QScrollBar::handle:vertical { background:#c8c8ce; border-radius:3px;"
-		" min-height:30px; }"
-		"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }"
-		"QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }");
-	auto* host = new QWidget(scroll);
-	auto* hostV = new QVBoxLayout(host);
-	hostV->setContentsMargins(0, 0, 0, 0);
-	hostV->setSpacing(16);
-	hostV->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
-	auto* content = new QWidget(host);
-	content->setMaximumWidth(840);
-	auto* contentV = new QVBoxLayout(content);
-	contentV->setContentsMargins(0, 0, 0, 0);
-	contentV->setSpacing(16);
-	contentV->setAlignment(Qt::AlignTop);
-	hostV->addWidget(content);
-	scroll->setWidget(host);
-	v->addWidget(scroll, 1);
-
-	// Triangle arrow icons (rounded corners) for spinbox up/down buttons and
-	// combobox dropdowns, drawn once and referenced from the stylesheets.
-	const QString arrowDir =
-		QDir::tempPath() + QStringLiteral("/ae_designer_icons");
-	QDir().mkpath(arrowDir);
-	const QString upArrowFile = arrowDir + QStringLiteral("/arrow_up.png");
-	const QString downArrowFile = arrowDir + QStringLiteral("/arrow_down.png");
-	MakeTrianglePixmap(true, QColor("#5a5a5f")).save(upArrowFile);
-	MakeTrianglePixmap(false, QColor("#5a5a5f")).save(downArrowFile);
-	QString upArrowPath = upArrowFile;
-	upArrowPath.replace('\\', '/');
-	QString downArrowPath = downArrowFile;
-	downArrowPath.replace('\\', '/');
-	const QString upArrowUrl =
-		QStringLiteral("url(") + upArrowPath + QStringLiteral(")");
-	const QString downArrowUrl =
-		QStringLiteral("url(") + downArrowPath + QStringLiteral(")");
-
-	auto mkEdit = [host](const QString& ph) {
-		auto* e = new QLineEdit(host);
-		e->setPlaceholderText(ph);
-		e->setStyleSheet(
-			"QLineEdit { background:#ffffff; border:1px solid #c2c2c8; border-radius:8px;"
-			" padding:8px 12px; color:#202123; font-size:14px; }"
-			"QLineEdit:focus { border:1px solid #10a37f; }");
-		return e;
-	};
-	auto mkCombo = [host, downArrowUrl](const QStringList& items) {
-		auto* c = new QComboBox(host);
-		c->addItems(items);
-		c->setStyleSheet(
-			QStringLiteral(
-				"QComboBox { background:#ffffff; border:1px solid #c2c2c8; border-radius:8px;"
-				" padding:8px 24px 8px 12px; color:#202123; font-size:14px; }"
-				"QComboBox:focus { border:1px solid #10a37f; }"
-				"QComboBox::drop-down { subcontrol-origin:padding;"
-				" subcontrol-position:top right; width:20px; border:none;"
-				" background:transparent; }"
-				"QComboBox::drop-down:hover { background:#eef0f2;"
-				" border-top-right-radius:7px; border-bottom-right-radius:7px; }"
-				"QComboBox::down-arrow { image:%1; width:12px; height:8px; }")
-				.arg(downArrowUrl));
-		return c;
-	};
-	auto mkSpin = [host, upArrowUrl, downArrowUrl](int maxv) {
-		auto* s = new QSpinBox(host);
-		s->setRange(0, maxv);
-		s->setStyleSheet(
-			QStringLiteral(
-				"QSpinBox { background:#ffffff; border:1px solid #c2c2c8; border-radius:8px;"
-				" padding:6px 20px 6px 8px; color:#202123; font-size:14px; }"
-				"QSpinBox:focus { border:1px solid #10a37f; }"
-				"QSpinBox::up-button { subcontrol-origin:padding;"
-				" subcontrol-position:top right; width:18px; border:none;"
-				" background:transparent; }"
-				"QSpinBox::down-button { subcontrol-origin:padding;"
-				" subcontrol-position:bottom right; width:18px; border:none;"
-				" background:transparent; }"
-				"QSpinBox::up-button:hover { background:#eef0f2;"
-				" border-top-right-radius:7px; }"
-				"QSpinBox::down-button:hover { background:#eef0f2;"
-				" border-bottom-right-radius:7px; }"
-				"QSpinBox::up-arrow { image:%1; width:12px; height:8px; }"
-				"QSpinBox::down-arrow { image:%2; width:12px; height:8px; }")
-				.arg(upArrowUrl)
-				.arg(downArrowUrl));
-		return s;
-	};
-	auto mkCheck = [host](const QString& text) {
-		auto* c = new QCheckBox(text, host);
-		c->setStyleSheet("QCheckBox { color:#202123; font-size:14px; }");
-		return c;
-	};
-
-	// Grouped card factory: a titled section with a form inside.
-	auto makeSection = [host](const QString& heading,
-		std::initializer_list<std::pair<QString, QWidget*>> rows) {
-		auto* card = new QFrame(host);
-		card->setStyleSheet(
-			"QFrame { background:#f7f7f8; border:1px solid #d9d9e0; border-radius:14px; }"
-			"QLabel { border:none; background:transparent; }");
-		auto* cv = new QVBoxLayout(card);
-		cv->setContentsMargins(24, 18, 24, 22);
-		cv->setSpacing(12);
-		auto* h = new QLabel(heading, card);
-		h->setStyleSheet("color:#10a37f; font-size:15px; font-weight:700;");
-		cv->addWidget(h);
-		auto* form = new QFormLayout();
-		form->setContentsMargins(0, 0, 0, 0);
-		form->setSpacing(12);
-		form->setLabelAlignment(Qt::AlignRight);
-		for (const auto& kv : rows) form->addRow(kv.first, kv.second);
-		cv->addLayout(form);
-		cv->addStretch();
-		return card;
-	};
-
-	// --- Identity ---
-	nameEdit_ = mkEdit("Plugin name");
-	vendorEdit_ = mkEdit("Vendor");
-	versionEdit_ = mkEdit("1.0.0");
-	bundleEdit_ = mkEdit("com.vendor.plugin");
-	uniqueEdit_ = mkEdit("4-char id");
-	descEdit_ = mkEdit("Short plugin description");
-	copyrightEdit_ = mkEdit("Vendor All Rights Reserved");
-	websiteEdit_ = mkEdit("vendor.com");
-	emailEdit_ = mkEdit("dev@vendor.com");
-	formatsLabel_ = new QLabel(host);
-	formatsLabel_->setStyleSheet("color:#10a37f; font-size:14px; font-weight:600;");
-
-	contentV->addWidget(makeSection("Identity", {
-		{"Name", nameEdit_},
-		{"Vendor", vendorEdit_},
-		{"Version", versionEdit_},
-		{"Bundle Id", bundleEdit_},
-		{"Unique Id", uniqueEdit_},
-		{"Description", descEdit_},
-		{"Copyright", copyrightEdit_},
-		{"Website", websiteEdit_},
-		{"Email", emailEdit_},
-		{"Formats", formatsLabel_},
-	}));
-
-	// --- Project Folder ---
-	// The on-machine development folder: plugin sources, the .code-workspace
-	// file and build outputs all live here. Empty = asked on first IDE launch.
-	{
-		auto* card = makeSection("Project Folder", {});
-		auto* cv = qobject_cast<QVBoxLayout*>(card->layout());
-		auto* rowHost = new QWidget(card);
-		auto* rh = new QHBoxLayout(rowHost);
-		rh->setContentsMargins(0, 0, 0, 0);
-		rh->setSpacing(8);
-		projectFolderEdit_ = new QLineEdit(rowHost);
-		projectFolderEdit_->setPlaceholderText(
-			"Not set - chosen on first IDE launch");
-		auto* browseBtn = new QPushButton("Browse...", rowHost);
-		browseBtn->setCursor(Qt::PointingHandCursor);
-		connect(browseBtn, &QPushButton::clicked, this,
-				[this]() { OnBrowseProjectFolder(); });
-		rh->addWidget(projectFolderEdit_);
-		rh->addWidget(browseBtn);
-		cv->addWidget(rowHost);
-		projectIdeLabel_ = new QLabel(card);
-		projectIdeLabel_->setWordWrap(true);
-		projectIdeLabel_->setStyleSheet(
-			"QLabel { color:#6e6e6e; font-size:12px; border:none; background:transparent; }");
-		cv->addWidget(projectIdeLabel_);
-		auto* cfgHost = new QWidget(card);
-		auto* cfgLayout = new QHBoxLayout(cfgHost);
-		cfgLayout->setContentsMargins(0, 0, 0, 0);
-		cfgLayout->setSpacing(8);
-		auto* cfgLabel = new QLabel("Build configuration", cfgHost);
-		buildTypeCombo_ = mkCombo({"Release", "Debug"});
-		buildTypeCombo_->setToolTip(
-			"Default configuration for IDE builds (CMake presets). "
-			"Visual Studio multi-config builds can still switch Debug/Release in the IDE.");
-		cfgLayout->addWidget(cfgLabel);
-		cfgLayout->addWidget(buildTypeCombo_);
-		cfgLayout->addStretch();
-		cv->addWidget(cfgHost);
-		auto* clapSdkHost = new QWidget(card);
-		auto* clapSdkLayout = new QHBoxLayout(clapSdkHost);
-		clapSdkLayout->setContentsMargins(0, 0, 0, 0);
-		clapSdkLayout->setSpacing(8);
-		auto* clapSdkLabel = new QLabel("CLAP SDK dir", clapSdkHost);
-		clapSdkEdit_ = new QLineEdit(clapSdkHost);
-		clapSdkEdit_->setPlaceholderText(
-			"Optional - CLAP headers dir (e.g. E:/sdk/clap/include); empty = vendored");
-		clapSdkLayout->addWidget(clapSdkLabel);
-		clapSdkLayout->addWidget(clapSdkEdit_);
-		cv->addWidget(clapSdkHost);
-		auto* sdkHost = new QWidget(card);
-		auto* sdkLayout = new QHBoxLayout(sdkHost);
-		sdkLayout->setContentsMargins(0, 0, 0, 0);
-		sdkLayout->setSpacing(8);
-		auto* sdkLabel = new QLabel("VST3 SDK dir", sdkHost);
-		vst3SdkEdit_ = new QLineEdit(sdkHost);
-		vst3SdkEdit_->setPlaceholderText(
-			"Optional - enables .vst3 builds (e.g. E:/sdk/vst3sdk)");
-		sdkLayout->addWidget(sdkLabel);
-		sdkLayout->addWidget(vst3SdkEdit_);
-		cv->addWidget(sdkHost);
-		auto* aaxSdkHost = new QWidget(card);
-		auto* aaxSdkLayout = new QHBoxLayout(aaxSdkHost);
-		aaxSdkLayout->setContentsMargins(0, 0, 0, 0);
-		aaxSdkLayout->setSpacing(8);
-		auto* aaxSdkLabel = new QLabel("AAX SDK dir", aaxSdkHost);
-		aaxSdkEdit_ = new QLineEdit(aaxSdkHost);
-		aaxSdkEdit_->setPlaceholderText(
-			"Optional - enables .aaxplugin builds (e.g. E:/sdk/aaxsdk)");
-		aaxSdkLayout->addWidget(aaxSdkLabel);
-		aaxSdkLayout->addWidget(aaxSdkEdit_);
-		cv->addWidget(aaxSdkHost);
-		auto* auSdkHost = new QWidget(card);
-		auto* auSdkLayout = new QHBoxLayout(auSdkHost);
-		auSdkLayout->setContentsMargins(0, 0, 0, 0);
-		auSdkLayout->setSpacing(8);
-		auto* auSdkLabel = new QLabel("AU SDK dir", auSdkHost);
-		auSdkEdit_ = new QLineEdit(auSdkHost);
-		auSdkEdit_->setPlaceholderText(
-			"Optional - enables .component builds on macOS (AudioUnitSDK path)");
-		auSdkLayout->addWidget(auSdkLabel);
-		auSdkLayout->addWidget(auSdkEdit_);
-		cv->addWidget(auSdkHost);
-		contentV->addWidget(card);
-	}
-
-	// --- Formats & Characteristics ---
-	fmtVst3_ = mkCheck("VST3");
-	fmtAu_ = mkCheck("AU");
-	fmtAax_ = mkCheck("AAX");
-	fmtClap_ = mkCheck("CLAP");
-	fmtStandalone_ = mkCheck("Standalone");
-	fmtStandalone_->setToolTip(
-		"Standalone console app: renders/processes WAV files without a DAW "
-		"(no audio device needed). Run it with no arguments to render a demo "
-		"signal through the plugin.");
-	synthCheck_ = mkCheck("Plugin is a Synth");
-	midiInCheck_ = mkCheck("MIDI Input");
-	midiOutCheck_ = mkCheck("MIDI Output");
-	{
-		auto* card = makeSection("Formats & Characteristics", {});
-		auto* cv = qobject_cast<QVBoxLayout*>(card->layout());
-		// Replace the empty form with checkbox rows.
-		auto* gridHost = new QWidget(card);
-		auto* gh = new QHBoxLayout(gridHost);
-		gh->setContentsMargins(0, 0, 0, 0);
-		gh->setSpacing(10);
-		for (QCheckBox* c : {fmtVst3_, fmtAu_, fmtAax_, fmtClap_, fmtStandalone_})
-			gh->addWidget(c);
-		gh->addStretch();
-		cv->addWidget(gridHost);
-		auto* gh2Host = new QWidget(card);
-		auto* gh2 = new QHBoxLayout(gh2Host);
-		gh2->setContentsMargins(0, 0, 0, 0);
-		gh2->setSpacing(10);
-		for (QCheckBox* c : {synthCheck_, midiInCheck_, midiOutCheck_})
-			gh2->addWidget(c);
-		gh2->addStretch();
-		cv->addWidget(gh2Host);
-		contentV->addWidget(card);
-	}
-
-	// --- Plugin Codes & IDs ---
-	manufCodeEdit_ = mkEdit("4-char manufacturer code");
-	auPrefixEdit_ = mkEdit("AU export prefix");
-	auSubtypeEdit_ = mkEdit("4-char AU subtype");
-	aaxManufSpin_ = mkSpin(2147483647);
-	aaxProdSpin_ = mkSpin(2147483647);
-	lv2UriEdit_ = mkEdit("https://vendor.com/plugins/myplugin");
-	lv2UriEdit_->setEnabled(false);
-	lv2UriEdit_->setToolTip(
-		"LV2 export is coming soon. This field is reserved for the LV2 "
-		"plugin URI and is not used yet.");
-	contentV->addWidget(makeSection("Codes & IDs", {
-		{"Manufacturer Code", manufCodeEdit_},
-		{"AU Export Prefix", auPrefixEdit_},
-		{"AU Subtype", auSubtypeEdit_},
-		{"AAX Manufacturer ID", aaxManufSpin_},
-		{"AAX Product ID", aaxProdSpin_},
-		{"LV2 URI (coming soon)", lv2UriEdit_},
-	}));
-
-	// --- Categories & AU ---
-	auMainTypeCombo_ = mkCombo({
-		"kAudioUnitType_Effect", "kAudioUnitType_FormatConverter",
-		"kAudioUnitType_Generator", "kAudioUnitType_MIDIProcessor"});
-
-	// VST3 / AAX categories are multi-select checkbox grids.
-	auto mkCatGrid = [host, &mkCheck](const QStringList& cats) {
-		auto* gridHost = new QWidget(host);
-		auto* g = new QGridLayout(gridHost);
-		g->setContentsMargins(0, 0, 0, 0);
-		g->setSpacing(8);
-		QList<QCheckBox*> checks;
-		const int cols = 3;
-		for (int i = 0; i < cats.size(); ++i) {
-			auto* c = mkCheck(cats[i]);
-			g->addWidget(c, i / cols, i % cols);
-			checks.push_back(c);
-		}
-		return std::make_pair(gridHost, checks);
-	};
-	{
-		auto vst3 = mkCatGrid({
-			"Fx", "Instrument", "Analyzer", "Delay", "Distortion", "Drum",
-			"Dynamics", "EQ", "External", "Filter", "Generator", "Mastering",
-			"Modulation", "Mono", "Network", "Pitch Shift", "Reverb", "Sampler",
-			"Spatial", "Stereo", "Surround", "Synth", "Tools"});
-		vst3CatChecks_ = vst3.second;
-		auto aax = mkCatGrid({
-			"Effect", "Delay", "Dither", "Dynamics", "EQ", "HW", "Generators",
-			"Harmonic", "MIDI", "Modulation", "NoiseReduction", "None",
-			"PitchShift", "Reverb", "SWGenerators", "SoundField",
-			"WrappedPlugin"});
-		aaxCatChecks_ = aax.second;
-
-		auto* card = makeSection("Categories & AU", {});
-		auto* cv = qobject_cast<QVBoxLayout*>(card->layout());
-		auto* auRowHost = new QWidget(card);
-		auto* auRow = new QHBoxLayout(auRowHost);
-		auRow->setContentsMargins(0, 0, 0, 0);
-		auRow->addWidget(new QLabel("AU Main Type", card));
-		auRow->addWidget(auMainTypeCombo_);
-		auRow->addStretch();
-		cv->addWidget(auRowHost);
-		auto* vst3Lbl = new QLabel("VST3 Category", card);
-		vst3Lbl->setStyleSheet("color:#202123; font-size:14px;");
-		cv->addWidget(vst3Lbl);
-		cv->addWidget(vst3.first);
-		auto* aaxLbl = new QLabel("AAX Category", card);
-		aaxLbl->setStyleSheet("color:#202123; font-size:14px;");
-		cv->addWidget(aaxLbl);
-		cv->addWidget(aax.first);
-		contentV->addWidget(card);
-	}
-
-	// --- Channels & MIDI ---
-	numInputsSpin_ = mkSpin(256);
-	numOutputsSpin_ = mkSpin(256);
-	midiInSpin_ = mkSpin(256);
-	midiOutSpin_ = mkSpin(256);
-	layoutCombo_ = mkCombo({"Mono", "Stereo", "2.1", "5.0", "5.1", "7.1", "7.1.4"});
-	contentV->addWidget(makeSection("Channels & MIDI", {
-		{"Audio Inputs", numInputsSpin_},
-		{"Audio Outputs", numOutputsSpin_},
-		{"MIDI Inputs", midiInSpin_},
-		{"MIDI Outputs", midiOutSpin_},
-		{"Layout", layoutCombo_},
-	}));
-
-	// --- Framework ---
-	latencySpin_ = mkSpin(2147483647);
-	tailSpin_ = mkSpin(2147483647);
-	clapFeaturesEdit_ = mkEdit("e.g. audio-effect, synth");
-	teamIdEdit_ = mkEdit("Apple Team ID (10 chars)");
-	minMacOsEdit_ = mkEdit("10.15");
-	minWindowsEdit_ = mkEdit("10");
-	presetsCheck_ = mkCheck("Supports Presets");
-	contentV->addWidget(makeSection("Framework", {
-		{"Latency (samples)", latencySpin_},
-		{"Tail (samples)", tailSpin_},
-		{"CLAP Features", clapFeaturesEdit_},
-		{"Team ID", teamIdEdit_},
-		{"Min macOS", minMacOsEdit_},
-		{"Min Windows", minWindowsEdit_},
-		{"Presets", presetsCheck_},
-	}));
-
-	validationLabel_ = new QLabel(host);
-	validationLabel_->setMaximumWidth(560);
-	validationLabel_->setWordWrap(true);
-	validationLabel_->setStyleSheet(
-		"QLabel { font-size:13px; padding:8px 10px; border-radius:8px; }");
-	contentV->addWidget(validationLabel_);
-
-	// Auto-save: persist the project whenever any setup field changes.
-	auto wire = [this](QWidget* w) {
-		if (auto* le = qobject_cast<QLineEdit*>(w))
-			connect(le, &QLineEdit::textChanged, this,
-					[this] { OnSettingsChanged(); });
-		else if (auto* cb = qobject_cast<QCheckBox*>(w))
-			connect(cb, &QCheckBox::toggled, this,
-					[this] { OnSettingsChanged(); });
-		else if (auto* sp = qobject_cast<QSpinBox*>(w))
-			connect(sp, QOverload<int>::of(&QSpinBox::valueChanged), this,
-					[this] { OnSettingsChanged(); });
-		else if (auto* cbo = qobject_cast<QComboBox*>(w))
-			connect(cbo, QOverload<int>::of(&QComboBox::currentIndexChanged),
-					this, [this] { OnSettingsChanged(); });
-	};
-	for (QLineEdit* e : {nameEdit_, vendorEdit_, versionEdit_, bundleEdit_,
-						 uniqueEdit_, descEdit_, copyrightEdit_, websiteEdit_,
-						 emailEdit_, manufCodeEdit_, auPrefixEdit_, lv2UriEdit_,
-						 auSubtypeEdit_, clapFeaturesEdit_, teamIdEdit_,
-						 minMacOsEdit_, minWindowsEdit_, projectFolderEdit_,
-						 vst3SdkEdit_, aaxSdkEdit_, clapSdkEdit_, auSdkEdit_})
-		wire(e);
-	for (QCheckBox* c : {fmtVst3_, fmtAu_, fmtAax_, fmtClap_, fmtStandalone_,
-						 synthCheck_, midiInCheck_, midiOutCheck_, presetsCheck_})
-		wire(c);
-	for (QCheckBox* c : vst3CatChecks_) wire(c);
-	for (QCheckBox* c : aaxCatChecks_) wire(c);
-	for (QSpinBox* s : {numInputsSpin_, numOutputsSpin_, midiInSpin_, midiOutSpin_,
-						aaxManufSpin_, aaxProdSpin_, latencySpin_, tailSpin_})
-		wire(s);
-	wire(auMainTypeCombo_);
-	wire(layoutCombo_);
-	wire(buildTypeCombo_);
-
-	contentV->addStretch();
-	stack_->addWidget(page);
+	setupPage_ = new SetupPage(stack_);
+	stack_->addWidget(setupPage_);
+	connect(setupPage_, &SetupPage::settingsChanged, this,
+			&MainWindow::OnSettingsChanged);
+	connect(setupPage_, &SetupPage::browseProjectFolderRequested, this,
+			&MainWindow::OnBrowseProjectFolder);
 }
 
 void MainWindow::SyncAssetsContext() {
@@ -1873,9 +1423,11 @@ Path MainWindow::ResolveProjectFolder() {
 
 	build.projectFolder = String(chosen.toStdString());
 	build.activeIde = String(); // fresh folder: no IDE attached yet
-	setupLoading_ = true;
-	if (projectFolderEdit_) projectFolderEdit_->setText(chosen);
-	setupLoading_ = false;
+	if (setupPage_) {
+		setupPage_->SetLoading(true);
+		setupPage_->SetProjectFolderText(chosen);
+		setupPage_->SetLoading(false);
+	}
 	RefreshProjectIdeLabel();
 	PersistBuildSettings();
 	SetStatus("Project folder: " + chosen);
@@ -1897,18 +1449,18 @@ void MainWindow::PersistBuildSettings() {
 }
 
 void MainWindow::RefreshProjectIdeLabel() {
-	if (!projectIdeLabel_) return;
+	if (!setupPage_) return;
 	const auto& build = controller_.GetProject().build;
 	if (build.projectFolder.Empty()) {
-		projectIdeLabel_->setText(QStringLiteral(
+		setupPage_->SetIdeStatusText(QStringLiteral(
 			"No project folder yet - you'll be asked to choose one on first "
 			"IDE launch. Plugin sources, workspace file and builds live there."));
 	} else if (build.activeIde.Empty()) {
-		projectIdeLabel_->setText(
+		setupPage_->SetIdeStatusText(
 			QStringLiteral("Folder: %1 - no IDE attached yet.")
 				.arg(Qs(build.projectFolder)));
 	} else {
-		projectIdeLabel_->setText(
+		setupPage_->SetIdeStatusText(
 			QStringLiteral("Folder: %1 - set up for %2.")
 				.arg(Qs(build.projectFolder),
 					 exporterPage_->DisplayName(Qs(build.activeIde))));
@@ -1917,7 +1469,7 @@ void MainWindow::RefreshProjectIdeLabel() {
 
 void MainWindow::OnBrowseProjectFolder() {
 	const QString cur =
-		projectFolderEdit_ ? projectFolderEdit_->text() : QString();
+		setupPage_ ? setupPage_->ProjectFolder() : QString();
 	const QString def = !cur.isEmpty()
 							? cur
 							: (!projectPath_.Empty()
@@ -1928,7 +1480,7 @@ void MainWindow::OnBrowseProjectFolder() {
 		this, QStringLiteral("Choose Project Folder"), def);
 	if (chosen.isEmpty()) return;
 	// Fires textChanged -> OnSettingsChanged stores it (and clears the IDE lock).
-	if (projectFolderEdit_) projectFolderEdit_->setText(chosen);
+	if (setupPage_) setupPage_->SetProjectFolderText(chosen);
 }
 
 void MainWindow::EnsureVsCodeExtensions(const QString& codeExe) {
@@ -2138,9 +1690,11 @@ void MainWindow::OnLaunchIde() {
 			build.projectFolder = String(chosen.toStdString());
 			build.activeIde = String(); // fresh folder: no IDE lock
 			folder = Path(build.projectFolder);
-			setupLoading_ = true;
-			if (projectFolderEdit_) projectFolderEdit_->setText(chosen);
-			setupLoading_ = false;
+			if (setupPage_) {
+				setupPage_->SetLoading(true);
+				setupPage_->SetProjectFolderText(chosen);
+				setupPage_->SetLoading(false);
+			}
 			RefreshProjectIdeLabel();
 			launchId = chosenId;
 		} else {
@@ -2422,88 +1976,9 @@ void MainWindow::OnModelChanged() {
 }
 
 void MainWindow::RefreshSetup() {
-	setupLoading_ = true;
-	const auto& desc = controller_.GetProject().description;
-	nameEdit_->setText(Qs(desc.name));
-	vendorEdit_->setText(Qs(desc.vendor));
-	versionEdit_->setText(Qs(desc.version));
-	bundleEdit_->setText(Qs(desc.bundleId));
-	uniqueEdit_->setText(Qs(desc.uniqueId));
-	descEdit_->setText(Qs(desc.pluginDescription));
-	copyrightEdit_->setText(Qs(desc.copyright));
-	websiteEdit_->setText(Qs(desc.website));
-	emailEdit_->setText(Qs(desc.email));
-	manufCodeEdit_->setText(Qs(desc.manufacturerCode));
-	auPrefixEdit_->setText(Qs(desc.auExportPrefix));
-	lv2UriEdit_->setText(Qs(desc.lv2Uri));
-	auSubtypeEdit_->setText(Qs(desc.auSubtype));
-	clapFeaturesEdit_->setText(Qs(desc.clapFeatures));
-	teamIdEdit_->setText(Qs(desc.teamId));
-	minMacOsEdit_->setText(Qs(desc.minMacOs));
-	minWindowsEdit_->setText(Qs(desc.minWindows));
-	if (aaxManufSpin_) aaxManufSpin_->setValue(static_cast<int>(desc.aaxManufacturerId));
-	if (aaxProdSpin_) aaxProdSpin_->setValue(static_cast<int>(desc.aaxProductId));
-	if (latencySpin_) latencySpin_->setValue(static_cast<int>(desc.latencySamples));
-	if (tailSpin_) tailSpin_->setValue(static_cast<int>(desc.tailSamples));
-	if (presetsCheck_) presetsCheck_->setChecked(desc.supportsPresets);
-	if (layoutCombo_)
-		layoutCombo_->setCurrentText(desc.channelLayout.Empty()
-										? QStringLiteral("Stereo")
-										: Qs(desc.channelLayout));
-	if (auMainTypeCombo_) auMainTypeCombo_->setCurrentText(Qs(desc.auMainType));
-	{
-		const QStringList vst3Sel = Qs(desc.vst3Category).split(",",
-			Qt::SkipEmptyParts);
-		for (QCheckBox* c : vst3CatChecks_) {
-			c->setChecked(vst3Sel.contains(c->text(), Qt::CaseInsensitive));
-		}
-		const QStringList aaxSel = Qs(desc.aaxCategory).split(",",
-			Qt::SkipEmptyParts);
-		for (QCheckBox* c : aaxCatChecks_) {
-			c->setChecked(aaxSel.contains(c->text(), Qt::CaseInsensitive));
-		}
-	}
-	if (numInputsSpin_) numInputsSpin_->setValue(static_cast<int>(desc.numInputs));
-	if (numOutputsSpin_) numOutputsSpin_->setValue(static_cast<int>(desc.numOutputs));
-	if (midiInSpin_) midiInSpin_->setValue(desc.midiInputs > 0 ? static_cast<int>(desc.midiInputs) : (desc.midiInput ? 16 : 0));
-	if (midiOutSpin_) midiOutSpin_->setValue(desc.midiOutputs > 0 ? static_cast<int>(desc.midiOutputs) : (desc.midiOutput ? 16 : 0));
-	if (synthCheck_) synthCheck_->setChecked(desc.isSynth);
-	if (midiInCheck_) midiInCheck_->setChecked(desc.midiInput);
-	if (midiOutCheck_) midiOutCheck_->setChecked(desc.midiOutput);
-	if (fmtVst3_) fmtVst3_->setChecked(desc.HasFormat(plugin::PluginFormat::Vst3));
-	if (fmtAu_) fmtAu_->setChecked(desc.HasFormat(plugin::PluginFormat::AudioUnit));
-	if (fmtAax_) fmtAax_->setChecked(desc.HasFormat(plugin::PluginFormat::Aax));
-	if (fmtClap_) fmtClap_->setChecked(desc.HasFormat(plugin::PluginFormat::Clap));
-	if (fmtStandalone_)
-		fmtStandalone_->setChecked(desc.HasFormat(plugin::PluginFormat::Standalone));
-	QString fmts;
-	if (desc.HasFormat(plugin::PluginFormat::Vst3)) fmts += "VST3 ";
-	if (desc.HasFormat(plugin::PluginFormat::Clap)) fmts += "CLAP ";
-	if (desc.HasFormat(plugin::PluginFormat::AudioUnit)) fmts += "AU ";
-	if (desc.HasFormat(plugin::PluginFormat::Aax)) fmts += "AAX ";
-	if (desc.HasFormat(plugin::PluginFormat::Standalone)) fmts += "Standalone ";
-	formatsLabel_->setText(fmts.trimmed());
-	if (projectFolderEdit_)
-		projectFolderEdit_->setText(
-			Qs(controller_.GetProject().build.projectFolder));
-	if (buildTypeCombo_) {
-		const String bt = controller_.GetProject().build.buildType;
-		buildTypeCombo_->setCurrentText(
-			bt.Std() == "Debug" ? QStringLiteral("Debug")
-								: QStringLiteral("Release"));
-	}
-	if (vst3SdkEdit_)
-		vst3SdkEdit_->setText(
-			Qs(controller_.GetProject().build.vst3SdkDir));
-	if (aaxSdkEdit_)
-		aaxSdkEdit_->setText(
-			Qs(controller_.GetProject().build.aaxSdkDir));
-	if (clapSdkEdit_)
-		clapSdkEdit_->setText(
-			Qs(controller_.GetProject().build.clapSdkDir));
-	if (auSdkEdit_)
-		auSdkEdit_->setText(
-			Qs(controller_.GetProject().build.auSdkDir));
+	if (!setupPage_) return;
+	setupPage_->LoadFromProject(controller_.GetProject());
+
 	// Restore the launcher selection from the project's saved IDE so a
 	// project set up for VS Code shows "Launch Visual Studio Code" on open
 	// instead of "No IDE selected" (selection itself is session state).
@@ -2516,31 +1991,7 @@ void MainWindow::RefreshSetup() {
 	exporterPage_->RefreshIdeLauncher(
 		Qs(controller_.GetProject().build.projectFolder));
 	RefreshProjectIdeLabel();
-	RefreshSetupValidation();
-	setupLoading_ = false;
-}
-
-void MainWindow::RefreshSetupValidation() {
-	if (!validationLabel_) return;
-	const plugin::ExportReport report =
-		plugin::ValidateExport(controller_.GetProject().description);
-	if (report.IsOk()) {
-		validationLabel_->setText(
-			QStringLiteral("\u2714 Ready to export - all required fields are valid"));
-		validationLabel_->setStyleSheet(
-			"QLabel { font-size:13px; padding:8px 10px; border-radius:8px;"
-			" background:#e7f6ef; color:#0e6b45; }");
-		return;
-	}
-	QStringList lines;
-	for (plugin::ExportIssue issue : report.issues) {
-		lines << QString::fromUtf8(plugin::ToString(issue));
-	}
-	validationLabel_->setText(
-		QStringLiteral("\u26A0 Fix before export:\n\u2022 ") + lines.join("\n\u2022 "));
-	validationLabel_->setStyleSheet(
-		"QLabel { font-size:13px; padding:8px 10px; border-radius:8px;"
-		" background:#fdecea; color:#a4262c; }");
+	setupPage_->RefreshValidation(controller_.GetProject().description);
 }
 
 void MainWindow::RefreshAssets() {
@@ -3483,94 +2934,78 @@ QWidget* MainWindow::MakeSlot(const QString& caption, const QString& tip,
 }
 
 void MainWindow::OnSettingsChanged() {
-	if (setupLoading_) return;
+	if (!setupPage_ || setupPage_->Loading()) return;
 	auto& desc = controller_.GetProject().description;
-	desc.name = String(nameEdit_->text().toStdString());
-	desc.vendor = String(vendorEdit_->text().toStdString());
-	desc.version = String(versionEdit_->text().toStdString());
-	desc.bundleId = String(bundleEdit_->text().toStdString());
-	desc.uniqueId = String(uniqueEdit_->text().toStdString());
-	desc.pluginDescription = String(descEdit_->text().toStdString());
-	desc.copyright = String(copyrightEdit_->text().toStdString());
-	desc.website = String(websiteEdit_->text().toStdString());
-	desc.email = String(emailEdit_->text().toStdString());
-	desc.manufacturerCode = String(manufCodeEdit_->text().toStdString());
-	desc.auExportPrefix = String(auPrefixEdit_->text().toStdString());
-	desc.lv2Uri = String(lv2UriEdit_->text().toStdString());
-	desc.auSubtype = String(auSubtypeEdit_->text().toStdString());
-	desc.clapFeatures = String(clapFeaturesEdit_->text().toStdString());
-	desc.teamId = String(teamIdEdit_->text().toStdString());
-	desc.minMacOs = String(minMacOsEdit_->text().toStdString());
-	desc.minWindows = String(minWindowsEdit_->text().toStdString());
-	if (projectFolderEdit_) {
+	desc.name = String(setupPage_->Name().toStdString());
+	desc.vendor = String(setupPage_->Vendor().toStdString());
+	desc.version = String(setupPage_->Version().toStdString());
+	desc.bundleId = String(setupPage_->BundleId().toStdString());
+	desc.uniqueId = String(setupPage_->UniqueId().toStdString());
+	desc.pluginDescription = String(setupPage_->Description().toStdString());
+	desc.copyright = String(setupPage_->Copyright().toStdString());
+	desc.website = String(setupPage_->Website().toStdString());
+	desc.email = String(setupPage_->Email().toStdString());
+	desc.manufacturerCode = String(setupPage_->ManufacturerCode().toStdString());
+	desc.auExportPrefix = String(setupPage_->AuExportPrefix().toStdString());
+	desc.lv2Uri = String(setupPage_->Lv2Uri().toStdString());
+	desc.auSubtype = String(setupPage_->AuSubtype().toStdString());
+	desc.clapFeatures = String(setupPage_->ClapFeatures().toStdString());
+	desc.teamId = String(setupPage_->TeamId().toStdString());
+	desc.minMacOs = String(setupPage_->MinMacOs().toStdString());
+	desc.minWindows = String(setupPage_->MinWindows().toStdString());
+	if (setupPage_) {
 		auto& build = controller_.GetProject().build;
 		const String newFolder =
-			String(projectFolderEdit_->text().toStdString());
+			String(setupPage_->ProjectFolder().toStdString());
 		if (newFolder != build.projectFolder) {
 			build.projectFolder = newFolder;
 			build.activeIde = String(); // new folder: no IDE attached yet
 			RefreshProjectIdeLabel();
 		}
 	}
-	if (buildTypeCombo_)
+	if (setupPage_)
 		controller_.GetProject().build.buildType =
-			String(buildTypeCombo_->currentText().toStdString());
-	if (vst3SdkEdit_)
+			String(setupPage_->BuildType().toStdString());
+	if (setupPage_)
 		controller_.GetProject().build.vst3SdkDir =
-			String(vst3SdkEdit_->text().toStdString());
-	if (aaxSdkEdit_)
+			String(setupPage_->Vst3SdkDir().toStdString());
+	if (setupPage_)
 		controller_.GetProject().build.aaxSdkDir =
-			String(aaxSdkEdit_->text().toStdString());
-	if (clapSdkEdit_)
+			String(setupPage_->AaxSdkDir().toStdString());
+	if (setupPage_)
 		controller_.GetProject().build.clapSdkDir =
-			String(clapSdkEdit_->text().toStdString());
-	if (auSdkEdit_)
+			String(setupPage_->ClapSdkDir().toStdString());
+	if (setupPage_)
 		controller_.GetProject().build.auSdkDir =
-			String(auSdkEdit_->text().toStdString());
-	if (aaxManufSpin_) desc.aaxManufacturerId = static_cast<u32>(aaxManufSpin_->value());
-	if (aaxProdSpin_) desc.aaxProductId = static_cast<u32>(aaxProdSpin_->value());
-	if (latencySpin_) desc.latencySamples = static_cast<u32>(latencySpin_->value());
-	if (tailSpin_) desc.tailSamples = static_cast<u32>(tailSpin_->value());
-	if (presetsCheck_) desc.supportsPresets = presetsCheck_->isChecked();
-	if (layoutCombo_) desc.channelLayout = String(layoutCombo_->currentText().toStdString());
-	if (auMainTypeCombo_) desc.auMainType = String(auMainTypeCombo_->currentText().toStdString());
-	{
-		QStringList vst3Sel;
-		for (QCheckBox* c : vst3CatChecks_)
-			if (c->isChecked()) vst3Sel << c->text();
-		desc.vst3Category = String(vst3Sel.join(",").toStdString());
-		QStringList aaxSel;
-		for (QCheckBox* c : aaxCatChecks_)
-			if (c->isChecked()) aaxSel << c->text();
-		desc.aaxCategory = String(aaxSel.join(",").toStdString());
-	}
-	if (numInputsSpin_) desc.numInputs = static_cast<u32>(numInputsSpin_->value());
-	if (numOutputsSpin_) desc.numOutputs = static_cast<u32>(numOutputsSpin_->value());
-	if (synthCheck_) desc.isSynth = synthCheck_->isChecked();
-	if (midiInSpin_) desc.midiInputs = static_cast<u32>(midiInSpin_->value());
-	if (midiOutSpin_) desc.midiOutputs = static_cast<u32>(midiOutSpin_->value());
-	if (midiInCheck_) desc.midiInput = midiInCheck_->isChecked() || (midiInSpin_ && midiInSpin_->value() > 0);
-	if (midiOutCheck_) desc.midiOutput = midiOutCheck_->isChecked() || (midiOutSpin_ && midiOutSpin_->value() > 0);
+			String(setupPage_->AuSdkDir().toStdString());
+	if (setupPage_) desc.aaxManufacturerId = static_cast<u32>(setupPage_->AaxManufacturerId());
+	if (setupPage_) desc.aaxProductId = static_cast<u32>(setupPage_->AaxProductId());
+	if (setupPage_) desc.latencySamples = static_cast<u32>(setupPage_->LatencySamples());
+	if (setupPage_) desc.tailSamples = static_cast<u32>(setupPage_->TailSamples());
+	if (setupPage_) desc.supportsPresets = setupPage_->SupportsPresets();
+	if (setupPage_) desc.channelLayout = String(setupPage_->ChannelLayout().toStdString());
+	if (setupPage_) desc.auMainType = String(setupPage_->AuMainType().toStdString());
+	desc.vst3Category = String(setupPage_->Vst3Categories().join(",").toStdString());
+	desc.aaxCategory = String(setupPage_->AaxCategories().join(",").toStdString());
+	if (setupPage_) desc.numInputs = static_cast<u32>(setupPage_->NumInputs());
+	if (setupPage_) desc.numOutputs = static_cast<u32>(setupPage_->NumOutputs());
+	if (setupPage_) desc.isSynth = setupPage_->IsSynth();
+	if (setupPage_) desc.midiInputs = static_cast<u32>(setupPage_->MidiInputs());
+	if (setupPage_) desc.midiOutputs = static_cast<u32>(setupPage_->MidiOutputs());
+	desc.midiInput = setupPage_->MidiInput() || setupPage_->MidiInputs() > 0;
+	desc.midiOutput = setupPage_->MidiOutput() || setupPage_->MidiOutputs() > 0;
 
 	plugin::PluginFormat f = plugin::PluginFormat::None;
-	if (fmtVst3_ && fmtVst3_->isChecked()) f = f | plugin::PluginFormat::Vst3;
-	if (fmtAu_ && fmtAu_->isChecked()) f = f | plugin::PluginFormat::AudioUnit;
-	if (fmtAax_ && fmtAax_->isChecked()) f = f | plugin::PluginFormat::Aax;
-	if (fmtClap_ && fmtClap_->isChecked()) f = f | plugin::PluginFormat::Clap;
-	if (fmtStandalone_ && fmtStandalone_->isChecked())
+	if (setupPage_->FmtVst3()) f = f | plugin::PluginFormat::Vst3;
+	if (setupPage_->FmtAu()) f = f | plugin::PluginFormat::AudioUnit;
+	if (setupPage_->FmtAax()) f = f | plugin::PluginFormat::Aax;
+	if (setupPage_->FmtClap()) f = f | plugin::PluginFormat::Clap;
+	if (setupPage_->FmtStandalone())
 		f = f | plugin::PluginFormat::Standalone;
 	desc.formats = f;
 
 	// Keep the Identity "Formats" summary label in sync with the checkboxes.
-	{
-		QString fmts;
-		if (desc.HasFormat(plugin::PluginFormat::Vst3)) fmts += "VST3 ";
-		if (desc.HasFormat(plugin::PluginFormat::Clap)) fmts += "CLAP ";
-		if (desc.HasFormat(plugin::PluginFormat::AudioUnit)) fmts += "AU ";
-		if (desc.HasFormat(plugin::PluginFormat::Aax)) fmts += "AAX ";
-		if (desc.HasFormat(plugin::PluginFormat::Standalone)) fmts += "Standalone ";
-		if (formatsLabel_) formatsLabel_->setText(fmts.trimmed());
-	}
+	setupPage_->SetFormatsSummary(desc);
 
 	// The library file is keyed by project name; retarget it and re-save so the
 	// history stays with the project after a rename.
@@ -3590,7 +3025,7 @@ void MainWindow::OnSettingsChanged() {
 		projectDirty_ = true;
 	}
 	UpdateWindowTitle();
-	RefreshSetupValidation();
+	setupPage_->RefreshValidation(desc);
 }
 
 void MainWindow::OnExport() {
@@ -3601,7 +3036,7 @@ void MainWindow::OnExport() {
 		for (plugin::ExportIssue issue : report.issues)
 			lines << QString::fromUtf8(plugin::ToString(issue));
 		SetStatus("Cannot export - " + lines.join(", "));
-		RefreshSetupValidation();
+		setupPage_->RefreshValidation(controller_.GetProject().description);
 		return;
 	}
 
