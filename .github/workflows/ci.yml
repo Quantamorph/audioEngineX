@@ -28,7 +28,7 @@ jobs:
           if [ "$RUNNER_OS" = "macOS" ]; then
             brew install ninja
           else
-            sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build
+            sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build libfontconfig1-dev
           fi
 
       - name: Setup MSVC environment (Windows)
@@ -170,6 +170,7 @@ jobs:
           -DAE_BUILD_EXAMPLES=OFF
           -DAE_BUILD_DESIGNER=OFF
           -DAE_BUILD_FUZZERS=ON
+          -DAE_SKIA_FETCH=OFF
 
       - name: Build fuzz harness
         shell: bash

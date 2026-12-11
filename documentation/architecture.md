@@ -328,13 +328,22 @@ state-variable + Moog ladder filters, waveshaper.
   right/bottom exclusive, `Right`/`Bottom`/`IsEmpty`). Skia-independent.
 - `include/ae/gfx/Surface.h` — headless RGBA8 `Surface` (`Resize`/`Clear`/
   `GetPixel`). Identical public API in both modes.
-- **Skia sourcing decision:** Skia is OPTIONAL, gated by `AE_SKIA_DIR`. When
-  set to a prebuilt binaries.skia.org SDK root, `AE_GFX_HAS_SKIA` is defined
-  and Skia-backed paths compile; otherwise a CPU fallback keeps the module and
-  tests green. Rationale: building Skia from source (FetchContent) needs
-  gn/ninja/depot_tools and is multi-GB/slow — wrong default for incremental
-  milestones and CI. Prebuilt+pinned is reproducible and fast; isolating it
-  behind `ae_gfx` keeps the choice reversible for the SDK release.
+- **Skia sourcing decision:** Skia is ON by default via a pinned prebuilt
+  fetch (`AE_SKIA_FETCH=ON`): macOS (arm64/x64) and Linux (x64) download a
+  SHA256-pinned Aseprite Skia m124 release zip at configure time into
+  `_deps/skia/`; any download failure falls back to the CPU renderer with a
+  warning (configure never hard-fails). Windows has no pinned fetch — the
+  available prebuilt is built `/MT` (static CRT), incompatible with our
+  `/MD` + Qt — so Windows uses the CPU fallback unless `AE_SKIA_DIR` points
+  at a user-built `/MD` Skia. `AE_SKIA_DIR` (manual) always takes precedence
+  over the fetch; `AE_SKIA_FETCH=OFF` disables fetching entirely. Rationale:
+  building Skia from source needs gn/ninja/depot_tools and is multi-GB/slow —
+  wrong default for incremental milestones and CI. Pinned prebuilt is
+  reproducible and fast; isolating it behind `ae_gfx` keeps the choice
+  reversible for the SDK release. Note: the prebuilt's bundled zlib exports
+  only Chrome-prefixed (`Cr_z_`) symbols while freetype references the plain
+  names, so fetched builds compile `SkiaZlibShim.cpp` forwarding the four
+  inflate entry points.
 - Tests: `test_geometry.cpp` (color equality, rect containment, surface
   resize/clear/getpixel + out-of-bounds).
 - Verified green in both static and shared builds (23/23 CTest total).
