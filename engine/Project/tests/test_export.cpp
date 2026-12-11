@@ -409,6 +409,8 @@ void TestExportStandaloneFormat() {
 	if (cmake) {
 		Check(cmake.Value().Std().find("standalone") != std::string::npos,
 			  "cmake skeleton lists standalone format");
+		Check(cmake.Value().Std().find("AE_SIGN_WINDOWS_CERT") != std::string::npos,
+			  "cmake skeleton mentions signing");
 	}
 	auto readme = File::ReadAllText(r.Value().readmeFile);
 	Check(readme.HasValue(), "standalone readme readable");
@@ -418,6 +420,12 @@ void TestExportStandaloneFormat() {
 			  "readme documents standalone");
 		Check(s.find("skeleton-only") == std::string::npos,
 			  "readme no longer calls standalone skeleton-only");
+		Check(s.find("## Code signing") != std::string::npos,
+			  "readme documents code signing");
+		Check(s.find("PACE Eden") != std::string::npos,
+			  "readme warns about PACE Eden for AAX");
+		Check(s.find("AE_SIGN_NOTARIZE") != std::string::npos,
+			  "readme documents notarization");
 	}
 	File::RemoveAll(dir);
 }

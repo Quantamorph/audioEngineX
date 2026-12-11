@@ -20,6 +20,11 @@
 # pointing at an AudioUnitSDK checkout likewise enables a real AUv2
 # .component bundle; elsewhere AU is skipped.
 #
+# Code signing is opt-in: set AE_SIGN_WINDOWS_CERT (Authenticode thumbprint)
+# on Windows, or AE_SIGN_IDENTITY (+ AE_SIGN_NOTARIZE) on macOS, and built
+# bundles are signed POST_BUILD. AAX additionally needs PACE Eden signing
+# (see the generated README) - this module only signs the binary.
+#
 # The pure helpers below (ae_plugin_bundle_name / ae_plugin_format_buildable /
 # ae_plugin_build_manifest) have no target dependency and are unit-tested in
 # script mode (tests/cmake/test_aeplugin.cmake).
@@ -39,6 +44,22 @@ set(AE_AAX_SDK_DIR "" CACHE PATH "Path to AAX SDK root (dir containing Interface
 # ae_add_plugin builds a real AUv2 .component bundle from the AUBase
 # sources in the SDK.
 set(AE_AU_SDK_DIR "" CACHE PATH "Path to AudioUnitSDK root (AUBase sources)")
+
+# Optional code signing. Windows: AE_SIGN_WINDOWS_CERT is the Authenticode
+# certificate thumbprint (SHA-1) passed to signtool /sha1;
+# AE_SIGN_WINDOWS_TIMESTAMP_URL is the RFC3161 timestamp server.
+# macOS: AE_SIGN_IDENTITY is the codesign identity; AE_SIGN_NOTARIZE=ON
+# additionally runs notarytool submit + stapler staple, using
+# AE_NOTARY_PROFILE (keychain profile, recommended) or the
+# AE_NOTARY_APPLE_ID / AE_NOTARY_TEAM_ID / AE_NOTARY_PASSWORD triple.
+set(AE_SIGN_WINDOWS_CERT "" CACHE STRING "Windows Authenticode cert thumbprint (signtool /sha1)")
+set(AE_SIGN_WINDOWS_TIMESTAMP_URL "http://timestamp.digicert.com" CACHE STRING "RFC3161 timestamp URL for signtool")
+set(AE_SIGN_IDENTITY "" CACHE STRING "macOS codesign identity")
+set(AE_SIGN_NOTARIZE OFF CACHE BOOL "Submit macOS bundles to notarytool after codesigning")
+set(AE_NOTARY_PROFILE "" CACHE STRING "Keychain profile for notarytool (recommended)")
+set(AE_NOTARY_APPLE_ID "" CACHE STRING "Apple ID for notarytool (alternative to profile)")
+set(AE_NOTARY_TEAM_ID "" CACHE STRING "Apple Team ID for notarytool")
+set(AE_NOTARY_PASSWORD "" CACHE STRING "App-specific password for notarytool")
 
 # ae_plugin_bundle_name(<fmt> <plugin_name> <out_var>)
 # Sets <out_var> to the bundle file name for a format, e.g. "Gain.vst3".
@@ -73,6 +94,91 @@ function(ae_plugin_format_buildable fmt out_var)
 		set(b OFF)
 	endif()
 	set(${out_var} "${b}" PARENT_SCOPE)
+endfunction()
+
+# ae_plugin_windows_sign_command(<out_var> <file> [signtool])
+# Sets <out_var> to the signtool command list for <file>, or "" when Windows
+# signing is not configured (non-Windows, no cert, or signtool missing).
+# The optional third argument overrides the signtool lookup (used by tests).
+function(ae_plugin_windows_sign_command out_var file)
+	set(cmd "")
+	if(WIN32 AND AE_SIGN_WINDOWS_CERT)
+		set(_tool "")
+		if(ARGC GREATER 2)
+			set(_tool "${ARGV2}")
+		else()
+			find_program(AE_SIGNTOOL_EXECUTABLE NAMES signtool)
+			set(_tool "${AE_SIGNTOOL_EXECUTABLE}")
+		endif()
+		if(_tool AND NOT _tool MATCHES "-NOTFOUND$")
+			set(cmd "${_tool}" sign /fd SHA256 /sha1 "${AE_SIGN_WINDOWS_CERT}")
+			if(AE_SIGN_WINDOWS_TIMESTAMP_URL)
+				list(APPEND cmd /tr "${AE_SIGN_WINDOWS_TIMESTAMP_URL}" /td SHA256)
+			endif()
+			list(APPEND cmd "${file}")
+		endif()
+	endif()
+	set(${out_var} "${cmd}" PARENT_SCOPE)
+endfunction()
+
+# ae_plugin_macos_codesign_command(<out_var> <bundle>)
+# Sets <out_var> to the codesign command list for <bundle>, or "" when macOS
+# signing is not configured (non-macOS or no AE_SIGN_IDENTITY).
+function(ae_plugin_macos_codesign_command out_var bundle)
+	set(cmd "")
+	if(APPLE AND AE_SIGN_IDENTITY)
+		set(cmd "/usr/bin/codesign" --force --sign "${AE_SIGN_IDENTITY}"
+			--options runtime --timestamp "${bundle}")
+	endif()
+	set(${out_var} "${cmd}" PARENT_SCOPE)
+endfunction()
+
+# ae_plugin_sign_target(<target> <path>)
+# Adds POST_BUILD signing commands to <target> for <path> (a file on Windows,
+# a bundle on macOS) when signing is configured for the current platform.
+# No-op otherwise. macOS notarization (submit + staple) is added when
+# AE_SIGN_NOTARIZE=ON and notary credentials are configured.
+function(ae_plugin_sign_target target path)
+	if(WIN32)
+		ae_plugin_windows_sign_command(_cmd "${path}")
+		if(_cmd)
+			add_custom_command(TARGET ${target} POST_BUILD
+				COMMAND ${_cmd}
+				COMMENT "Signing ${path} (Authenticode)"
+				VERBATIM)
+		elseif(AE_SIGN_WINDOWS_CERT)
+			message(WARNING "ae_add_plugin: AE_SIGN_WINDOWS_CERT set but signtool not found - skipping Authenticode for ${path}")
+		endif()
+	elseif(APPLE)
+		ae_plugin_macos_codesign_command(_cmd "${path}")
+		if(_cmd)
+			add_custom_command(TARGET ${target} POST_BUILD
+				COMMAND ${_cmd}
+				COMMENT "Signing ${path} (codesign)"
+				VERBATIM)
+			if(AE_SIGN_NOTARIZE)
+				set(_notary "")
+				if(AE_NOTARY_PROFILE)
+					set(_notary "/usr/bin/xcrun" notarytool submit "${path}"
+						--keychain-profile "${AE_NOTARY_PROFILE}" --wait)
+				elseif(AE_NOTARY_APPLE_ID AND AE_NOTARY_TEAM_ID AND AE_NOTARY_PASSWORD)
+					set(_notary "/usr/bin/xcrun" notarytool submit "${path}"
+						--apple-id "${AE_NOTARY_APPLE_ID}"
+						--team-id "${AE_NOTARY_TEAM_ID}"
+						--password "${AE_NOTARY_PASSWORD}" --wait)
+				else()
+					message(WARNING "ae_add_plugin: AE_SIGN_NOTARIZE=ON but neither AE_NOTARY_PROFILE nor AE_NOTARY_APPLE_ID/AE_NOTARY_TEAM_ID/AE_NOTARY_PASSWORD set - skipping notarization for ${path}")
+				endif()
+				if(_notary)
+					add_custom_command(TARGET ${target} POST_BUILD
+						COMMAND ${_notary}
+						COMMAND /usr/bin/xcrun stapler staple "${path}"
+						COMMENT "Notarizing ${path}"
+						VERBATIM)
+				endif()
+			endif()
+		endif()
+	endif()
 endfunction()
 
 # ae_plugin_build_manifest(<plugin_name> <target> <formats_list> <out_var>)
@@ -198,6 +304,15 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 				RUNTIME_OUTPUT_DIRECTORY "${_clap_out}"
 				ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ae_implib/${target}_clap")
 			message(STATUS "ae_add_plugin: CLAP target ${target}_clap -> ${_clap_out}/${AE_PLUGIN_NAME}.clap")
+			if(WIN32)
+				ae_plugin_sign_target(${target}_clap "$<TARGET_FILE:${target}_clap>")
+			elseif(APPLE)
+				if(CMAKE_CONFIGURATION_TYPES)
+					ae_plugin_sign_target(${target}_clap "${bundle_root}/$<CONFIG>/${AE_PLUGIN_NAME}.clap")
+				else()
+					ae_plugin_sign_target(${target}_clap "${bundle_root}/${AE_PLUGIN_NAME}.clap")
+				endif()
+			endif()
 		elseif(fmt_l STREQUAL "vst3")
 			if(NOT AE_VST3_SDK_DIR)
 				message(WARNING "ae_add_plugin: VST3 SDK not configured (set AE_VST3_SDK_DIR to the VST3 SDK root) - skipping .vst3 target for ${AE_PLUGIN_NAME}")
@@ -247,6 +362,15 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 						COMMAND ${CMAKE_COMMAND} -E copy_directory "${_pkg_path}" "${bundle_root}/${AE_PLUGIN_NAME}.vst3"
 						COMMENT "Copying VST3 bundle for ${AE_PLUGIN_NAME} -> ${bundle_root}/${AE_PLUGIN_NAME}.vst3"
 						VERBATIM)
+				endif()
+				if(WIN32)
+					get_target_property(_ae_sign_arch ${target}_vst3 SMTG_WIN_ARCHITECTURE_NAME)
+					if(NOT _ae_sign_arch)
+						set(_ae_sign_arch "x86_64-win")
+					endif()
+					ae_plugin_sign_target(${target}_vst3 "${bundle_root}/${AE_PLUGIN_NAME}.vst3/Contents/${_ae_sign_arch}/${AE_PLUGIN_NAME}.vst3")
+				elseif(APPLE)
+					ae_plugin_sign_target(${target}_vst3 "${bundle_root}/${AE_PLUGIN_NAME}.vst3")
 				endif()
 			endif()
 		elseif(fmt_l STREQUAL "aax")
@@ -351,6 +475,14 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 						VERBATIM)
 				endif()
 				message(STATUS "ae_add_plugin: AAX target ${target}_aax -> ${_aax_out}/${AE_PLUGIN_NAME}.aaxplugin")
+				if(WIN32)
+					ae_plugin_sign_target(${target}_aax "$<TARGET_FILE:${target}_aax>")
+				elseif(APPLE)
+					ae_plugin_sign_target(${target}_aax "${bundle_root}/${AE_PLUGIN_NAME}.aaxplugin")
+				endif()
+				if(AE_SIGN_WINDOWS_CERT OR AE_SIGN_IDENTITY)
+					message(STATUS "ae_add_plugin: AAX binaries also need PACE Eden signing (see generated README) - ae_add_plugin only Authenticode/codesigns the binary")
+				endif()
 			endif()
 		elseif(fmt_l STREQUAL "au")
 			if(NOT APPLE)
@@ -435,6 +567,7 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 					file(WRITE "${bundle_root}/${AE_PLUGIN_NAME}.component/Contents/Info.plist"
 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>CFBundleDevelopmentRegion</key>\n\t<string>en</string>\n\t<key>CFBundleExecutable</key>\n\t<string>${AE_PLUGIN_NAME}</string>\n\t<key>CFBundleIdentifier</key>\n\t<string>${AE_BUNDLE_ID}</string>\n\t<key>CFBundleInfoDictionaryVersion</key>\n\t<string>6.0</string>\n\t<key>CFBundleName</key>\n\t<string>${AE_PLUGIN_NAME}</string>\n\t<key>CFBundlePackageType</key>\n\t<string>BNDL</string>\n\t<key>CFBundleShortVersionString</key>\n\t<string>${AE_VERSION}</string>\n\t<key>CFBundleVersion</key>\n\t<string>${AE_VERSION}</string>\n\t<key>AudioComponents</key>\n\t<array>\n\t\t<dict>\n\t\t\t<key>type</key>\n\t\t\t<string>${_au_type}</string>\n\t\t\t<key>subtype</key>\n\t\t\t<string>${AE_AU_SUBTYPE}</string>\n\t\t\t<key>manufacturer</key>\n\t\t\t<string>${AE_MANUFACTURER_CODE}</string>\n\t\t\t<key>name</key>\n\t\t\t<string>${AE_VENDOR}: ${AE_PLUGIN_NAME}</string>\n\t\t\t<key>factoryFunction</key>\n\t\t\t<string>AeAUFactory</string>\n\t\t\t<key>sandboxSafe</key>\n\t\t\t<true/>\n\t\t\t<key>version</key>\n\t\t\t<string>${AE_VERSION}</string>\n\t\t</dict>\n\t</array>\n</dict>\n</plist>\n")
 					message(STATUS "ae_add_plugin: AU target ${target}_au -> ${_au_out}/${AE_PLUGIN_NAME}")
+					ae_plugin_sign_target(${target}_au "${bundle_root}/${AE_PLUGIN_NAME}.component")
 					endif()
 				endif()
 			elseif(fmt_l STREQUAL "standalone")
@@ -460,6 +593,7 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 						endforeach()
 					endif()
 					message(STATUS "ae_add_plugin: Standalone target ${target}_standalone -> ${bundle_root}/${AE_PLUGIN_NAME}")
+					ae_plugin_sign_target(${target}_standalone "$<TARGET_FILE:${target}_standalone>")
 				endif()
 			else()
 				message(WARNING "ae_add_plugin: format '${fmt_l}' has no binary target yet (skeleton only) for ${AE_PLUGIN_NAME}")
