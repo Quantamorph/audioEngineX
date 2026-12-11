@@ -56,6 +56,7 @@ namespace ae::designer {
 class PreviewCanvas;   // renders a DesignerViewModel with QPainter
 class ExporterPage;    // installed-IDE scan + launch target (Exporter page)
 class ProviderPage;    // BYOK Fal.ai connection form (AI Provider page)
+class AssetsPage;     // MASTER PLUGIN UI galleries (Assets page)
 
 class MainWindow final : public QMainWindow {
 	Q_OBJECT
@@ -116,6 +117,7 @@ private:
 	[[nodiscard]] f32 selectedRatioW() const; // active ratio width  (> 0)
 	[[nodiscard]] f32 selectedRatioH() const; // active ratio height (> 0)
 	void RefreshAssets();         // rebuild the asset gallery
+void SyncAssetsContext();     // push project path/name into the Assets page
 	void RefreshSetup();          // load project fields into the form
 	void RefreshSetupValidation(); // reflect export-readiness in the form
 	void PositionAttachPreview();  // keep the reference thumbnail pinned
@@ -154,18 +156,6 @@ private:
 	// transparent PNG, saved to "UI Generation/Ui Elements" (never added to
 	// the variation list).
 	void OnExtractElements(int row);
-	void LoadBackgrounds();       // reload extracted backgrounds from disk
-	void LoadElements();          // reload extracted UI elements from disk
-	void RefreshBackgrounds();    // rebuild the UI Backgrounds gallery
-	void RefreshElements();       // rebuild the UI Elements gallery
-	void SaveBackground(const std::vector<u8>& png); // write one bg file to disk
-	Path UiBackgroundsDir();      // resolve/create "UI Generation/Ui Backgrounds"
-	void SaveElements(const std::vector<u8>& png); // write one elements file to disk
-	Path UiElementsDir();       // resolve/create "UI Generation/Ui Elements"
-	Path CustomUiElementsDir(); // resolve/create "UI Generation/Custom Ui Elements"
-	void LoadCustomElements();  // reload custom UI elements from disk
-	void RefreshCustomElements(); // rebuild the Custom UI Elements gallery
-	void OnUploadCustomElements(); // upload dialog (images / PNG sequence)
 
 	DesignerController controller_;
 	std::unique_ptr<ai::AiPipeline> pipeline_;
@@ -281,26 +271,8 @@ private:
 	QLabel* validationLabel_ = nullptr;
 	bool setupLoading_ = false; // guard: suppress auto-save while loading fields
 
-	// Assets page.
-	QWidget* assetGallery_ = nullptr;
-	QVBoxLayout* assetGrid_ = nullptr;
-	QWidget* bgGallery_ = nullptr;        // UI Backgrounds gallery container
-	QVBoxLayout* bgGrid_ = nullptr;
-	std::vector<std::vector<u8>> backgrounds_; // extracted background PNGs
-	QWidget* elGallery_ = nullptr;        // UI Elements gallery container
-	QVBoxLayout* elGrid_ = nullptr;
-	std::vector<std::vector<u8>> elements_; // extracted UI element PNGs
-	struct CustomElement {
-		QString name;
-		bool isSequence = false;
-		int fps = 0;
-		int frameCount = 1;
-		std::vector<u8> thumbPng; // image bytes or first-frame bytes
-		Path path; // file (single image) or folder (PNG sequence) on disk
-	};
-	QWidget* cuGallery_ = nullptr;        // Custom UI Elements gallery container
-	QVBoxLayout* cuGrid_ = nullptr;
-	std::vector<CustomElement> customElements_;
+	// Assets page (galleries + on-disk asset libraries).
+	AssetsPage* assetsPage_ = nullptr;
 	std::chrono::steady_clock::time_point lastExtractTime_ {}; // 8s throttle
 	std::chrono::steady_clock::time_point lastElementsTime_ {}; // 8s throttle
 	bool hoverUpdating_ = false; // reentrancy guard for hover button updates
