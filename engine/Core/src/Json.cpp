@@ -116,6 +116,10 @@ private:
 	}
 
 	Result<Json> ParseValue() {
+		// Bound recursion: hostile input like "[[[[..." must fail cleanly
+		// instead of overflowing the stack (found by the fuzz harness).
+		if (++depth_ > kMaxDepth) Fail("maximum nesting depth exceeded");
+		struct Guard { int& d; ~Guard() { --d; } } guard{depth_};
 		try {
 			SkipWs();
 			char c = Peek();
@@ -256,8 +260,11 @@ private:
 		return Json(v);
 	}
 
+	static constexpr int kMaxDepth = 256;
+
 	std::string_view s_;
 	usize pos_ = 0;
+	int depth_ = 0;
 };
 
 } // namespace

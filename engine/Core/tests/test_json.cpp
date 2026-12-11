@@ -120,6 +120,22 @@ void TestErrors() {
 	Check(!r && r.Error().Message().Size() > 0, "error has message");
 }
 
+void TestDepthLimit() {
+	// Moderately nested input parses fine.
+	std::string deep(100, '[');
+	deep += std::string(100, ']');
+	Check(Json::Parse(deep).HasValue(), "100-deep nesting parses");
+	// Beyond the parser limit (256) it must fail cleanly, not crash.
+	std::string tooDeep(300, '[');
+	tooDeep += std::string(300, ']');
+	Check(!Json::Parse(tooDeep).HasValue(), "300-deep nesting rejected");
+	std::string deepObj;
+	for (int i = 0; i < 300; ++i) deepObj += "{\"a\":";
+	deepObj += "1";
+	for (int i = 0; i < 300; ++i) deepObj += "}";
+	Check(!Json::Parse(deepObj).HasValue(), "300-deep object nesting rejected");
+}
+
 } // namespace
 
 int main() {
@@ -130,6 +146,7 @@ int main() {
 	TestNested();
 	TestPretty();
 	TestErrors();
+	TestDepthLimit();
 
 	if (g_failures != 0) {
 		std::printf("%d test(s) failed\n", g_failures);

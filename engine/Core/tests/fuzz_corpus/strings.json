@@ -1,0 +1,1 @@
+["bad escape \x", "short unicode \u00", "bad hex \uZZZZ", "lone backslash\", " control", "surrogate \ud83d\ude00"]

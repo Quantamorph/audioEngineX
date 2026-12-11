@@ -73,3 +73,22 @@ if(AE_BUILD_TESTS)
 	target_link_libraries(ae_core_test_json PRIVATE ae::core)
 	add_test(NAME ae_core_test_json COMMAND ae_core_test_json)
 endif()
+
+# --- Fuzz harness for the JSON parser (assessment #7). ---
+# Built in replay mode whenever tests are on (CTest smoke over the seed
+# corpus in tests/fuzz_corpus). With AE_BUILD_FUZZERS=ON and Clang it
+# becomes a real libFuzzer binary; ae_core is then compiled with ASan so
+# the parser itself is instrumented, not just the harness.
+if(AE_BUILD_TESTS)
+	add_executable(ae_fuzz_json tests/fuzz_json.cpp)
+	target_link_libraries(ae_fuzz_json PRIVATE ae::core)
+	if(AE_BUILD_FUZZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+		target_compile_definitions(ae_fuzz_json PRIVATE AE_FUZZ_LIBFUZZER)
+		target_compile_options(ae_fuzz_json PRIVATE -fsanitize=fuzzer,address -g)
+		target_link_options(ae_fuzz_json PRIVATE -fsanitize=fuzzer,address)
+		target_compile_options(ae_core PRIVATE -fsanitize=address)
+	else()
+		add_test(NAME ae_fuzz_json_replay
+			COMMAND ae_fuzz_json ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz_corpus)
+	endif()
+endif()

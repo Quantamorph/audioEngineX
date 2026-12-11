@@ -86,6 +86,7 @@ add_subdirectory(engine/AI)
 # Examples (Gain/Synth/EQ sample plugins under examples/)
 # ---------------------------------------------------------------------------
 option(AE_BUILD_EXAMPLES "Build the example plugins" ON)
+option(AE_BUILD_FUZZERS "Build the libFuzzer harness for the JSON parser (Clang)" OFF)
 if(AE_BUILD_EXAMPLES)
 	add_subdirectory(examples)
 endif()

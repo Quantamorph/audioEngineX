@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "description": {
+    "name": "WarmEQ",
+    "vendor": "audioEngine",
+    "version": "1.0.0",
+    "bundleId": "com.audioengine.warmeq",
+    "uniqueId": "AEWQ1234",
+    "formats": ["vst3", "clap"],
+    "numInputs": 2,
+    "numOutputs": 2,
+    "isSynth": false,
+    "midiInput": false
+  },
+  "build": {
+    "buildType": "Release",
+    "projectFolder": "E:/plugins/WarmEQ",
+    "activeIde": "vscode"
+  },
+  "aeuis": {
+    "root": {
+      "type": "panel",
+      "children": [
+        { "type": "knob", "name": "Cutoff", "minValue": 20, "maxValue": 20000, "defaultValue": 1000, "unit": "Hz" },
+        { "type": "knob", "name": "Gain", "minValue": -60, "maxValue": 12, "defaultValue": 0, "unit": "dB" },
+        { "type": "label", "text": "WarmEQ" }
+      ]
+    }
+  },
+  "flags": [true, false, null, 3.14159, -0.0, 1e10]
+}

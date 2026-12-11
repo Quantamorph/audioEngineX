@@ -149,3 +149,47 @@ jobs:
       - name: Test (Designer)
         shell: bash
         run: ctest --test-dir build -R designer --output-on-failure
+
+  fuzz:
+    name: Fuzz (JSON parser, libFuzzer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja + Clang runtime
+        shell: bash
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang libclang-rt-dev
+
+      - name: Configure (Clang + libFuzzer + ASan)
+        shell: bash
+        run: >
+          cmake -S . -B build-fuzz -G Ninja
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_CXX_COMPILER=clang++
+          -DAE_BUILD_TESTS=ON
+          -DAE_BUILD_EXAMPLES=OFF
+          -DAE_BUILD_DESIGNER=OFF
+          -DAE_BUILD_FUZZERS=ON
+
+      - name: Build fuzz harness
+        shell: bash
+        run: cmake --build build-fuzz --target ae_fuzz_json
+
+      # Bounded fuzz run over the seed corpus (assessment #7). Any crash
+      # writes an artifact to fuzz-out/ and fails the job; download it and
+      # replay locally with the ae_fuzz_json replay driver to reproduce.
+      - name: Run libFuzzer (bounded)
+        shell: bash
+        run: |
+          mkdir -p fuzz-out
+          FUZZ_BIN=$(find build-fuzz -name 'ae_fuzz_json' -type f | head -n1)
+          "$FUZZ_BIN" engine/Core/tests/fuzz_corpus \
+            -max_total_time=120 -timeout=10 -max_len=4096 -rss_limit_mb=2048 \
+            -artifact_prefix=fuzz-out/
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: fuzz-out/
