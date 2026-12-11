@@ -1,6 +1,7 @@
 // audioEngine Designer - Qt main window implementation (M14, ChatGPT-style).
 
 #include "MainWindow.h"
+#include "AppMenuBar.h"
 #include "AssetThumbnail.h"
 #include "AssetsPage.h"
 #include "DesignerPage.h"
@@ -10,6 +11,7 @@
 #include "ProviderPage.h"
 #include "RatioBox.h"
 #include "SetupPage.h"
+#include "SidebarWidget.h"
 
 #include <ae/ai/AiPipeline.h>
 #include <ae/ai/FalImageProvider.h>
@@ -256,20 +258,6 @@ public:
 	int config_timeoutMs = 30000;
 };
 
-// A ChatGPT-style left-sidebar nav button.
-QPushButton* NavButton(const QString& text, QWidget* parent) {
-	auto* b = new QPushButton(text, parent);
-	b->setCursor(Qt::PointingHandCursor);
-	b->setStyleSheet(
-		"QPushButton { text-align:left; border:none; padding:10px 12px;"
-		" border-radius:8px; font-size:14px; color:#202123; background:transparent; }"
-		"QPushButton:hover { background:#ececf1; }"
-		"QPushButton:checked { background:#e8e8ed; }");
-	b->setCheckable(true);
-	b->setFocusPolicy(Qt::NoFocus); // no focus rectangle around the label
-	return b;
-}
-
 } // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
@@ -326,50 +314,17 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 }
 
 void MainWindow::BuildMenuBar() {
-	// A slim, audioEngine-tailored menu bar. Height is kept compact so it blends
-	// with the 48px sidebar and does not push the page into a scrollbar.
-	QMenuBar* bar = menuBar();
-	bar->setStyleSheet(
-		"QMenuBar { background:#f7f7f8; spacing:2px; padding:2px 8px; }"
-		"QMenuBar::item { background:transparent; padding:4px 12px; color:#333338;"
-		" border-radius:6px; }"
-		"QMenuBar::item:selected { background:#e6e6ea; }"
-		"QMenu { background:#ffffff; border:1px solid #d9d9e0; padding:4px; }"
-		"QMenu::item { padding:5px 24px; border-radius:4px; }"
-		"QMenu::item:selected { background:#eef0fe; }");
-
-	// ---- File ----
-	QMenu* file = bar->addMenu("File");
-	file->addAction("New Project", this, &MainWindow::OnNewProject);
-	file->addAction("Open Project", this, &MainWindow::OnOpenProject);
-	recentMenu_ = file->addMenu("Open Recent");
-	file->addSeparator();
-	file->addAction("Save", this, &MainWindow::OnSaveProject);
-	file->addAction("Save As", this, &MainWindow::OnSaveProjectAs);
-	file->addSeparator();
-	file->addAction("Close Project", this, &MainWindow::OnCloseProject);
-	RefreshRecentMenu();
-
-	// ---- View (workspace navigation) ----
-	QMenu* view = bar->addMenu("View");
-	view->addAction("Designer", this, [this] { ShowPage(0); });
-	view->addAction("Plugin Setup", this, [this] { ShowPage(1); });
-	view->addAction("Assets", this, [this] { ShowPage(2); });
-	view->addAction("AI Provider", this, [this] { ShowPage(3); });
-	view->addAction("Exporter", this, [this] { ShowPage(4); });
-
-	// ---- Project ----
-	QMenu* project = bar->addMenu("Project");
-	project->addAction("Export Build Bundle", this, &MainWindow::OnExport);
-
-	// ---- Help ----
-	QMenu* help = bar->addMenu("Help");
-	help->addAction("About audioEngine Designer", this, [this] {
-		QMessageBox::about(this, "About audioEngine Designer",
-						   "audioEngine Designer\n\n"
-						   "A reference host that drives the generation UI and "
-						   "persists a plugin project (.aeproj).");
-	});
+	appMenuBar_ = new AppMenuBar(menuBar(), this);
+	connect(appMenuBar_, &AppMenuBar::newProjectRequested, this, &MainWindow::OnNewProject);
+	connect(appMenuBar_, &AppMenuBar::openProjectRequested, this, &MainWindow::OnOpenProject);
+	connect(appMenuBar_, &AppMenuBar::saveProjectRequested, this, &MainWindow::OnSaveProject);
+	connect(appMenuBar_, &AppMenuBar::saveProjectAsRequested, this, &MainWindow::OnSaveProjectAs);
+	connect(appMenuBar_, &AppMenuBar::closeProjectRequested, this, &MainWindow::OnCloseProject);
+	connect(appMenuBar_, &AppMenuBar::exportRequested, this, &MainWindow::OnExport);
+	connect(appMenuBar_, &AppMenuBar::pageSelected, this,
+			[this](int i) { ShowPage(i); });
+	connect(appMenuBar_, &AppMenuBar::recentProjectSelected, this,
+			[this](const QString& p) { LoadProjectPath(Path(p.toUtf8().toStdString())); });
 }
 
 void MainWindow::UpdateWindowTitle() {
@@ -379,42 +334,13 @@ void MainWindow::UpdateWindowTitle() {
 	setWindowTitle((projectDirty_ ? "* " : "") + qname + " - audioEngine");
 }
 
-void MainWindow::RefreshRecentMenu() {
-	if (!recentMenu_) return;
-	recentMenu_->clear();
-	if (recentProjects_.isEmpty()) {
-		QAction* none = recentMenu_->addAction("(no recent projects)");
-		none->setEnabled(false);
-		return;
-	}
-	for (const Path& p : recentProjects_) {
-		const QString label = QString::fromUtf8(p.ToString().CStr());
-		QAction* act = recentMenu_->addAction(label);
-		act->setData(label);
-		connect(act, &QAction::triggered, this, [this, label] {
-			const std::string utf8 = label.toUtf8().toStdString();
-			LoadProjectPath(Path(utf8));
-		});
-	}
-}
-
-void MainWindow::AddRecentProject(const Path& path) {
-	if (path.Empty()) return;
-	// De-dupe (most-recent-first), then cap.
-	recentProjects_.erase(
-		std::remove(recentProjects_.begin(), recentProjects_.end(), path),
-		recentProjects_.end());
-	recentProjects_.insert(recentProjects_.begin(), path);
-	if (recentProjects_.size() > 8) recentProjects_.resize(8);
-	RefreshRecentMenu();
-}
 
 void MainWindow::SetCurrentProject(const Path& path, const QString& name) {
 	Q_UNUSED(name);
 	projectPath_ = path;
 	SyncAssetsContext();
 	projectDirty_ = false;
-	if (!projectPath_.Empty()) AddRecentProject(projectPath_);
+	if (!projectPath_.Empty()) if (appMenuBar_) appMenuBar_->AddRecentProject(projectPath_);
 	UpdateWindowTitle();
 }
 
@@ -454,8 +380,8 @@ void MainWindow::OnOpenProject() {
 }
 
 void MainWindow::OnOpenRecent() {
-	if (recentProjects_.isEmpty()) return;
-	LoadProjectPath(recentProjects_.front());
+	if (!appMenuBar_ || appMenuBar_->RecentProjects().isEmpty()) return;
+	LoadProjectPath(appMenuBar_->RecentProjects().front());
 }
 
 void MainWindow::LoadProjectPath(const Path& path) {
@@ -466,7 +392,7 @@ void MainWindow::LoadProjectPath(const Path& path) {
 	}
 	projectPath_ = path;
 	projectDirty_ = false;
-	AddRecentProject(path);
+	if (appMenuBar_) appMenuBar_->AddRecentProject(path);
 
 	// Rebuild the session bound to this project's own .aigen library.
 	session_.reset();
@@ -518,7 +444,7 @@ void MainWindow::SaveProjectTo(const Path& path, bool deriveName) {
 	projectPath_ = path;
 	SyncAssetsContext();
 	projectDirty_ = false;
-	AddRecentProject(path);
+	if (appMenuBar_) appMenuBar_->AddRecentProject(path);
 	UpdateSessionPath(); // keep the .aigen beside the saved project
 	SaveSession();
 	UpdateWindowTitle();
@@ -546,79 +472,10 @@ void MainWindow::OnCloseProject() {
 }
 
 void MainWindow::BuildSidebar() {
-	sidebar_ = new QWidget(this);
-	sidebar_->setFixedWidth(248);
-	sidebar_->setStyleSheet("QWidget#sidebar { background:#f7f7f8; }");
-	sidebar_->setObjectName("sidebar");
-	auto* v = new QVBoxLayout(sidebar_);
-	v->setContentsMargins(12, 14, 12, 14);
-	v->setSpacing(6);
-
-	auto* navHeader = new QLabel(sidebar_);
-	navHeader->setToolTip(QStringLiteral("audioEngine X"));
-	{
-		QSvgRenderer renderer(QStringLiteral(":/assets/audioEngineX.svg"));
-		if (renderer.isValid()) {
-			const QSizeF vb = renderer.viewBoxF().size();
-			const qreal dpr = navHeader->devicePixelRatioF();
-			const int logicalH = 66;
-			const int logicalW =
-				static_cast<int>(logicalH * vb.width() / vb.height() + 0.5);
-			QPixmap pix(static_cast<int>(logicalW * dpr + 0.5),
-						static_cast<int>(logicalH * dpr + 0.5));
-			pix.setDevicePixelRatio(dpr);
-			pix.fill(Qt::transparent);
-			QPainter p(&pix);
-			renderer.render(&p, QRectF(0, 0, logicalW, logicalH));
-			p.end();
-			navHeader->setPixmap(pix);
-		} else {
-			navHeader->setText(QStringLiteral("audioEngine X"));
-		}
-	}
-	navHeader->setStyleSheet("padding:4px 0px 36px;");
-	v->addWidget(navHeader);
-
-	auto* designerBtn = NavButton("Designer", sidebar_);
-	auto* setupBtn = NavButton("Plugin Setup", sidebar_);
-	auto* assetsBtn = NavButton("Assets", sidebar_);
-	auto* providerBtn = NavButton("AI Provider", sidebar_);
-	auto* exporterBtn = NavButton("Exporter", sidebar_);
-	v->addWidget(designerBtn);
-	v->addWidget(setupBtn);
-	v->addWidget(assetsBtn);
-	v->addWidget(providerBtn);
-	v->addWidget(exporterBtn);
-
-	connect(designerBtn, &QPushButton::clicked, this, [this]() { ShowPage(0); });
-	connect(setupBtn, &QPushButton::clicked, this, [this]() { ShowPage(1); });
-	connect(assetsBtn, &QPushButton::clicked, this, [this]() { ShowPage(2); });
-	connect(providerBtn, &QPushButton::clicked, this, [this]() { ShowPage(3); });
-	connect(exporterBtn, &QPushButton::clicked, this, [this]() { ShowPage(4); });
-
-	// ShowPage() keeps the checked (highlighted) button in sync, whether
-	// the page was chosen here or from the View menu.
-	navButtons_ = { designerBtn, setupBtn, assetsBtn, providerBtn, exporterBtn };
-	designerBtn->setChecked(true);
-
-	v->addStretch();
-
-	// Bottom-of-sidebar IDE launcher: shows the chosen IDE's logo + name and
-	// launches it (with a freshly exported build bundle) when clicked.
-	ideLauncher_ = new QPushButton(sidebar_);
-	ideLauncher_->setCursor(Qt::PointingHandCursor);
-	ideLauncher_->setStyleSheet(
-		"QPushButton { text-align:left; border:1px solid #d9d9e0; border-radius:10px;"
-		" padding:10px 12px; font-size:13px; color:#202123; background:#ffffff; }"
-		"QPushButton:hover { background:#f0f0f3; }");
-	connect(ideLauncher_, &QPushButton::clicked, this, &MainWindow::OnLaunchIde);
-	v->addWidget(ideLauncher_);
-	if (exporterPage_) {
-		exporterPage_->SetLauncherButton(ideLauncher_);
-		exporterPage_->RefreshIdeLauncher(
-			Qs(controller_.GetProject().build.projectFolder));
-	}
-
+	sidebar_ = new SidebarWidget(this);
+	connect(sidebar_, &SidebarWidget::pageSelected, this,
+			[this](int i) { ShowPage(i); });
+	connect(sidebar_, &SidebarWidget::launchIdeRequested, this, &MainWindow::OnLaunchIde);
 	statusBar()->setStyleSheet("QStatusBar { background:transparent; color:#8a8a8f; }");
 }
 
@@ -778,13 +635,12 @@ void MainWindow::OnTestProvider() {
 
 void MainWindow::ShowPage(int index) {
 	stack_->setCurrentIndex(index);
-	for (int i = 0; i < static_cast<int>(navButtons_.size()); ++i)
-		navButtons_[i]->setChecked(i == index);
+	if (sidebar_) sidebar_->SetCurrentPage(index);
 }
 
 void MainWindow::BuildExporterPage() {
 	exporterPage_ = new ExporterPage(stack_);
-	exporterPage_->SetLauncherButton(ideLauncher_);
+	exporterPage_->SetLauncherButton(sidebar_->LauncherButton());
 	connect(exporterPage_, &ExporterPage::ideSelected, this, &MainWindow::SelectIde);
 	stack_->addWidget(exporterPage_);
 	exporterPage_->ScanForIdes();
@@ -875,7 +731,7 @@ void MainWindow::PersistBuildSettings() {
 	if (!projectPath_.Empty()) {
 		if (controller_.SaveProject(projectPath_)) {
 			projectDirty_ = false;
-			AddRecentProject(projectPath_);
+			if (appMenuBar_) appMenuBar_->AddRecentProject(projectPath_);
 		} else {
 			projectDirty_ = true;
 		}
@@ -2019,7 +1875,7 @@ void MainWindow::OnSettingsChanged() {
 	if (!projectPath_.Empty()) {
 		if (controller_.SaveProject(projectPath_)) {
 			projectDirty_ = false;
-			AddRecentProject(projectPath_);
+			if (appMenuBar_) appMenuBar_->AddRecentProject(projectPath_);
 		} else {
 			projectDirty_ = true;
 		}

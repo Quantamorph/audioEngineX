@@ -59,6 +59,8 @@ class ProviderPage;    // BYOK Fal.ai connection form (AI Provider page)
 class AssetsPage;     // MASTER PLUGIN UI galleries (Assets page)
 class DesignerPage;   // Designer page (preview + composer + ratios)
 class SetupPage;
+class SidebarWidget;  // left nav + IDE launcher button
+class AppMenuBar;     // top menu bar + Open Recent submenu
 
 class MainWindow final : public QMainWindow {
 	Q_OBJECT
@@ -99,8 +101,6 @@ private:
 	void BuildMenuBar();          // top menu: File / View / Project / Help
 	void UpdateWindowTitle();     // "<Project> - audioEngine Designer"
 	void SetCurrentProject(const Path& path, const QString& name);
-	void AddRecentProject(const Path& path);
-	void RefreshRecentMenu();     // rebuild the Open Recent submenu
 	void BuildDesignerPage();     // preview on top + chat composer docked bottom
 	void BuildSetupPage();        // centered plugin settings form
 	void BuildAssetsPage();       // centered segmented-element gallery
@@ -160,8 +160,6 @@ void SyncAssetsContext();     // push project path/name into the Assets page
 	// Active project file (.aeproj) and saved-state tracking for the File menu.
 	Path projectPath_;            // empty until the project is saved once
 	bool projectDirty_ = false;   // unsaved changes since last save/load
-	QList<Path> recentProjects_;  // most-recent-first, capped
-	QMenu* recentMenu_ = nullptr; // Open Recent submenu (rebuilt dynamically)
 
 	// BYOK Fal.ai connection (owned here; the pipeline holds a reference).
 	std::unique_ptr<ai::IHttpClient> http_;
@@ -169,8 +167,8 @@ void SyncAssetsContext();     // push project path/name into the Assets page
 	std::unique_ptr<ai::IUiDecomposer> decomposer_;
 
 	QStackedWidget* stack_ = nullptr;
-	QWidget* sidebar_ = nullptr;
-	std::vector<QPushButton*> navButtons_; // sidebar page buttons, in page order
+	SidebarWidget* sidebar_ = nullptr; // left nav + IDE launcher button
+	AppMenuBar* appMenuBar_ = nullptr; // top menu bar + Open Recent state
 
 	// Designer page (preview + chat composer + Plugin Ratios + variation strip).
 	DesignerPage* designerPage_ = nullptr;
@@ -187,9 +185,8 @@ void SyncAssetsContext();     // push project path/name into the Assets page
 	// AI Provider page (BYOK Fal.ai).
 	ProviderPage* providerPage_ = nullptr;
 
-	// Exporter page (IDE scan + launch) and the sidebar launcher button.
+	// Exporter page (IDE scan + launch).
 	ExporterPage* exporterPage_ = nullptr;
-	QPushButton* ideLauncher_ = nullptr; // bottom-of-sidebar launch button
 };
 
 } // namespace ae::designer

@@ -71,6 +71,10 @@ if(Qt6_FOUND)
 		app/SetupPage.h
 		app/DesignerPage.cpp
 		app/DesignerPage.h
+		app/SidebarWidget.cpp
+		app/SidebarWidget.h
+		app/AppMenuBar.cpp
+		app/AppMenuBar.h
 		app/AssetThumbnail.cpp
 		app/AssetThumbnail.h
 		app/RatioBox.cpp
@@ -99,6 +103,10 @@ if(Qt6_FOUND)
 			app/SetupPage.h
 			app/DesignerPage.cpp
 			app/DesignerPage.h
+			app/SidebarWidget.cpp
+			app/SidebarWidget.h
+			app/AppMenuBar.cpp
+			app/AppMenuBar.h
 			app/AssetThumbnail.cpp
 			app/RatioBox.cpp
 			app/FlowLayout.cpp
