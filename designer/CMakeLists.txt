@@ -51,7 +51,7 @@ set_target_properties(ae_designer_core PROPERTIES
 # --- Optional Qt6 desktop app ---
 # Pass -DQT6_ROOT=<prefix> (or set CMAKE_PREFIX_PATH) to point at a Qt6 install.
 # The whole engine core stays Qt-free; only ae_designer_app links Qt.
-find_package(Qt6 QUIET COMPONENTS Widgets Network Svg)
+find_package(Qt6 QUIET COMPONENTS Widgets Network Svg Test)
 if(Qt6_FOUND)
 	message(STATUS "audioEngine: Qt6 found - building Designer desktop app")
 	qt_standard_project_setup()
@@ -131,6 +131,47 @@ if(Qt6_FOUND)
 					COMMAND ${CMAKE_COMMAND} -E copy_if_different
 						"${_qt_prefix}/plugins/platforms/${_plat}"
 						"$<TARGET_FILE_DIR:ae_designer_test_qt_app>/platforms/${_plat}")
+			endif()
+		endforeach()
+
+		# QTest smoke tests: navigation (sidebar + View menu) and Plugin Setup
+		# settings persistence (edit -> autosave -> reopen).
+		qt_add_executable(ae_designer_test_qtest
+			tests/test_qtest.cpp
+			app/MainWindow.cpp
+			app/PreviewCanvas.cpp
+			app/ProviderPage.cpp
+			app/ProviderPage.h
+			app/ExporterPage.cpp
+			app/ExporterPage.h
+			app/AssetsPage.cpp
+			app/AssetsPage.h
+			app/SetupPage.cpp
+			app/SetupPage.h
+			app/DesignerPage.cpp
+			app/DesignerPage.h
+			app/SidebarWidget.cpp
+			app/SidebarWidget.h
+			app/AppMenuBar.cpp
+			app/AppMenuBar.h
+			app/AssetThumbnail.cpp
+			app/RatioBox.cpp
+			app/FlowLayout.cpp
+			app/resources.qrc
+		)
+		target_include_directories(ae_designer_test_qtest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/app)
+		target_link_libraries(ae_designer_test_qtest PRIVATE ae::designer ae::ai Qt6::Widgets Qt6::Network Qt6::Svg Qt6::Test)
+		set_target_properties(ae_designer_test_qtest PROPERTIES AUTORCC ON)
+		add_test(NAME ae_designer_test_qtest COMMAND ae_designer_test_qtest)
+		set_tests_properties(ae_designer_test_qtest PROPERTIES
+			ENVIRONMENT "PATH=${_qt_prefix}/bin;$ENV{PATH}"
+			TIMEOUT 300)
+		foreach(_plat qoffscreen.dll qoffscreend.dll)
+			if(EXISTS "${_qt_prefix}/plugins/platforms/${_plat}")
+				add_custom_command(TARGET ae_designer_test_qtest POST_BUILD
+					COMMAND ${CMAKE_COMMAND} -E copy_if_different
+						"${_qt_prefix}/plugins/platforms/${_plat}"
+						"$<TARGET_FILE_DIR:ae_designer_test_qtest>/platforms/${_plat}")
 			endif()
 		endforeach()
 	endif()
