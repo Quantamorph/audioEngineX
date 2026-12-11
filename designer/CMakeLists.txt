@@ -63,6 +63,8 @@ if(Qt6_FOUND)
 		app/PreviewCanvas.h
 		app/ProviderPage.cpp
 		app/ProviderPage.h
+		app/ExporterPage.cpp
+		app/ExporterPage.h
 		app/AssetThumbnail.cpp
 		app/AssetThumbnail.h
 		app/RatioBox.cpp
@@ -83,6 +85,8 @@ if(Qt6_FOUND)
 			app/PreviewCanvas.cpp
 			app/ProviderPage.cpp
 			app/ProviderPage.h
+			app/ExporterPage.cpp
+			app/ExporterPage.h
 			app/AssetThumbnail.cpp
 			app/RatioBox.cpp
 			app/FlowLayout.cpp

@@ -2,6 +2,7 @@
 
 #include "MainWindow.h"
 #include "AssetThumbnail.h"
+#include "ExporterPage.h"
 #include "FlowLayout.h"
 #include "PreviewCanvas.h"
 #include "ProviderPage.h"
@@ -186,40 +187,6 @@ QPixmap MakeTrianglePixmap(bool up, const QColor& color) {
 	p.setBrush(color);
 	p.drawPath(path);
 	return pm;
-}
-
-// IDE logo for the sidebar launcher button and the Exporter rows: the real
-// application icon extracted from the installed executable when available,
-// otherwise a simple brand-colored tile with the IDE's short mark.
-QIcon MakeIdeIcon(const QString& id, const QString& exePath,
-				  const QString& logoText) {
-	if (!exePath.isEmpty() && QFileInfo::exists(exePath)) {
-		QFileIconProvider provider;
-		QIcon icon = provider.icon(QFileInfo(exePath));
-		if (!icon.isNull()) return icon;
-		QIcon direct(exePath);
-		if (!direct.isNull()) return direct;
-	}
-	QColor brand = QColor("#5a5a5f");
-	if (id == QStringLiteral("vs2026")) brand = QColor("#5c2d91");
-	else if (id == QStringLiteral("vscode")) brand = QColor("#007acc");
-	else if (id == QStringLiteral("xcode")) brand = QColor("#147ce5");
-	QPixmap pm(64, 64);
-	pm.fill(Qt::transparent);
-	QPainter p(&pm);
-	p.setRenderHint(QPainter::Antialiasing);
-	p.setPen(Qt::NoPen);
-	p.setBrush(brand);
-	p.drawRoundedRect(QRectF(2, 2, 60, 60), 14, 14);
-	p.setPen(Qt::white);
-	QFont font(QStringLiteral("Segoe UI"));
-	font.setPixelSize(26);
-	font.setBold(true);
-	p.setFont(font);
-	p.drawText(pm.rect(), Qt::AlignCenter, logoText);
-	QIcon icon;
-	icon.addPixmap(pm);
-	return icon;
 }
 
 // A single-row strip of variation thumbnails with horizontal scrolling.
@@ -905,7 +872,11 @@ void MainWindow::BuildSidebar() {
 		"QPushButton:hover { background:#f0f0f3; }");
 	connect(ideLauncher_, &QPushButton::clicked, this, &MainWindow::OnLaunchIde);
 	v->addWidget(ideLauncher_);
-	RefreshIdeLauncher();
+	if (exporterPage_) {
+		exporterPage_->SetLauncherButton(ideLauncher_);
+		exporterPage_->RefreshIdeLauncher(
+			Qs(controller_.GetProject().build.projectFolder));
+	}
 
 	statusBar()->setStyleSheet("QStatusBar { background:transparent; color:#8a8a8f; }");
 }
@@ -1872,212 +1843,20 @@ void MainWindow::ShowPage(int index) {
 }
 
 void MainWindow::BuildExporterPage() {
-	auto* page = new QWidget(stack_);
-	page->setStyleSheet("QWidget { background:#ffffff; }");
-	auto* v = new QVBoxLayout(page);
-	v->setAlignment(Qt::AlignHCenter);
-	v->setContentsMargins(24, 40, 24, 24);
-	v->setSpacing(18);
-
-	auto* title = new QLabel("Exporter", page);
-	title->setStyleSheet("color:#202123; font-size:22px; font-weight:600;");
-	v->addWidget(title);
-
-	auto* sub = new QLabel(
-		"Pick an installed IDE. Clicking its logo in the sidebar exports the "
-		"plugin into its project folder (Plugin Setup) and opens the IDE on it.",
-		page);
-	sub->setStyleSheet("color:#8a8a8f; font-size:14px;");
-	v->addWidget(sub);
-
-	auto* card = new QFrame(page);
-	card->setMaximumWidth(560);
-	card->setStyleSheet(
-		"QFrame { background:#f7f7f8; border:1px solid #d9d9e0; border-radius:14px; }"
-		"QLabel { border:none; background:transparent; }");
-	auto* cardLay = new QVBoxLayout(card);
-	cardLay->setContentsMargins(20, 20, 20, 20);
-	cardLay->setSpacing(10);
-
-	auto* scanHeader = new QLabel("INSTALLED IDEs", card);
-	scanHeader->setStyleSheet(
-		"color:#6e6e6e; font-size:11px; font-weight:700;");
-	cardLay->addWidget(scanHeader);
-
-	ideListHost_ = new QWidget(card);
-	ideListLayout_ = new QVBoxLayout(ideListHost_);
-	ideListLayout_->setContentsMargins(0, 0, 0, 0);
-	ideListLayout_->setSpacing(8);
-	cardLay->addWidget(ideListHost_);
-
-	auto* rescanBtn = new QPushButton("Rescan", card);
-	rescanBtn->setCursor(Qt::PointingHandCursor);
-	rescanBtn->setStyleSheet(
-		"QPushButton { background:#ffffff; color:#202123; border:1px solid #d9d9e0;"
-		" border-radius:8px; padding:8px; font-size:13px; }"
-		"QPushButton:hover { background:#f0f0f3; }");
-	connect(rescanBtn, &QPushButton::clicked, this, [this]() {
-		ScanForIdes();
-		RefreshIdeLauncher();
-	});
-	cardLay->addWidget(rescanBtn);
-
-	v->addWidget(card);
-	v->addStretch();
-	stack_->addWidget(page);
-
-	// Populate the IDE list for the first time.
-	ScanForIdes();
-}
-
-void MainWindow::ScanForIdes() {
-	ides_.clear();
-
-	// Visual Studio: ask vswhere (the official locator) for the latest install's
-	// devenv.exe. This tracks whatever version/edition is actually present (the
-	// folder is the toolset version, e.g. "18", not the marketing year "2026").
-	QString vsPath;
-	const QString vswhere =
-		QStringLiteral("C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe");
-	if (QFileInfo::exists(vswhere)) {
-		QProcess p;
-		p.start(vswhere, QStringList() << QStringLiteral("-latest")
-									   << QStringLiteral("-requires")
-									   << QStringLiteral("-property")
-									   << QStringLiteral("installationPath"));
-		if (p.waitForFinished(5000)) {
-			const QString inst = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
-			if (!inst.isEmpty()) {
-				const QString devenv = inst + QStringLiteral("/Common7/IDE/devenv.exe");
-				if (QFileInfo::exists(devenv)) vsPath = devenv;
-			}
-		}
-	}
-	// Fallback: scan the version-numbered folders under Program Files.
-	if (vsPath.isEmpty()) {
-		const QString base = QStringLiteral("C:/Program Files/Microsoft Visual Studio");
-		const QDir root(base);
-		for (const QString& ver : root.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
-			for (const QString& ed : { QStringLiteral("Community"),
-									   QStringLiteral("Professional"),
-									   QStringLiteral("Enterprise"),
-									   QStringLiteral("BuildTools") }) {
-				const QString devenv = base + "/" + ver + "/" + ed +
-									   QStringLiteral("/Common7/IDE/devenv.exe");
-				if (QFileInfo::exists(devenv)) { vsPath = devenv; break; }
-			}
-			if (!vsPath.isEmpty()) break;
-		}
-	}
-	ides_.push_back({ QStringLiteral("Visual Studio"), QStringLiteral("vs2026"),
-					  vsPath, QStringLiteral("VS"), !vsPath.isEmpty() });
-
-	// VS Code: prefer `code` on PATH (resolves to .../Microsoft VS Code/bin/code.cmd),
-	// then fall back to the standard per-user install location for Code.exe.
-	QString codePath;
-	const QString codeCmd = QStandardPaths::findExecutable(QStringLiteral("code"));
-	if (!codeCmd.isEmpty()) {
-		// bin/code.cmd -> ../Code.exe
-		const QFileInfo fi(codeCmd);
-		const QString sibling = fi.absolutePath() + QStringLiteral("/../Code.exe");
-		if (QFileInfo::exists(sibling))
-			codePath = QFileInfo(sibling).canonicalFilePath();
-		else if (fi.suffix().compare("exe", Qt::CaseInsensitive) == 0)
-			codePath = codeCmd;
-	}
-	if (codePath.isEmpty()) {
-		const QString perUser =
-			QStandardPaths::writableLocation(QStandardPaths::HomeLocation) +
-			QStringLiteral("/AppData/Local/Programs/Microsoft VS Code/Code.exe");
-		if (QFileInfo::exists(perUser)) codePath = perUser;
-	}
-	const QString macApp =
-		QStandardPaths::writableLocation(QStandardPaths::ApplicationsLocation) +
-		QStringLiteral("/Visual Studio Code.app");
-	if (codePath.isEmpty() && QFileInfo::exists(macApp)) codePath = macApp;
-	ides_.push_back({ QStringLiteral("Visual Studio Code"), QStringLiteral("vscode"),
-					  codePath, QStringLiteral("<>"), !codePath.isEmpty() });
-
-	// Xcode (macOS only).
-	const QString xcodePath = QStringLiteral("/Applications/Xcode.app");
-	const bool hasXcode = QFileInfo::exists(xcodePath);
-	ides_.push_back({ QStringLiteral("Xcode"), QStringLiteral("xcode"),
-					  hasXcode ? xcodePath : QString(), QStringLiteral("XC"), hasXcode });
-
-	// If a previously-chosen IDE is still present, keep it selected.
-	if (selectedIde_ >= 0 && selectedIde_ < ides_.size() &&
-		ides_[selectedIde_].found)
-		selectedIde_ = selectedIde_;
-	else
-		selectedIde_ = -1;
-
-	RefreshIdeLauncher();
-}
-
-void MainWindow::RefreshIdeLauncher() {
-	// Rebuild the Exporter page IDE rows.
-	if (ideListLayout_) {
-		QLayoutItem* item = nullptr;
-		while ((item = ideListLayout_->takeAt(0)) != nullptr) {
-			if (QWidget* w = item->widget()) w->deleteLater();
-			delete item;
-		}
-		for (int i = 0; i < ides_.size(); ++i) {
-			const IdeChoice& ide = ides_[i];
-			auto* row = new QPushButton(ideListHost_);
-			row->setCursor(Qt::PointingHandCursor);
-			row->setCheckable(true);
-			row->setChecked(i == selectedIde_);
-			row->setStyleSheet(
-				"QPushButton { text-align:left; border:1px solid #d9d9e0; border-radius:8px;"
-				" padding:10px 12px; font-size:14px; color:#202123; background:#ffffff; }"
-				"QPushButton:hover { background:#f0f0f3; }"
-				"QPushButton:checked { background:#e8f7f1; border:1px solid #10a37f; }");
-			row->setIcon(MakeIdeIcon(ide.id, ide.exePath, ide.logo));
-			row->setIconSize(QSize(22, 22));
-			const QString status = ide.found
-				? QStringLiteral("  \u2713 found")
-				: QStringLiteral("  (not installed)");
-			row->setText(QStringLiteral("%1   %2")
-							 .arg(ide.name, status));
-			row->setEnabled(ide.found);
-			connect(row, &QPushButton::clicked, this, [this, i]() { SelectIde(i); });
-			ideListLayout_->addWidget(row);
-		}
-	}
-
-	// Update the bottom-of-sidebar launcher button.
-	if (ideLauncher_) {
-		if (selectedIde_ >= 0 && selectedIde_ < ides_.size() &&
-			ides_[selectedIde_].found) {
-			const IdeChoice& ide = ides_[selectedIde_];
-			ideLauncher_->setIcon(MakeIdeIcon(ide.id, ide.exePath, ide.logo));
-			ideLauncher_->setIconSize(QSize(20, 20));
-			ideLauncher_->setText(QStringLiteral("Launch %1")
-									.arg(ide.name));
-			const String pf = controller_.GetProject().build.projectFolder;
-			ideLauncher_->setToolTip(
-				pf.Empty()
-					? QStringLiteral("Export and open %1").arg(ide.name)
-					: QStringLiteral("Export to %1 and open %2")
-						  .arg(Qs(pf), ide.name));
-			ideLauncher_->setEnabled(true);
-		} else {
-			ideLauncher_->setIcon(QIcon());
-			ideLauncher_->setText(QStringLiteral("No IDE selected"));
-			ideLauncher_->setToolTip(QStringLiteral(
-				"Open the Exporter page and pick an installed IDE"));
-			ideLauncher_->setEnabled(false);
-		}
-	}
+	exporterPage_ = new ExporterPage(stack_);
+	exporterPage_->SetLauncherButton(ideLauncher_);
+	connect(exporterPage_, &ExporterPage::ideSelected, this, &MainWindow::SelectIde);
+	stack_->addWidget(exporterPage_);
+	exporterPage_->ScanForIdes();
 }
 
 void MainWindow::SelectIde(int index) {
-	if (index < 0 || index >= ides_.size() || !ides_[index].found) return;
-	selectedIde_ = index;
+	if (index < 0 || index >= exporterPage_->Ides().size() ||
+		!exporterPage_->Ides()[index].found)
+		return;
 	// Reflect the chosen IDE in the project's build config so the exported
 	// bundle targets it.
-	const QString id = ides_[index].id;
+	const QString id = exporterPage_->Ides()[index].id;
 	String target = "none";
 	if (id == QStringLiteral("vs2026")) target = "vs2026";
 	else if (id == QStringLiteral("xcode")) target = "xcode";
@@ -2085,8 +1864,7 @@ void MainWindow::SelectIde(int index) {
 	controller_.GetProject().build.ideTarget = target;
 	projectDirty_ = true;
 	UpdateWindowTitle();
-	RefreshIdeLauncher();
-	SetStatus("Selected IDE: " + ides_[index].name);
+	SetStatus("Selected IDE: " + exporterPage_->Ides()[index].name);
 }
 
 // Locate the vendored CLAP headers (+ SDK layout) so exports can copy them
@@ -2165,23 +1943,6 @@ void MainWindow::PersistBuildSettings() {
 	UpdateWindowTitle();
 }
 
-QString MainWindow::IdeDisplayName(const QString& id) const {
-	for (const IdeChoice& c : ides_)
-		if (c.id == id) return c.name;
-	if (id == QStringLiteral("vscode"))
-		return QStringLiteral("Visual Studio Code");
-	if (id == QStringLiteral("vs2026"))
-		return QStringLiteral("Visual Studio 2026");
-	if (id == QStringLiteral("xcode")) return QStringLiteral("Xcode");
-	return id;
-}
-
-int MainWindow::IndexOfIde(const QString& id) const {
-	for (int i = 0; i < ides_.size(); ++i)
-		if (ides_[i].id == id) return i;
-	return -1;
-}
-
 void MainWindow::RefreshProjectIdeLabel() {
 	if (!projectIdeLabel_) return;
 	const auto& build = controller_.GetProject().build;
@@ -2197,7 +1958,7 @@ void MainWindow::RefreshProjectIdeLabel() {
 		projectIdeLabel_->setText(
 			QStringLiteral("Folder: %1 - set up for %2.")
 				.arg(Qs(build.projectFolder),
-					 IdeDisplayName(Qs(build.activeIde))));
+					 exporterPage_->DisplayName(Qs(build.activeIde))));
 	}
 }
 
@@ -2360,12 +2121,12 @@ void MainWindow::EnsureVsCodeExtensions(const QString& codeExe) {
 }
 
 void MainWindow::OnLaunchIde() {
-	if (selectedIde_ < 0 || selectedIde_ >= ides_.size() ||
-		!ides_[selectedIde_].found) {
+	const ExporterPage::IdeChoice* selected = exporterPage_->SelectedIde();
+	if (!selected) {
 		SetStatus("Choose an installed IDE in the Exporter first");
 		return;
 	}
-	const QString chosenId = ides_[selectedIde_].id;
+	const QString chosenId = selected->id;
 
 	// 1) The project folder on this machine (prompted on first use).
 	Path folder = ResolveProjectFolder();
@@ -2378,8 +2139,8 @@ void MainWindow::OnLaunchIde() {
 	QString launchId = chosenId;
 	const String activeIde = controller_.GetProject().build.activeIde;
 	if (!activeIde.Empty() && Qs(activeIde) != chosenId) {
-		const QString otherName = IdeDisplayName(Qs(activeIde));
-		const QString chosenName = IdeDisplayName(chosenId);
+		const QString otherName = exporterPage_->DisplayName(Qs(activeIde));
+		const QString chosenName = exporterPage_->DisplayName(chosenId);
 		QMessageBox msg(this);
 		msg.setIcon(QMessageBox::Warning);
 		msg.setWindowTitle(
@@ -2402,12 +2163,13 @@ void MainWindow::OnLaunchIde() {
 		msg.addButton(QMessageBox::Cancel);
 		msg.exec();
 		if (msg.clickedButton() == continueBtn) {
-			const int otherIdx = IndexOfIde(Qs(activeIde));
-			if (otherIdx < 0 || !ides_[otherIdx].found) {
+			const int otherIdx = exporterPage_->IndexOfIde(Qs(activeIde));
+			if (otherIdx < 0 || !exporterPage_->Ides()[otherIdx].found) {
 				SetStatus(otherName + " is not installed - cannot continue there");
 				return;
 			}
 			launchId = Qs(activeIde);
+			exporterPage_->SetSelectedIndex(otherIdx);
 			SelectIde(otherIdx); // keep the launcher selection in sync
 		} else if (msg.clickedButton() == switchBtn) {
 			launchId = chosenId;
@@ -2453,12 +2215,12 @@ void MainWindow::OnLaunchIde() {
 	}
 
 	// 5) Launch the IDE on exactly this project.
-	const int launchIdx = IndexOfIde(launchId);
+	const int launchIdx = exporterPage_->IndexOfIde(launchId);
 	if (launchIdx < 0) {
 		SetStatus("Exported to " + Qs(outDir.ToString()) + " but IDE not found");
 		return;
 	}
-	const IdeChoice& ide = ides_[launchIdx];
+	const ExporterPage::IdeChoice& ide = exporterPage_->Ides()[launchIdx];
 	const QString dir = Qs(outDir.ToString());
 	const QString exe = ide.exePath;
 
@@ -2793,12 +2555,13 @@ void MainWindow::RefreshSetup() {
 	// project set up for VS Code shows "Launch Visual Studio Code" on open
 	// instead of "No IDE selected" (selection itself is session state).
 	if (!controller_.GetProject().build.activeIde.Empty()) {
-		const int idx = IndexOfIde(
+		const int idx = exporterPage_->IndexOfIde(
 			Qs(controller_.GetProject().build.activeIde));
-		if (idx >= 0 && ides_[idx].found)
-			selectedIde_ = idx;
+		if (idx >= 0 && exporterPage_->Ides()[idx].found)
+			exporterPage_->SetSelectedIndex(idx);
 	}
-	RefreshIdeLauncher();
+	exporterPage_->RefreshIdeLauncher(
+		Qs(controller_.GetProject().build.projectFolder));
 	RefreshProjectIdeLabel();
 	RefreshSetupValidation();
 	setupLoading_ = false;

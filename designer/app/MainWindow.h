@@ -54,6 +54,7 @@ class QList;
 namespace ae::designer {
 
 class PreviewCanvas;   // renders a DesignerViewModel with QPainter
+class ExporterPage;    // installed-IDE scan + launch target (Exporter page)
 class ProviderPage;    // BYOK Fal.ai connection form (AI Provider page)
 
 class MainWindow final : public QMainWindow {
@@ -65,15 +66,6 @@ public:
 	// Test seam: read-only access to the underlying controller so tests can assert
 	// the active project's name/state after menu-driven lifecycle actions.
 	const DesignerController& Controller() const { return controller_; }
-
-	// A detected IDE the Exporter can launch (Visual Studio / VS Code / Xcode).
-	struct IdeChoice {
-		QString name;     // "Visual Studio 2026"
-		QString id;       // "vs2026" | "vscode" | "xcode"
-		QString exePath;  // resolved executable / app (empty if not found)
-		QString logo;     // short glyph shown in the launcher button
-		bool found = false;
-	};
 
 protected:
 	bool eventFilter(QObject* watched, QEvent* event) override;
@@ -127,16 +119,12 @@ private:
 	void RefreshSetup();          // load project fields into the form
 	void RefreshSetupValidation(); // reflect export-readiness in the form
 	void PositionAttachPreview();  // keep the reference thumbnail pinned
-	void ScanForIdes();           // probe the system for installed IDEs
 	void SelectIde(int index);    // mark an IDE as the launch target
-	void RefreshIdeLauncher();    // update the sidebar launcher + exporter list
 	Path ExportForIde(const Path& folder); // export a build bundle into folder, return it
 	// The plugin development folder: build.projectFolder, or prompt the user
 	// to choose one (stored back into the project). Empty Path = cancelled.
 	Path ResolveProjectFolder();
 	void PersistBuildSettings(); // save project (or mark dirty) after build-config edits
-	[[nodiscard]] QString IdeDisplayName(const QString& id) const; // id -> display name
-	[[nodiscard]] int IndexOfIde(const QString& id) const;          // id -> ides_ index or -1
 	void RefreshProjectIdeLabel(); // Plugin Setup: folder + attached-IDE status line
 	void EnsureVsCodeExtensions(const QString& codeExe); // first-launch: offer to install missing VS Code extensions
 	void SetStatus(const QString& text);
@@ -321,10 +309,7 @@ private:
 	ProviderPage* providerPage_ = nullptr;
 
 	// Exporter page (IDE scan + launch) and the sidebar launcher button.
-	QList<IdeChoice> ides_;      // detected IDEs, in display order
-	int selectedIde_ = -1;       // index into ides_, or -1 for none
-	QWidget* ideListHost_ = nullptr;   // Exporter page IDE rows container
-	QVBoxLayout* ideListLayout_ = nullptr;
+	ExporterPage* exporterPage_ = nullptr;
 	QPushButton* ideLauncher_ = nullptr; // bottom-of-sidebar launch button
 };
 
