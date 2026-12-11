@@ -57,6 +57,7 @@ class PreviewCanvas;   // renders a DesignerViewModel with QPainter
 class ExporterPage;    // installed-IDE scan + launch target (Exporter page)
 class ProviderPage;    // BYOK Fal.ai connection form (AI Provider page)
 class AssetsPage;     // MASTER PLUGIN UI galleries (Assets page)
+class DesignerPage;   // Designer page (preview + composer + ratios)
 class SetupPage;
 
 class MainWindow final : public QMainWindow {
@@ -76,8 +77,6 @@ protected:
 private slots:
 	void OnGenerate();          // Designer: prompt -> new variation
 	void OnAttachReference();   // Designer: pick a Plugin UI reference image
-	void SetAttachment(const std::vector<u8>& pngBytes, const QString& label);
-	void ClearAttachment();     // Designer: drop the attached reference image
 	void OnSettingsChanged();   // Plugin Setup: write fields into the project
 	void OnExport();            // write a build skeleton via ExportBundle
 	void OnConnectProvider();   // AI Provider: build the Fal.ai pipeline from BYOK
@@ -109,18 +108,9 @@ private:
 	void BuildExporterPage();     // scan installed IDEs + launch the chosen one
 	void ShowPage(int index);     // switch the stacked main panel
 	void RefreshDesigner();       // rebuild view-model + preview
-	void ApplyConceptPreview();    // reshape the center preview to the chosen ratio
-	void OnRatioSelected(int index); // a Plugin Ratio preset was chosen
-	void OnCustomRatioChanged();   // custom width/height edited
-	[[nodiscard]] bool IsNanoModel() const; // nano-banana-3 (fixed-ratio) model picked
-	void OnModelChanged();         // swap preset grid exact <-> nano ratios
-	void RebuildPresetGrid();      // rebuild preset boxes for the active mode
-	[[nodiscard]] f32 selectedRatioW() const; // active ratio width  (> 0)
-	[[nodiscard]] f32 selectedRatioH() const; // active ratio height (> 0)
 	void RefreshAssets();         // rebuild the asset gallery
 void SyncAssetsContext();     // push project path/name into the Assets page
 	void RefreshSetup();          // load project fields into the form
-	void PositionAttachPreview();  // keep the reference thumbnail pinned
 	void SelectIde(int index);    // mark an IDE as the launch target
 	Path ExportForIde(const Path& folder); // export a build bundle into folder, return it
 	// The plugin development folder: build.projectFolder, or prompt the user
@@ -143,8 +133,6 @@ void SyncAssetsContext();     // push project path/name into the Assets page
 	// Resolve (and create) the per-project "UI Generation/<Project>DesigneUi"
 	// folder that every generated image is written into. Empty Path if none.
 	Path UiGenDir();
-	QWidget* MakeSlot(const QString& caption, const QString& tip, int row,
-					  const std::vector<unsigned char>& pngBytes = {});
 	void SelectVariation(int row);   // load a variation into the controller
 	void RebuildVariationList(bool selectNewest); // refill the carousel
 
@@ -184,39 +172,8 @@ void SyncAssetsContext();     // push project path/name into the Assets page
 	QWidget* sidebar_ = nullptr;
 	std::vector<QPushButton*> navButtons_; // sidebar page buttons, in page order
 
-	// Designer page.
-	PreviewCanvas* preview_ = nullptr;
-	QTextEdit* chatLog_ = nullptr;
-	QLineEdit* promptEdit_ = nullptr;
-	QComboBox* qualityCombo_ = nullptr;
-	QComboBox* modelCombo_ = nullptr;
-	QPushButton* attachBtn_ = nullptr;      // composer "+" reference-upload button
-	std::vector<u8> uploadedReferencePng_;  // user-picked reference image bytes
-	QLabel* attachHint_ = nullptr;          // shows the attached file name
-	QLabel* attachPreview_ = nullptr;       // floating thumbnail of the reference
-	QWidget* attachModule_ = nullptr;       // overlay row holding preview + caption
-	QWidget* composerWidget_ = nullptr;     // composer pill, anchor for the overlay
-	QListWidget* variationList_ = nullptr;
-	QWidget* slotStrip_ = nullptr;
-	QLayout* slotRow_ = nullptr;
-	QWidget* slotScroll_ = nullptr;
-
-	// Plugin Ratios module (right of the preview).
-	QButtonGroup* ratioGroup_ = nullptr;
-	QWidget* presetHost_ = nullptr;   // host widget for the preset boxes
-	QLayout* presetFlow_ = nullptr;   // flow layout packing the preset boxes
-	QPushButton* customTitle_ = nullptr; // "Custom" toggle above the W/H fields
-	QLineEdit* customWEdit_ = nullptr;
-	QLineEdit* customHEdit_ = nullptr;
-	int selectedRatio_ = 0;      // index into the preset ratio table
-	bool customRatio_ = false;   // true when the Custom row is active
-	// Nano-banana mode: the grid shows that model's fixed ratios at 1K instead
-	// of the exact-size presets. Each mode remembers its own selection.
-	bool nanoMode_ = false;
-	int lastExactRatio_ = 0;     // remembered exact-preset selection
-	int lastNanoRatio_ = 5;      // remembered nano selection (1:1)
-	QString savedCustomW_;       // custom W/H text preserved across nano mode
-	QString savedCustomH_;
+	// Designer page (preview + chat composer + Plugin Ratios + variation strip).
+	DesignerPage* designerPage_ = nullptr;
 	bool hasGenerated_ = false;  // flips to true after the first generation
 
 	// Plugin Setup page (identity/formats/build settings form).
@@ -226,7 +183,6 @@ void SyncAssetsContext();     // push project path/name into the Assets page
 	AssetsPage* assetsPage_ = nullptr;
 	std::chrono::steady_clock::time_point lastExtractTime_ {}; // 8s throttle
 	std::chrono::steady_clock::time_point lastElementsTime_ {}; // 8s throttle
-	bool hoverUpdating_ = false; // reentrancy guard for hover button updates
 
 	// AI Provider page (BYOK Fal.ai).
 	ProviderPage* providerPage_ = nullptr;

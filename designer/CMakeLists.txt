@@ -69,6 +69,8 @@ if(Qt6_FOUND)
 		app/AssetsPage.h
 		app/SetupPage.cpp
 		app/SetupPage.h
+		app/DesignerPage.cpp
+		app/DesignerPage.h
 		app/AssetThumbnail.cpp
 		app/AssetThumbnail.h
 		app/RatioBox.cpp
@@ -95,6 +97,8 @@ if(Qt6_FOUND)
 			app/AssetsPage.h
 			app/SetupPage.cpp
 			app/SetupPage.h
+			app/DesignerPage.cpp
+			app/DesignerPage.h
 			app/AssetThumbnail.cpp
 			app/RatioBox.cpp
 			app/FlowLayout.cpp
