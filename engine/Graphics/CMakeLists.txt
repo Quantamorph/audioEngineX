@@ -138,7 +138,7 @@ if(AE_SKIA_DIR)
 		target_compile_definitions(ae_gfx PUBLIC AE_GFX_HAS_SKIA)
 		# Skia headers include each other as <include/core/...>, so the SDK
 		# root (not <root>/include) goes on the include path.
-		target_include_directories(ae_gfx PUBLIC "${AE_SKIA_DIR}")
+		target_include_directories(ae_gfx PUBLIC $<BUILD_INTERFACE:${AE_SKIA_DIR}>)
 		set(_ae_skia_libs "")
 		foreach(_l IN LISTS _ae_skia_libnames)
 			set(_p "${_ae_skia_libdir}/${_ae_skia_prefix}${_l}${_ae_skia_ext}")

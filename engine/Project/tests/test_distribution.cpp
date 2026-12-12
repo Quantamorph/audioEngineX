@@ -3,9 +3,10 @@
 // Exports a bundle, then packs it into a top-level distribution.json and
 // verifies the manifest contents: identity, per-format entry metadata, artifact
 // list, target, and counts. Also checks the in-memory BuildManifest path and the
-// buildable-count summary (no real SDK is wired, so buildable is 0 here).
+// buildable-count summary (tracks the VST3 SDK seam: 1 with SDK, else 0).
 #include <ae/project/DistributionManifest.h>
 #include <ae/project/ExportBundle.h>
+#include <ae/plugin/Vst3Wrapper.h>
 
 #include <ae/core/File.h>
 
@@ -71,8 +72,11 @@ void TestPackWritesManifest() {
 	Check(File::Exists(r.Value().manifestFile), "distribution.json written");
 	Check(r.Value().formatCount == 2, "2 formats packaged");
 	Check(r.Value().widgetCount == 5, "widget count carried over");
-	// No real format SDK is wired in this build, so nothing is buildable here.
-	Check(r.Value().buildableCount == 0, "0 buildable without SDK");
+	// Buildable count tracks the SDK seam: VST3 buildable only when the
+	// SDK is configured (CI provides one); CLAP entry is not buildable
+	// in this registry context.
+	Check(r.Value().buildableCount == (plugin::CanBuildVst3() ? 1u : 0u),
+		  "buildable count tracks vst3 sdk seam");
 
 	// Manifest is valid JSON with identity + per-format entry metadata.
 	auto text = File::ReadAllText(r.Value().manifestFile);
