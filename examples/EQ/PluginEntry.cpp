@@ -22,5 +22,11 @@
 #define AE_EX_NUM_OUTPUTS 2
 #define AE_EX_IS_SYNTH 0
 #define AE_EX_CLAP_FEATURES "audio-effect"
+// Opt into the shared editor scaffold (knob-per-parameter window on
+// Windows; see ../common/AeExampleEntry.h). The editor shows the live
+// spectrum analyzer + peak/RMS meters, and (AE_EX_DRAWS_RESPONSE) the
+// filter's magnitude-response curve over the spectrum.
+#define AE_EX_HAS_EDITOR 1
+#define AE_EX_DRAWS_RESPONSE 1
 
 #include "../common/AeExampleEntry.h"

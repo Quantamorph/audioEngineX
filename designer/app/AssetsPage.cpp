@@ -2,13 +2,17 @@
 
 #include "AssetsPage.h"
 
+#include "SliceReviewDialog.h"
+
 #include <ae/core/File.h>
+#include <ae/core/Json.h>
 
 #include <QCheckBox>
 #include <QDialog>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -24,6 +28,8 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSpinBox>
+#include <QTimer>
+#include <QSvgRenderer>
 #include <QStringList>
 #include <QVBoxLayout>
 
@@ -78,6 +84,37 @@ QIcon MakePlusIcon(int buttonSize, const QColor& normalColor,
 	return icon;
 }
 
+// Render SVG bytes to a pixmap fitting maxW x maxH (aspect preserved).
+// Returns a null pixmap when the SVG is invalid. QImage cannot decode SVG,
+// so custom SVG elements need QSvgRenderer for their gallery thumbnail.
+QPixmap RenderSvgToPixmap(const std::vector<ae::u8>& svgBytes, int maxW,
+						  int maxH) {
+	const QByteArray data(reinterpret_cast<const char*>(svgBytes.data()),
+						  static_cast<int>(svgBytes.size()));
+	QSvgRenderer renderer(data);
+	if (!renderer.isValid()) return QPixmap();
+	QSizeF src = renderer.viewBoxF().size();
+	if (src.width() <= 0 || src.height() <= 0) src = renderer.defaultSize();
+	if (src.width() <= 0 || src.height() <= 0) return QPixmap();
+	const double scale = qMin(static_cast<double>(maxW) / src.width(),
+							  static_cast<double>(maxH) / src.height());
+	const int w = qMax(1, static_cast<int>(src.width() * scale + 0.5));
+	const int h = qMax(1, static_cast<int>(src.height() * scale + 0.5));
+	QPixmap pm(w, h);
+	pm.fill(Qt::transparent);
+	QPainter p(&pm);
+	p.setRenderHint(QPainter::Antialiasing);
+	renderer.render(&p, QRectF(0, 0, w, h));
+	p.end();
+	return pm;
+}
+
+bool IsValidSvg(const std::vector<ae::u8>& svgBytes) {
+	const QByteArray data(reinterpret_cast<const char*>(svgBytes.data()),
+						  static_cast<int>(svgBytes.size()));
+	return QSvgRenderer(data).isValid();
+}
+
 } // namespace
 
 namespace ae::designer {
@@ -128,9 +165,26 @@ AssetsPage::AssetsPage(QWidget* parent)
 	elGallery_ = elGallery;
 	elGrid_ = elGrid;
 
+	auto* cuHeader = new QHBoxLayout();
 	auto* cuTitle = new QLabel("CUSTOM UI ELEMENTS", this);
 	cuTitle->setStyleSheet("color:#6e6e6e; font-size:11px; font-weight:700;");
-	v->addWidget(cuTitle);
+	cuHeader->addWidget(cuTitle);
+	v->addLayout(cuHeader);
+
+	// Review Slices: centered over the elements gallery, green like the
+	// Designer Generate button but shorter (smaller vertical padding).
+	auto* reviewRow = new QHBoxLayout();
+	reviewRow->addStretch();
+	auto* reviewBtn = new QPushButton("Review Slices...", this);
+	reviewBtn->setStyleSheet(
+		"QPushButton { background:#10a37f; color:white; border:none; border-radius:16px;"
+		" padding:7px 18px; font-size:13px; font-weight:600; }"
+		"QPushButton:hover { background:#0e8e6d; }");
+	connect(reviewBtn, &QPushButton::clicked, this,
+			[this]() { OpenSliceReview(); });
+	reviewRow->addWidget(reviewBtn);
+	reviewRow->addStretch();
+	v->addLayout(reviewRow);
 
 	auto* cuGallery = new QWidget(this);
 	auto* cuGrid = new QVBoxLayout(cuGallery);
@@ -139,12 +193,51 @@ AssetsPage::AssetsPage(QWidget* parent)
 	v->addWidget(cuGallery, 1);
 	cuGallery_ = cuGallery;
 	cuGrid_ = cuGrid;
+
+	// Live asset updates: watch the three library folders and reload
+	// (debounced) when files appear/change - e.g. ae_ui_slice output
+	// dropped into Custom Ui Elements by an external tool.
+	watcher_ = new QFileSystemWatcher(this);
+	reloadTimer_ = new QTimer(this);
+	reloadTimer_->setSingleShot(true);
+	reloadTimer_->setInterval(400);
+	connect(watcher_, &QFileSystemWatcher::directoryChanged, this,
+			[this](const QString&) { reloadTimer_->start(); });
+	connect(reloadTimer_, &QTimer::timeout, this,
+			[this]() { ReloadLibrariesFromDisk(); });
+	UpdateWatchDirs();
 }
 
 void AssetsPage::SetProjectContext(const Path& projectPath,
-							const QString& projectName) {
+							const QString& projectName,
+							const Path& assetsBaseDir) {
 	projectPath_ = projectPath;
 	projectName_ = projectName;
+	assetsBaseDir_ = assetsBaseDir;
+	UpdateWatchDirs();
+}
+
+void AssetsPage::UpdateWatchDirs() {
+	if (!watcher_) return;
+	const QStringList watched = watcher_->directories();
+	if (!watched.isEmpty()) watcher_->removePaths(watched);
+	for (const Path& dir :
+		 {UiBackgroundsDir(), UiElementsDir(), CustomUiElementsDir()}) {
+		if (!dir.Empty()) watcher_->addPath(Qs(dir.ToString()));
+	}
+}
+
+void AssetsPage::ReloadLibrariesFromDisk() {
+	LoadBackgrounds();
+	LoadElements();
+	LoadCustomElements();
+	emit statusMessage(QStringLiteral("Assets updated"));
+}
+
+Path AssetsPage::AssetsBase() {
+	if (!assetsBaseDir_.Empty()) return assetsBaseDir_;
+	if (!projectPath_.Empty()) return Path(projectPath_.Parent());
+	return File::CurrentWorkingDirectory().Value();
 }
 
 std::string AssetsPage::ProjectStem() const {
@@ -232,10 +325,8 @@ void AssetsPage::AddElements(const std::vector<u8>& png) {
 }
 
 Path AssetsPage::UiBackgroundsDir() {
-	// Sibling of "<Project>DesigneUi": "UI Generation/Ui Backgrounds".
-	Path base = !projectPath_.Empty()
-					? projectPath_.Parent()
-					: File::CurrentWorkingDirectory().Value();
+	// "UI Generation/Ui Backgrounds" under the assets base.
+	const Path base = AssetsBase();
 	const Path genRoot = base.Child(String("UI Generation"));
 	const Path dir = genRoot.Child(String("Ui Backgrounds"));
 	if (!File::CreateDirectories(dir)) return Path();
@@ -273,6 +364,7 @@ void AssetsPage::LoadBackgrounds() {
 			backgrounds_.push_back(std::move(bytes.Value()));
 	}
 	RefreshBackgrounds();
+	WriteAssetsIndex();
 }
 
 void AssetsPage::LoadElements() {
@@ -306,6 +398,7 @@ void AssetsPage::LoadElements() {
 			elements_.push_back(std::move(bytes.Value()));
 	}
 	RefreshElements();
+	WriteAssetsIndex();
 }
 
 void AssetsPage::SaveBackground(const std::vector<u8>& png) {
@@ -338,10 +431,8 @@ void AssetsPage::SaveBackground(const std::vector<u8>& png) {
 }
 
 Path AssetsPage::UiElementsDir() {
-	// Sibling of "<Project>DesigneUi": "UI Generation/Ui Elements".
-	Path base = !projectPath_.Empty()
-					? projectPath_.Parent()
-					: File::CurrentWorkingDirectory().Value();
+	// "UI Generation/Ui Elements" under the assets base.
+	const Path base = AssetsBase();
 	const Path genRoot = base.Child(String("UI Generation"));
 	const Path dir = genRoot.Child(String("Ui Elements"));
 	if (!File::CreateDirectories(dir)) return Path();
@@ -487,10 +578,8 @@ void AssetsPage::RefreshElements() {
 }
 
 Path AssetsPage::CustomUiElementsDir() {
-	// Sibling of "<Project>DesigneUi": "UI Generation/Custom Ui Elements".
-	Path base = !projectPath_.Empty()
-					? projectPath_.Parent()
-					: File::CurrentWorkingDirectory().Value();
+	// "UI Generation/Custom Ui Elements" under the assets base.
+	const Path base = AssetsBase();
 	const Path genRoot = base.Child(String("UI Generation"));
 	const Path dir = genRoot.Child(String("Custom Ui Elements"));
 	if (!File::CreateDirectories(dir)) return Path();
@@ -504,12 +593,16 @@ void AssetsPage::LoadCustomElements() {
 	auto entries = File::ListDirectory(dir);
 	if (!entries.HasValue()) {
 		RefreshCustomElements();
+		WriteAssetsIndex();
 		return;
 	}
 	auto isImageExt = [](const QString& ext) {
 		const QString e = ext.toLower();
 		return e == QStringLiteral(".png") || e == QStringLiteral(".jpg") ||
 			   e == QStringLiteral(".jpeg") || e == QStringLiteral(".webp");
+	};
+	auto isSvgExt = [](const QString& ext) {
+		return ext.toLower() == QStringLiteral(".svg");
 	};
 	for (const Path& p : entries.Value()) {
 		if (File::IsDirectory(p)) {
@@ -562,10 +655,12 @@ void AssetsPage::LoadCustomElements() {
 			if (el.frameCount < 1) el.frameCount = 1;
 			customElements_.push_back(std::move(el));
 		} else {
-			if (!isImageExt(Qs(p.Extension()))) continue;
+			const bool svg = isSvgExt(Qs(p.Extension()));
+			if (!svg && !isImageExt(Qs(p.Extension()))) continue;
 			CustomElement el;
 			el.name = Qs(p.Stem());
 			el.path = p;
+			el.isSvg = svg;
 			el.frameCount = 1;
 			if (auto bytes = File::ReadAllBytes(p);
 				bytes.HasValue() && !bytes.Value().empty())
@@ -578,6 +673,148 @@ void AssetsPage::LoadCustomElements() {
 				  return a.name.toLower() < b.name.toLower();
 			  });
 	RefreshCustomElements();
+	WriteAssetsIndex();
+}
+
+void AssetsPage::WriteAssetsIndex() {
+	const Path genRoot = AssetsBase().Child(String("UI Generation"));
+	if (!File::CreateDirectories(genRoot)) return;
+	QJsonArray assets;
+	auto addEntry = [&assets](const QString& kind, const QString& relPath,
+							  int width, int height) {
+		QJsonObject o;
+		o["kind"] = kind;
+		o["path"] = relPath;
+		if (width > 0) o["width"] = width;
+		if (height > 0) o["height"] = height;
+		assets.append(o);
+	};
+	auto rasterSize = [](const Path& p, int& w, int& h) {
+		w = h = 0;
+		if (auto bytes = File::ReadAllBytes(p); bytes.HasValue()) {
+			const QImage img = QImage::fromData(
+				bytes.Value().data(), static_cast<int>(bytes.Value().size()));
+			w = img.width();
+			h = img.height();
+		}
+	};
+	auto svgSize = [](const Path& p, int& w, int& h) {
+		w = h = 0;
+		if (auto bytes = File::ReadAllBytes(p); bytes.HasValue()) {
+			const QByteArray data(
+				reinterpret_cast<const char*>(bytes.Value().data()),
+				static_cast<int>(bytes.Value().size()));
+			const QSvgRenderer renderer(data);
+			if (!renderer.isValid()) return;
+			QSizeF s = renderer.viewBoxF().size();
+			if (s.width() <= 0 || s.height() <= 0) s = renderer.defaultSize();
+			w = static_cast<int>(s.width() + 0.5);
+			h = static_cast<int>(s.height() + 0.5);
+		}
+	};
+	auto sortedFiles = [](const Path& dir) {
+		std::vector<Path> files;
+		if (dir.Empty() || !File::IsDirectory(dir)) return files;
+		if (auto entries = File::ListDirectory(dir); entries.HasValue()) {
+			for (const Path& p : entries.Value())
+				if (!File::IsDirectory(p)) files.push_back(p);
+		}
+		std::sort(files.begin(), files.end(), [](const Path& a, const Path& b) {
+			return Qs(a.Filename()).toLower() < Qs(b.Filename()).toLower();
+		});
+		return files;
+	};
+	auto scanFiles = [&](const Path& dir, const QString& kind,
+						 const QString& relDir) {
+		for (const Path& p : sortedFiles(dir)) {
+			int w = 0, h = 0;
+			if (Qs(p.Extension()).toLower() == QStringLiteral(".svg"))
+				svgSize(p, w, h);
+			else
+				rasterSize(p, w, h);
+			addEntry(kind, relDir + QStringLiteral("/") + Qs(p.Filename()), w, h);
+		}
+	};
+	const QString stem = QString::fromStdString(ProjectStem());
+	scanFiles(genRoot.Child(String((stem + QStringLiteral("DesigneUi")).toStdString())),
+			  QStringLiteral("generated-plugin-ui"),
+			  stem + QStringLiteral("DesigneUi"));
+	scanFiles(UiBackgroundsDir(), QStringLiteral("background"),
+			  QStringLiteral("Ui Backgrounds"));
+	scanFiles(UiElementsDir(), QStringLiteral("ui-element"),
+			  QStringLiteral("Ui Elements"));
+	{
+		const Path dir = CustomUiElementsDir();
+		std::vector<Path> entries;
+		if (auto listed = File::ListDirectory(dir); listed.HasValue())
+			entries = std::move(listed.Value());
+		std::sort(entries.begin(), entries.end(),
+				  [](const Path& a, const Path& b) {
+					  return Qs(a.Filename()).toLower() <
+							 Qs(b.Filename()).toLower();
+				  });
+		for (const Path& p : entries) {
+			const QString rel =
+				QStringLiteral("Custom Ui Elements/") + Qs(p.Filename());
+			if (File::IsDirectory(p)) {
+				// PNG sequence folder: fps/frames from sequence.json when
+				// present, dimensions from its first frame file.
+				QJsonObject o;
+				o["kind"] = QStringLiteral("custom-png-sequence");
+				o["path"] = rel;
+				int fps = 24;
+				int frames = 0;
+				QString firstFrame;
+				const Path manifest = p.Child(String("sequence.json"));
+				if (File::Exists(manifest)) {
+					if (auto bytes = File::ReadAllBytes(manifest);
+						bytes.HasValue() && !bytes.Value().empty()) {
+						const QJsonDocument doc = QJsonDocument::fromJson(
+							QByteArray(reinterpret_cast<const char*>(
+									   bytes.Value().data()),
+									   static_cast<int>(bytes.Value().size())));
+						const QJsonObject obj = doc.object();
+						fps = obj.value("fps").toInt(24);
+						const QJsonArray frameArr =
+							obj.value("frames").toArray();
+						frames = frameArr.size();
+						if (!frameArr.isEmpty())
+							firstFrame = frameArr.first().toString();
+					}
+				}
+				const std::vector<Path> frameFiles = sortedFiles(p);
+				if (frames == 0) frames = static_cast<int>(frameFiles.size());
+				if (firstFrame.isEmpty() && !frameFiles.empty())
+					firstFrame = Qs(frameFiles.front().Filename());
+				o["fps"] = fps;
+				o["frames"] = frames;
+				if (!firstFrame.isEmpty()) {
+					int w = 0, h = 0;
+					rasterSize(p.Child(String(firstFrame.toStdString())), w, h);
+					if (w > 0) o["width"] = w;
+					if (h > 0) o["height"] = h;
+				}
+				assets.append(o);
+			} else if (Qs(p.Extension()).toLower() == QStringLiteral(".svg")) {
+				int w = 0, h = 0;
+				svgSize(p, w, h);
+				addEntry(QStringLiteral("custom-svg"), rel, w, h);
+			} else {
+				int w = 0, h = 0;
+				rasterSize(p, w, h);
+				addEntry(QStringLiteral("custom-image"), rel, w, h);
+			}
+		}
+	}
+	QJsonObject root;
+	root["generator"] = QStringLiteral("audioEngine Designer");
+	root["project"] = DisplayName();
+	root["assets"] = assets;
+	const QByteArray json =
+		QJsonDocument(root).toJson(QJsonDocument::Indented);
+	File::WriteAllBytes(genRoot.Child(String("assets-index.json")),
+						std::vector<u8>(json.constData(),
+										json.constData() + json.size()));
 }
 
 void AssetsPage::RefreshCustomElements() {
@@ -662,8 +899,13 @@ void AssetsPage::RefreshCustomElements() {
 		}
 
 		auto* thumb = new QLabel(card);
-		QPixmap pm = QPixmap::fromImage(QImage::fromData(
-			el.thumbPng.data(), static_cast<int>(el.thumbPng.size())));
+		QPixmap pm;
+		if (el.isSvg) {
+			pm = RenderSvgToPixmap(el.thumbPng, 260, 200);
+		} else {
+			pm = QPixmap::fromImage(QImage::fromData(
+				el.thumbPng.data(), static_cast<int>(el.thumbPng.size())));
+		}
 		if (!pm.isNull()) {
 			const int maxW = 260, maxH = 200;
 			if (pm.width() > maxW || pm.height() > maxH)
@@ -692,6 +934,12 @@ void AssetsPage::RefreshCustomElements() {
 				"color:#0e8e6d; font-size:10px; font-weight:700;");
 			badge->setAlignment(Qt::AlignCenter);
 			cv->addWidget(badge);
+		} else if (el.isSvg) {
+			auto* badge = new QLabel(QStringLiteral("SVG"), card);
+			badge->setStyleSheet(
+				"color:#0e8e6d; font-size:10px; font-weight:700;");
+			badge->setAlignment(Qt::AlignCenter);
+			cv->addWidget(badge);
 		}
 
 		row->addWidget(card);
@@ -708,6 +956,62 @@ void AssetsPage::RefreshCustomElements() {
 	cuGrid_->addStretch();
 }
 
+void AssetsPage::OpenSliceReview() {
+	const Path elDir = UiElementsDir();
+	const Path cuDir = CustomUiElementsDir();
+	if (elDir.Empty() || cuDir.Empty()) {
+		emit statusMessage(QStringLiteral("Asset folders unavailable"));
+		return;
+	}
+	// First *.manifest.json in the Ui Elements library.
+	Path manifestPath;
+	auto entries = File::ListDirectory(elDir);
+	if (entries) {
+		for (const Path& p : entries.Value()) {
+			const QString fn = Qs(p.Filename());
+			if (fn.endsWith(QStringLiteral(".manifest.json"))) {
+				manifestPath = p;
+				break;
+			}
+		}
+	}
+	if (manifestPath.Empty()) {
+		emit statusMessage(QStringLiteral(
+			"No slice manifest found in Ui Elements - run ae_ui_slice first"));
+		return;
+	}
+	// Elements image named by the manifest's "source" field.
+	auto text = File::ReadAllText(manifestPath);
+	if (!text) {
+		emit statusMessage(QStringLiteral("Could not read slice manifest"));
+		return;
+	}
+	auto json = Json::Parse(text.Value().Std());
+	if (!json || !json.Value().IsObject()) {
+		emit statusMessage(QStringLiteral("Slice manifest is not valid JSON"));
+		return;
+	}
+	const Json* src = json.Value().Find("source");
+	const String source =
+		src && src->IsString() ? src->AsString() : String();
+	const Path elementsPath =
+		source.Empty() ? Path() : elDir.Child(source);
+	if (elementsPath.Empty() || !File::Exists(elementsPath)) {
+		emit statusMessage(
+			QStringLiteral("Elements image from manifest not found: ") +
+			Qs(source));
+		return;
+	}
+	SliceReviewDialog dlg(manifestPath, elementsPath, cuDir, this);
+	connect(&dlg, &SliceReviewDialog::statusMessage, this,
+			&AssetsPage::statusMessage);
+	connect(&dlg, &SliceReviewDialog::importRequested, this,
+			[this](const QString& m, const QString& r) {
+				emit slicesImported(m, r);
+			});
+	dlg.exec();
+}
+
 void AssetsPage::UploadCustomElements() {
 	QDialog dlg(this);
 	dlg.setWindowTitle("Upload Custom UI Elements");
@@ -715,8 +1019,9 @@ void AssetsPage::UploadCustomElements() {
 	auto* layout = new QVBoxLayout(&dlg);
 
 	auto* hint = new QLabel(
-		"Select PNG/JPEG/WebP images. For a PNG Sequence, select all frames "
-		"and check the box - they are imported as one animated element.",
+		"Select PNG/JPEG/WebP images or SVG files. For a PNG Sequence, "
+		"select all frames and check the box - they are imported as one "
+		"animated element. SVG files are always imported individually.",
 		&dlg);
 	hint->setWordWrap(true);
 	hint->setStyleSheet("color:#6e6e6e; font-size:11px;");
@@ -763,7 +1068,7 @@ void AssetsPage::UploadCustomElements() {
 	connect(chooseBtn, &QPushButton::clicked, this, [&] {
 		const QStringList picked = QFileDialog::getOpenFileNames(
 			this, "Choose UI Element Images", QString(),
-			"Images (*.png *.jpg *.jpeg *.webp)");
+			"Images (*.png *.jpg *.jpeg *.webp *.svg)");
 		if (picked.isEmpty()) return;
 		paths = picked;
 		list->clear();
@@ -801,7 +1106,12 @@ void AssetsPage::UploadCustomElements() {
 		return folder.Child(String(candidate.toStdString()));
 	};
 
-	if (seqCheck->isChecked() && paths.size() > 1) {
+	const bool hasSvg = std::any_of(
+		paths.begin(), paths.end(), [](const QString& p) {
+			return QFileInfo(p).suffix().compare(QStringLiteral("svg"),
+												  Qt::CaseInsensitive) == 0;
+		});
+	if (seqCheck->isChecked() && paths.size() > 1 && !hasSvg) {
 		// Frame-aware sort: common prefix, numeric frame number, extension.
 		struct FrameKey {
 			QString base;
@@ -882,13 +1192,36 @@ void AssetsPage::UploadCustomElements() {
 	}
 
 	int added = 0;
+	int skippedInvalidSvg = 0;
 	for (const QString& p : paths) {
+		if (QFileInfo(p).suffix().compare(QStringLiteral("svg"),
+										  Qt::CaseInsensitive) == 0) {
+			QFile f(p);
+			if (!f.open(QIODevice::ReadOnly)) {
+				++skippedInvalidSvg;
+				continue;
+			}
+			const QByteArray svgData = f.readAll();
+			const std::vector<u8> bytes(svgData.constData(),
+										svgData.constData() + svgData.size());
+			if (!IsValidSvg(bytes)) {
+				++skippedInvalidSvg;
+				continue;
+			}
+		}
 		const QString fn = sanitize(QFileInfo(p).fileName());
 		const Path dst = dedupePath(dir, fn);
 		if (QFile::copy(p, Qs(dst.Native()))) ++added;
 	}
 	LoadCustomElements();
-	emit statusMessage(QString("Added %1 custom UI element(s)").arg(added));
+	if (skippedInvalidSvg > 0) {
+		emit statusMessage(
+			QString("Added %1 custom UI element(s); skipped %2 invalid SVG file(s)")
+				.arg(added)
+				.arg(skippedInvalidSvg));
+	} else {
+		emit statusMessage(QString("Added %1 custom UI element(s)").arg(added));
+	}
 }
 
 } // namespace ae::designer

@@ -4,7 +4,7 @@
 # always builds. The VST3 wrapper is OPTIONAL: when AE_VST3_SDK_DIR points at
 # the VST3 SDK, AE_PLUGIN_HAS_VST3 is defined and the real wrapper compiles;
 # otherwise a stub keeps the module green. This isolates the VST3 dependency.
-option(AE_VST3_SDK_DIR "Path to the VST3 SDK root (optional)" "")
+set(AE_VST3_SDK_DIR "" CACHE PATH "Path to the VST3 SDK root (optional)")
 
 # Plugin packaging helpers (ae_add_plugin).
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
@@ -38,7 +38,7 @@ endif()
 
 if(AE_VST3_SDK_DIR)
 	target_compile_definitions(ae_plugin PUBLIC AE_PLUGIN_HAS_VST3)
-	target_include_directories(ae_plugin PUBLIC "${AE_VST3_SDK_DIR}")
+	target_include_directories(ae_plugin PUBLIC $<BUILD_INTERFACE:${AE_VST3_SDK_DIR}>)
 endif()
 
 target_include_directories(ae_plugin

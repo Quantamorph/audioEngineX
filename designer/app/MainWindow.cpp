@@ -23,6 +23,11 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QDialog>
+#include <QDialogButtonBox>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QSignalBlocker>
+#include <QStandardPaths>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -32,6 +37,7 @@
 #include <QFile>
 #include <QCoreApplication>
 #include <QFileDialog>
+#include <QFileSystemWatcher>
 #include <QFileInfo>
 #include <QFrame>
 #include <QFormLayout>
@@ -86,6 +92,7 @@
 #include <QWidget>
 
 #include <algorithm>
+#include <filesystem>
 
 namespace ae::designer {
 
@@ -130,6 +137,65 @@ public:
 };
 
 QString Qs(const ae::String& s) { return QString::fromStdString(s.Std()); }
+
+// Default SDK locations for repo-layout installs: the SDKs vendored in
+// <repo>/third_party/, relative to this executable
+// (<repo>/build/<preset>/bin). Fills empty build settings so exported
+// bundles build .vst3/.aaxplugin without manual path setup.
+void ApplyDefaultSdkDirs(designer::DesignerController& controller) {
+	auto& build = controller.GetProject().build;
+	QDir exeDir(QCoreApplication::applicationDirPath());
+	exeDir.cdUp();
+	exeDir.cdUp();
+	exeDir.cdUp();
+	const QString root = exeDir.absolutePath();
+	if (build.vst3SdkDir.Empty()) {
+		const QString cand =
+			QDir(root).absoluteFilePath(QStringLiteral("third_party/vst3sdk"));
+		if (QFileInfo::exists(cand + QStringLiteral("/CMakeLists.txt")))
+			build.vst3SdkDir = String(cand.toStdString());
+	}
+	if (build.aaxSdkDir.Empty()) {
+		const QString cand =
+			QDir(root).absoluteFilePath(QStringLiteral("third_party/aaxsdk"));
+		if (QFileInfo::exists(cand + QStringLiteral("/Interfaces/AAX.h")))
+			build.aaxSdkDir = String(cand.toStdString());
+	}
+}
+
+// Recursively copy a directory tree (used to migrate a legacy beside-.aeproj
+// UI Generation library into the project folder). Overwrites same-name files.
+bool CopyTreeRecursive(const Path& from, const Path& to) {
+	std::error_code ec;
+	const std::filesystem::path src(from.ToString().Std());
+	const std::filesystem::path dst(to.ToString().Std());
+	std::filesystem::create_directories(dst, ec);
+	if (ec) return false;
+	for (auto it = std::filesystem::recursive_directory_iterator(src, ec);
+		 !ec && it != std::filesystem::recursive_directory_iterator();
+		 it.increment(ec)) {
+		const std::filesystem::path rel =
+			std::filesystem::relative(it->path(), src, ec);
+		if (ec) return false;
+		const std::filesystem::path target = dst / rel;
+		if (it->is_directory(ec)) {
+			std::filesystem::create_directories(target, ec);
+			if (ec) return false;
+		} else if (it->is_regular_file(ec)) {
+			std::filesystem::create_directories(target.parent_path(), ec);
+			std::filesystem::copy_file(
+				it->path(), target,
+				std::filesystem::copy_options::overwrite_existing, ec);
+			if (ec) return false;
+		}
+	}
+	return !ec;
+}
+
+bool DirectoryIsEmpty(const Path& dir) {
+	auto entries = File::ListDirectory(dir);
+	return !entries.HasValue() || entries.Value().empty();
+}
 
 // Remove every item from a layout, recursively deleting widgets held by
 // nested row layouts too (deleting a layout alone orphans its widgets,
@@ -266,6 +332,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 	// main.cpp is what makes the window visible, so the maximized state is applied
 	// there through setWindowState() rather than by showing it from the ctor.
 	controller_.NewProject("Untitled");
+	ApplyDefaultSdkDirs(controller_);
 
 	decomposer_ = std::make_unique<ai::DefaultHeuristicDecomposer>();
 	pipeline_ = std::make_unique<ai::AiPipeline>(
@@ -338,6 +405,7 @@ void MainWindow::UpdateWindowTitle() {
 void MainWindow::SetCurrentProject(const Path& path, const QString& name) {
 	Q_UNUSED(name);
 	projectPath_ = path;
+	UpdateProjectFileWatcher();
 	SyncAssetsContext();
 	projectDirty_ = false;
 	if (!projectPath_.Empty()) if (appMenuBar_) appMenuBar_->AddRecentProject(projectPath_);
@@ -345,13 +413,101 @@ void MainWindow::SetCurrentProject(const Path& path, const QString& name) {
 }
 
 void MainWindow::OnNewProject() {
-	bool ok = false;
-	const QString name = QInputDialog::getText(
-		this, "New Project", "Project name:", QLineEdit::Normal, "Untitled", &ok);
-	if (!ok || name.trimmed().isEmpty()) return;
+	// Name + project folder up front: the folder is created and the
+	// .aeproj saved into it immediately, so Assets/UI Generation and
+	// IDE export have a real home from the start (previously this only
+	// renamed the in-memory project and set no folder).
+	QDialog dlg(this);
+	dlg.setWindowTitle(QStringLiteral("New Project"));
+	auto* form = new QFormLayout(&dlg);
+	auto* nameEdit = new QLineEdit(QStringLiteral("Untitled"), &dlg);
+	auto* folderEdit = new QLineEdit(&dlg);
+	auto* browseBtn = new QPushButton(QStringLiteral("Browse..."), &dlg);
+	auto* folderRow = new QHBoxLayout();
+	folderRow->addWidget(folderEdit, 1);
+	folderRow->addWidget(browseBtn);
+	form->addRow(QStringLiteral("Project name:"), nameEdit);
+	form->addRow(QStringLiteral("Project folder:"), folderRow);
+	auto* buttons = new QDialogButtonBox(
+		QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+	form->addRow(buttons);
+	dlg.setMinimumWidth(480);
+
+	const QString docsRoot =
+		QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) +
+		QStringLiteral("/audioEngine Projects");
+	auto sanitize = [](const QString& s) {
+		QString out = s.trimmed();
+		out.replace(QRegularExpression(R"([\\/:*?"<>|])"),
+					QStringLiteral("_"));
+		return out.isEmpty() ? QStringLiteral("Untitled") : out;
+	};
+	// The folder field is the PARENT folder; the project gets its own
+	// subfolder named after it (...\audio plugins\SOTA 32\SOTA 32.aeproj).
+	// A folder already ending in the project name is used as-is.
+	auto withProjectSubfolder = [](const QString& folder,
+								   const QString& projName) {
+		QString clean = folder.trimmed();
+		while (clean.endsWith(QLatin1Char('/')) ||
+			   clean.endsWith(QLatin1Char('\\')))
+			clean.chop(1);
+		const QString last = clean.section(QLatin1Char('/'), -1)
+							   .section(QLatin1Char('\\'), -1);
+		return last == projName ? clean
+								: clean + QLatin1Char('/') + projName;
+	};
+	bool folderEdited = false;
+	auto syncFolder = [&]() {
+		if (folderEdited) return;
+		const QSignalBlocker block(folderEdit);
+		folderEdit->setText(docsRoot + QLatin1Char('/') +
+							sanitize(nameEdit->text()));
+	};
+	syncFolder();
+	connect(nameEdit, &QLineEdit::textChanged, this,
+			[&](const QString&) { syncFolder(); });
+	connect(folderEdit, &QLineEdit::textChanged, this,
+			[&](const QString&) { folderEdited = true; });
+	connect(browseBtn, &QPushButton::clicked, this, [&]() {
+		const QString dir = QFileDialog::getExistingDirectory(
+			&dlg, QStringLiteral("Project Folder"), folderEdit->text());
+		if (!dir.isEmpty()) {
+			const QSignalBlocker block(folderEdit);
+			folderEdited = true;
+			folderEdit->setText(
+				withProjectSubfolder(dir, sanitize(nameEdit->text())));
+		}
+	});
+	connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+	connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+	if (dlg.exec() != QDialog::Accepted) return;
+
+	const QString name = nameEdit->text().trimmed();
+	const QString folder =
+		withProjectSubfolder(folderEdit->text(), sanitize(name));
+	if (name.isEmpty() || folder.isEmpty()) return;
+
+	const Path folderPath(folder.toUtf8().toStdString());
+	const Path projectFile = folderPath.Child(
+		String(sanitize(name).toUtf8().toStdString() + ".aeproj"));
+	if (File::Exists(projectFile) &&
+		QMessageBox::question(
+			this, QStringLiteral("New Project"),
+			QStringLiteral("%1 already exists. Overwrite it?")
+				.arg(QString::fromUtf8(projectFile.ToString().CStr())),
+			QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
+		return;
+	if (auto r = File::CreateDirectories(folderPath); !r) {
+		QMessageBox::warning(this, QStringLiteral("New Project"),
+							 QStringLiteral("Could not create the project folder."));
+		return;
+	}
 
 	controller_.NewProject(name.toUtf8().toStdString());
-	projectPath_ = Path();
+	ApplyDefaultSdkDirs(controller_);
+	controller_.GetProject().build.projectFolder =
+		String(folder.toUtf8().toStdString());
+	projectPath_ = projectFile;
 	projectDirty_ = false;
 	session_.reset();
 	UpdateSessionPath();
@@ -359,14 +515,23 @@ void MainWindow::OnNewProject() {
 	LoadSession();
 	RebuildVariationList(false);
 	hasGenerated_ = false;
-	designerPage_->OnRatioSelected(0); // fresh project: default preset (816x816), cleared preview
+	designerPage_->OnRatioSelected(DesignerPage::kDefaultRatioIndex); // fresh project: default preset card (1072x624), no image
 	RefreshDesigner();
 	RefreshSetup();
 	RefreshAssets();
 	if (providerPage_) providerPage_->RefreshStatus();
 	ShowPage(0);
 	UpdateWindowTitle();
-	SetStatus("New project created");
+	// Persist immediately so the folder is a real project home (asset
+	// library root, external-edit watcher and IDE export attach to it).
+	if (controller_.SaveProject(projectPath_)) {
+		if (appMenuBar_) appMenuBar_->AddRecentProject(projectPath_);
+		SetStatus(QStringLiteral("New project created in %1").arg(folder));
+	} else {
+		projectDirty_ = true;
+		SetStatus(QStringLiteral("New project created (could not save to %1)")
+					  .arg(folder));
+	}
 }
 
 void MainWindow::OnOpenProject() {
@@ -390,6 +555,7 @@ void MainWindow::LoadProjectPath(const Path& path) {
 							 "Could not open the selected project file.");
 		return;
 	}
+	ApplyDefaultSdkDirs(controller_);
 	projectPath_ = path;
 	projectDirty_ = false;
 	if (appMenuBar_) appMenuBar_->AddRecentProject(path);
@@ -442,6 +608,7 @@ void MainWindow::SaveProjectTo(const Path& path, bool deriveName) {
 		return;
 	}
 	projectPath_ = path;
+	UpdateProjectFileWatcher();
 	SyncAssetsContext();
 	projectDirty_ = false;
 	if (appMenuBar_) appMenuBar_->AddRecentProject(path);
@@ -453,6 +620,7 @@ void MainWindow::SaveProjectTo(const Path& path, bool deriveName) {
 
 void MainWindow::OnCloseProject() {
 	controller_.NewProject("Untitled");
+	ApplyDefaultSdkDirs(controller_);
 	projectPath_ = Path();
 	projectDirty_ = false;
 	session_.reset();
@@ -461,7 +629,7 @@ void MainWindow::OnCloseProject() {
 	LoadSession();
 	RebuildVariationList(false);
 	hasGenerated_ = false;
-	designerPage_->OnRatioSelected(0); // fresh project: default preset (816x816), cleared preview
+	designerPage_->OnRatioSelected(DesignerPage::kDefaultRatioIndex); // fresh project: default preset card (1072x624), no image
 	RefreshDesigner();
 	RefreshSetup();
 	RefreshAssets();
@@ -529,8 +697,45 @@ void MainWindow::BuildSetupPage() {
 
 void MainWindow::SyncAssetsContext() {
 	if (!assetsPage_) return;
+	const Path folderBase(controller_.GetProject().build.projectFolder);
+	// One-time migration: the asset libraries used to live beside the
+	// .aeproj. When a project folder is set they belong inside it, so an
+	// IDE (and its AI assistant) opened on that folder can see them. Copy
+	// the legacy tree over when the new location has no library yet; the
+	// legacy copy is left in place (never deleted).
+	if (!folderBase.Empty() && !projectPath_.Empty()) {
+		const Path legacyBase(projectPath_.Parent());
+		if (!legacyBase.EqualsIgnoringCase(folderBase)) {
+			const Path legacy = legacyBase.Child(String("UI Generation"));
+			const Path dest = folderBase.Child(String("UI Generation"));
+			if (File::Exists(legacy) && File::IsDirectory(legacy) &&
+				(!File::Exists(dest) || DirectoryIsEmpty(dest)))
+				CopyTreeRecursive(legacy, dest);
+		}
+	}
 	assetsPage_->SetProjectContext(
-		projectPath_, Qs(controller_.GetProject().description.name));
+		projectPath_, Qs(controller_.GetProject().description.name), folderBase);
+}
+
+Path MainWindow::AssetsBaseDir() {
+	const String pf = controller_.GetProject().build.projectFolder;
+	if (!pf.Empty()) return Path(pf);
+	if (!projectPath_.Empty()) return Path(projectPath_.Parent());
+	return File::CurrentWorkingDirectory().Value();
+}
+
+Path MainWindow::UiGenerationRoot() {
+	return AssetsBaseDir().Child(String("UI Generation"));
+}
+
+void MainWindow::ReloadAssetsFromDisk() {
+	SyncAssetsContext();
+	if (assetsPage_) {
+		assetsPage_->LoadBackgrounds();
+		assetsPage_->LoadElements();
+		assetsPage_->LoadCustomElements();
+	}
+	ReloadVariationImages();
 }
 
 void MainWindow::BuildAssetsPage() {
@@ -541,6 +746,34 @@ void MainWindow::BuildAssetsPage() {
 	scroll->setWidget(assetsPage_);
 	stack_->addWidget(scroll);
 	connect(assetsPage_, &AssetsPage::statusMessage, this, &MainWindow::SetStatus);
+	connect(assetsPage_, &AssetsPage::slicesImported, this,
+			[this](const QString& manifest, const QString& report) {
+				auto r = controller_.ImportSliceManifest(
+					Path(manifest.toStdString()),
+					Path(report.toStdString()),
+					String("UI Generation/Custom Ui Elements"));
+				if (!r) {
+					SetStatus(QStringLiteral("Slice import failed: ") +
+							  Qs(r.Error().Message()));
+					return;
+				}
+				// Auto-save so the imported layout survives without a
+				// manual Save step (only possible once the project has
+				// a file path; unsaved projects stay dirty).
+				if (!projectPath_.Empty() &&
+					controller_.SaveProject(projectPath_)) {
+					projectDirty_ = false;
+					if (appMenuBar_)
+						appMenuBar_->AddRecentProject(projectPath_);
+					UpdateWindowTitle();
+					SetStatus(QStringLiteral("Imported %1 sliced controls into the design (project saved)")
+								  .arg(r.Value()));
+				} else {
+					projectDirty_ = true;
+					SetStatus(QStringLiteral("Imported %1 sliced controls into the design (save the project to keep them)")
+								  .arg(r.Value()));
+				}
+			});
 	SyncAssetsContext();
 }
 
@@ -682,16 +915,32 @@ static Path FindClapIncludeDir() {
 	return Path();
 }
 
+// Locate ae_ui_slice.exe next to the Designer app so exports can copy it
+// into the bundle (tools/) for AI assistants in the IDE workspace.
+// Empty when not found.
+static Path FindSliceToolPath() {
+	const QString candidate = QCoreApplication::applicationDirPath() +
+							  QStringLiteral("/ae_ui_slice.exe");
+	if (QFileInfo::exists(candidate)) return Path(candidate.toStdString());
+	return Path();
+}
+
 Path MainWindow::ExportForIde(const Path& folder, QString* errorOut) {
 	// Export into the project folder without wiping it: generated files are
 	// overwritten, but user edits, extra sources and build dirs (out/) stay.
 	File::CreateDirectories(folder);
+
+	// Fresh/empty designs get a starter Gain knob so export (and IDE
+	// launch) works before any UI generation/import happened.
+	if (controller_.EnsureStarterParameter()) projectDirty_ = true;
 
 	ExportRequest req;
 	req.project = controller_.GetProject();
 	req.aeu = controller_.GetAeu();
 	req.outputDir = folder;
 	req.clapIncludeDir = FindClapIncludeDir();
+	req.uiGenerationDir = UiGenerationRoot();
+	req.sliceToolPath = FindSliceToolPath();
 	auto manifest = ExportBundle::Export(req);
 	if (!manifest) {
 		if (errorOut) *errorOut = Qs(manifest.Error().Message());
@@ -726,6 +975,7 @@ Path MainWindow::ResolveProjectFolder() {
 	}
 	RefreshProjectIdeLabel();
 	PersistBuildSettings();
+	ReloadAssetsFromDisk(); // libraries now live under the project folder
 	SetStatus("Project folder: " + chosen);
 	return Path(build.projectFolder);
 }
@@ -992,6 +1242,7 @@ void MainWindow::OnLaunchIde() {
 				setupPage_->SetLoading(false);
 			}
 			RefreshProjectIdeLabel();
+			ReloadAssetsFromDisk();
 			launchId = chosenId;
 		} else {
 			SetStatus("IDE launch cancelled");
@@ -1084,6 +1335,7 @@ void MainWindow::RefreshDesigner() {
 }
 
 void MainWindow::RefreshSetup() {
+	UpdateProjectFileWatcher();
 	if (!setupPage_) return;
 	setupPage_->LoadFromProject(controller_.GetProject());
 
@@ -1102,6 +1354,49 @@ void MainWindow::RefreshSetup() {
 	setupPage_->RefreshValidation(controller_.GetProject().description);
 }
 
+void MainWindow::UpdateProjectFileWatcher() {
+	if (!projectWatcher_) {
+		projectWatcher_ = new QFileSystemWatcher(this);
+		connect(projectWatcher_, &QFileSystemWatcher::fileChanged, this,
+				&MainWindow::OnProjectFileChangedExternally);
+	}
+	projectWatcher_->removePaths(projectWatcher_->files());
+	if (!projectPath_.Empty())
+		projectWatcher_->addPath(
+			QString::fromUtf8(projectPath_.ToString().CStr()));
+}
+
+// The .aeproj was edited outside the Designer (e.g. an AI assistant in
+// VS Code changing Plugin Setup settings): reload description/build into
+// the form. Our own autosave writes are ignored by comparing the incoming
+// sections against the in-memory project, so this never loops.
+void MainWindow::OnProjectFileChangedExternally(const QString& path) {
+	// Editors that save via rename drop the watch; re-arm it.
+	if (projectWatcher_ && !projectWatcher_->files().contains(path) &&
+		!projectPath_.Empty())
+		projectWatcher_->addPath(path);
+	if (projectPath_.Empty()) return;
+	if (path != QString::fromUtf8(projectPath_.ToString().CStr())) return;
+	auto loaded = Project::Load(projectPath_);
+	if (!loaded) return;
+	auto subDump = [](const Project& p, const char* key) {
+		const Json j = p.ToJson();
+		const Json* sub = j.Find(key);
+		return sub ? sub->Dump().Std() : std::string();
+	};
+	Project& cur = controller_.GetProject();
+	if (subDump(loaded.Value(), "description") ==
+			subDump(cur, "description") &&
+		subDump(loaded.Value(), "build") == subDump(cur, "build"))
+		return;
+	const String oldFolder = cur.build.projectFolder;
+	cur.description = loaded.Value().description;
+	cur.build = loaded.Value().build;
+	RefreshSetup();
+	if (cur.build.projectFolder != oldFolder) ReloadAssetsFromDisk();
+	SetStatus("Plugin Setup reloaded from disk (external edit)");
+}
+
 void MainWindow::RefreshAssets() {
 	if (!assetsPage_) return;
 	// Show every generated Plugin UI (session variation) at its original
@@ -1113,8 +1408,15 @@ void MainWindow::RefreshAssets() {
 	for (usize i = 0; i < n; ++i) {
 		const ai::Variation* var = session_->VariationAt(i);
 		if (!var) continue;
+		// Skip blank variations (no decodable image, e.g. a leftover stub
+		// write): a blank project must not show a phantom "no preview"
+		// card - same rule as the Designer variation strip.
+		const std::vector<u8>& img = VariationImage(var->id);
+		if (img.empty() ||
+			QImage::fromData(img.data(), static_cast<int>(img.size())).isNull())
+			continue;
 		AssetsPage::VariationCard card;
-		card.image = VariationImage(var->id);
+		card.image = img;
 		card.caption = QStringLiteral("%1-%2").arg(proj).arg(var->id);
 		if (var->width > 0 && var->height > 0)
 			card.caption += QStringLiteral("  (%1 x %2)")
@@ -1275,10 +1577,23 @@ void MainWindow::LoadSession() {
 		// variation's full bytes from disk so the strip thumbnails and center
 		// preview work after reopening a project.
 		ReloadVariationImages();
-		// A restored library means we have real variations to show: switch the
-		// center out of the pre-generation concept placeholder and onto the
-		// newest variation's image.
-		if (session_->NumVariations() > 0) hasGenerated_ = true;
+		// A restored library with at least one usable image means we have
+		// real variations to show: switch the center out of the
+		// pre-generation concept placeholder and onto the newest
+		// variation's image. Blank/undecodable variations alone keep the
+		// default preset card (no image in the preview).
+		for (usize i = 0; i < session_->NumVariations(); ++i) {
+			const ai::Variation* var = session_->VariationAt(i);
+			if (!var) continue;
+			const std::vector<u8>& img = VariationImage(var->id);
+			if (!img.empty() &&
+				!QImage::fromData(img.data(),
+								  static_cast<int>(img.size()))
+					 .isNull()) {
+				hasGenerated_ = true;
+				break;
+			}
+		}
 		// The carousel may not exist yet during construction; the caller
 		// rebuilds it after the page is built.
 		if (designerPage_) RebuildVariationList(false);
@@ -1367,11 +1682,9 @@ void MainWindow::SaveSession() {
 }
 
 Path MainWindow::UiGenDir() {
-	// Base directory: beside the saved .aeproj when one exists, else the working
-	// directory (mirrors UpdateSessionPath).
-	Path base = !projectPath_.Empty()
-					? projectPath_.Parent()
-					: File::CurrentWorkingDirectory().Value();
+	// Base directory: the project folder when set, else beside the saved
+	// .aeproj, else the working directory (see AssetsBaseDir).
+	const Path base = AssetsBaseDir();
 	// Project name for the inner folder.
 	auto& desc = controller_.GetProject().description;
 	QString name = Qs(desc.name).trimmed();
@@ -1828,6 +2141,7 @@ void MainWindow::OnSettingsChanged() {
 			build.projectFolder = newFolder;
 			build.activeIde = String(); // new folder: no IDE attached yet
 			RefreshProjectIdeLabel();
+			ReloadAssetsFromDisk();
 		}
 	}
 	if (setupPage_)
@@ -1929,11 +2243,15 @@ void MainWindow::OnExport() {
 	File::RemoveAll(work);
 	File::CreateDirectories(work);
 
+	if (controller_.EnsureStarterParameter()) projectDirty_ = true;
+
 	ExportRequest req;
 	req.project = controller_.GetProject();
 	req.aeu = controller_.GetAeu();
 	req.outputDir = work;
 	req.clapIncludeDir = FindClapIncludeDir();
+	req.uiGenerationDir = UiGenerationRoot();
+	req.sliceToolPath = FindSliceToolPath();
 	auto manifest = ExportBundle::Export(req);
 	if (!manifest) {
 		SetStatus("Export failed: " + Qs(manifest.Error().Message()));

@@ -7,6 +7,9 @@
 # This whole module is opt-in via AE_BUILD_DESIGNER (default OFF) so the engine
 # itself never links Qt.
 
+# UI slicing utility (manifest-driven control extraction; Windows/GDI+).
+add_subdirectory(tools/ui_slice)
+
 # --- Qt-free designer core (always available when the module is enabled) ---
 if(AE_BUILD_SHARED)
 	add_library(ae_designer_core SHARED
@@ -67,6 +70,8 @@ if(Qt6_FOUND)
 		app/ExporterPage.h
 		app/AssetsPage.cpp
 		app/AssetsPage.h
+		app/SliceReviewDialog.cpp
+		app/SliceReviewDialog.h
 		app/SetupPage.cpp
 		app/SetupPage.h
 		app/DesignerPage.cpp
@@ -99,6 +104,8 @@ if(Qt6_FOUND)
 			app/ExporterPage.h
 			app/AssetsPage.cpp
 			app/AssetsPage.h
+			app/SliceReviewDialog.cpp
+			app/SliceReviewDialog.h
 			app/SetupPage.cpp
 			app/SetupPage.h
 			app/DesignerPage.cpp
@@ -146,6 +153,8 @@ if(Qt6_FOUND)
 			app/ExporterPage.h
 			app/AssetsPage.cpp
 			app/AssetsPage.h
+			app/SliceReviewDialog.cpp
+			app/SliceReviewDialog.h
 			app/SetupPage.cpp
 			app/SetupPage.h
 			app/DesignerPage.cpp

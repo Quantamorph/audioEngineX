@@ -16,6 +16,8 @@
 
 #include <vector>
 
+class QFileSystemWatcher;
+class QTimer;
 class QVBoxLayout;
 
 namespace ae::designer {
@@ -33,9 +35,13 @@ public:
 	explicit AssetsPage(QWidget* parent = nullptr);
 
 	// Point the on-disk libraries at the current project (its .aeproj path
-	// and display name). Called whenever the project changes.
+	// and display name). assetsBaseDir, when set, is the folder the
+	// "UI Generation" libraries live under (the project folder, so IDEs and
+	// their AI assistants opened on it can see the assets); empty falls
+	// back to beside the .aeproj. Called whenever the project changes.
 	void SetProjectContext(const ae::Path& projectPath,
-						   const QString& projectName);
+						   const QString& projectName,
+						   const ae::Path& assetsBaseDir = ae::Path());
 
 	// Rebuild the MASTER PLUGIN UI gallery from the given variation cards.
 	void RefreshAssets(const std::vector<VariationCard>& cards);
@@ -62,15 +68,37 @@ public:
 signals:
 	// Status-line messages for MainWindow to show.
 	void statusMessage(const QString& text);
+	// A slice manifest was reviewed and "Import to Design" was clicked:
+	// MainWindow imports manifest + slice-report into the AEUIS.
+	void slicesImported(const QString& manifestPath,
+						const QString& reportPath);
 
 private:
-	// Upload dialog (images / PNG sequence) for Custom UI Elements.
+	// Upload dialog (images / SVG files / PNG sequence) for Custom UI Elements.
 	void UploadCustomElements();
 
-	// Resolve/create the library folders beside the current project.
+	// Slice review dialog (drag boxes/pivots over the elements layer,
+	// re-slice, import to design) for the first *.manifest.json found in
+	// the Ui Elements library.
+	void OpenSliceReview();
+
+	// Resolve/create the library folders under the assets base (project
+	// folder when set, else beside the .aeproj).
+	[[nodiscard]] ae::Path AssetsBase();
 	[[nodiscard]] ae::Path UiBackgroundsDir();
 	[[nodiscard]] ae::Path UiElementsDir();
 	[[nodiscard]] ae::Path CustomUiElementsDir();
+
+	// Point the filesystem watcher at the current library folders
+	// (called on construction and whenever the project context changes).
+	void UpdateWatchDirs();
+	// Reload all three libraries from disk (watcher debounce target).
+	void ReloadLibrariesFromDisk();
+
+	// Write "UI Generation/assets-index.json": a machine-readable inventory
+	// (kind/path/dimensions/fps) of every library, for AI assistants and
+	// scripts opened on the project folder. Called after each load.
+	void WriteAssetsIndex();
 
 	// Sanitized project stem for asset file names ("<stem>-bg-<n>.png").
 	[[nodiscard]] std::string ProjectStem() const;
@@ -80,6 +108,7 @@ private:
 	// Current project context (see SetProjectContext).
 	ae::Path projectPath_;
 	QString projectName_;
+	ae::Path assetsBaseDir_; // UI Generation root's parent (empty = derive)
 
 	// Galleries.
 	QWidget* assetGallery_ = nullptr;
@@ -97,12 +126,19 @@ private:
 	struct CustomElement {
 		QString name;
 		bool isSequence = false;
+		bool isSvg = false;
 		int fps = 0;
 		int frameCount = 1;
-		std::vector<ae::u8> thumbPng; // image bytes or first-frame bytes
-		ae::Path path; // file (single image) or folder (PNG sequence) on disk
+		std::vector<ae::u8> thumbPng; // image/SVG bytes or first-frame bytes
+		ae::Path path; // file (single image/SVG) or folder (PNG sequence) on disk
 	};
 	std::vector<CustomElement> customElements_;
+
+	// Live updates: watches the library folders; directory changes restart
+	// the debounce timer, whose timeout reloads the galleries (so files
+	// dropped in by external tools - e.g. ae_ui_slice - appear instantly).
+	QFileSystemWatcher* watcher_ = nullptr;
+	QTimer* reloadTimer_ = nullptr;
 };
 
 } // namespace ae::designer

@@ -78,6 +78,194 @@ Result<void> DesignerController::SaveProject(const Path& path) const {
 	return File::WriteAllText(path, dumped.Std());
 }
 
+namespace {
+
+const Json* FindControl(const Json& manifest, const String& name) {
+	const Json* controls = manifest.Find("controls");
+	if (!controls || !controls->IsArray()) return nullptr;
+	for (usize i = 0; i < controls->Size(); ++i) {
+		const Json& c = controls->At(i);
+		const Json* n = c.Find("name");
+		if (n && n->IsString() && n->AsString() == name) return &c;
+	}
+	return nullptr;
+}
+
+double JsonNum(const Json* obj, const char* key, double fallback) {
+	if (!obj) return fallback;
+	const Json* v = obj->Find(key);
+	return v && v->IsNumber() ? v->AsNumber() : fallback;
+}
+
+String JsonStr(const Json* obj, const char* key) {
+	if (!obj) return String();
+	const Json* v = obj->Find(key);
+	return v && v->IsString() ? v->AsString() : String();
+}
+
+AeuNodeKind SliceKindForType(const String& type) {
+	if (type == "knob") return AeuNodeKind::Knob;
+	if (type == "fader" || type == "slider") return AeuNodeKind::Slider;
+	if (type == "button" || type == "toggle" || type == "radio")
+		return AeuNodeKind::Button;
+	return AeuNodeKind::Image; // meter/led/decoration/preset_bar/...
+}
+
+} // namespace
+
+namespace {
+
+void CountParametersImpl(const AeuNode& n, u32& out) noexcept {
+	if (n.kind == AeuNodeKind::Knob || n.kind == AeuNodeKind::Slider) ++out;
+	for (const AeuNode& ch : n.children) CountParametersImpl(ch, out);
+}
+
+} // namespace
+
+bool DesignerController::EnsureStarterParameter() {
+	u32 params = 0;
+	CountParametersImpl(aeu_.root, params);
+	if (params > 0) return false;
+	AeuNode knob;
+	knob.kind = AeuNodeKind::Knob;
+	knob.text = String("Gain");
+	knob.x = 24.0f;
+	knob.y = 24.0f;
+	knob.w = 64.0f;
+	knob.h = 64.0f;
+	knob.parameterIndex = 0;
+	knob.minValue = 0.0f;
+	knob.maxValue = 1.0f;
+	knob.defaultValue = 0.5f; // template maps first-param 0.5 -> unity gain
+	aeu_.root.children.push_back(std::move(knob));
+	viewModelDirty_ = true;
+	return true;
+}
+
+Result<u32> DesignerController::ImportSliceManifest(const Path& manifestPath,
+													const Path& reportPath,
+													const String& imageRelDir) {
+	auto manifestText = File::ReadAllText(manifestPath);
+	if (!manifestText) return Error(manifestText.Error());
+	auto reportText = File::ReadAllText(reportPath);
+	if (!reportText) return Error(reportText.Error());
+	auto manifest = Json::Parse(manifestText.Value().Std());
+	if (!manifest) return Error(manifest.Error());
+	auto report = Json::Parse(reportText.Value().Std());
+	if (!report) return Error(report.Error());
+	if (!report.Value().IsArray())
+		return Error(String("slice-report must be a JSON array"));
+
+	// Root panel spans the sliced image when the manifest declares its size.
+	aeu_.root.kind = AeuNodeKind::Panel;
+	aeu_.root.children.clear();
+	if (const Json* size = manifest.Value().Find("imageSize");
+		size && size->IsArray() && size->Size() == 2) {
+		aeu_.root.w = static_cast<f32>(size->At(0).AsNumber());
+		aeu_.root.h = static_cast<f32>(size->At(1).AsNumber());
+	}
+
+	String relDir = imageRelDir;
+	while (!relDir.Empty() &&
+		   (relDir.Std().back() == '/' || relDir.Std().back() == '\\'))
+		relDir = String(relDir.Std().substr(0, relDir.Std().size() - 1));
+
+	u32 imported = 0;
+
+	// Background image node (drawn first by the exporter): the extracted
+	// background in the sibling "Ui Backgrounds" folder, when present.
+	// Its project-relative path derives from imageRelDir's parent
+	// ("UI Generation/Custom Ui Elements" -> "UI Generation").
+	{
+		const Path manifestDir = Path(manifestPath.Parent().Std());
+		const Path bgDir =
+			Path(manifestDir.Parent().Std()).Child(String("Ui Backgrounds"));
+		if (auto listing = File::ListDirectory(bgDir); listing) {
+			std::vector<Path> candidates;
+			for (const Path& p : listing.Value()) {
+				const String fn = p.Filename();
+				const String ext = p.Extension();
+				const bool isImage = ext == ".png" || ext == ".jpg" ||
+									 ext == ".jpeg";
+				if (isImage && fn.Std().find("-bg-") != std::string::npos)
+					candidates.push_back(p);
+			}
+			std::sort(candidates.begin(), candidates.end(),
+					  [](const Path& a, const Path& b) {
+						  return a.Filename().Std() < b.Filename().Std();
+					  });
+			if (!candidates.empty()) {
+				const String parentRel =
+					Path(relDir).Parent();
+				AeuNode bg;
+				bg.kind = AeuNodeKind::Image;
+				bg.x = 0.0f;
+				bg.y = 0.0f;
+				bg.w = aeu_.root.w;
+				bg.h = aeu_.root.h;
+				bg.text = String("background");
+				bg.imagePath =
+					String(parentRel.Std() + "/Ui Backgrounds/" +
+						   candidates.front().Filename().Std());
+				aeu_.root.children.push_back(std::move(bg));
+				++imported;
+			}
+		}
+	}
+
+	i32 nextParam = 0;
+	const Json& entries = report.Value();
+	for (usize i = 0; i < entries.Size(); ++i) {
+		const Json& e = entries.At(i);
+		const String name = JsonStr(&e, "name");
+		const String file = JsonStr(&e, "file");
+		const Json* box = e.Find("box");
+		if (name.Empty() || file.Empty() || !box || !box->IsArray() ||
+			box->Size() != 4)
+			continue;
+		const Json* mc = FindControl(manifest.Value(), name);
+		String type = JsonStr(&e, "type");
+		if (type.Empty()) type = JsonStr(mc, "type");
+
+		AeuNode node;
+		node.kind = SliceKindForType(type);
+		node.x = static_cast<f32>(box->At(0).AsNumber());
+		node.y = static_cast<f32>(box->At(1).AsNumber());
+		node.w = static_cast<f32>(box->At(2).AsNumber());
+		node.h = static_cast<f32>(box->At(3).AsNumber());
+		node.text = name;
+		node.imagePath = relDir.Empty() ? file : String(relDir.Std() + "/" + file.Std());
+		if (const Json* piv = e.Find("pivotRel");
+			piv && piv->IsArray() && piv->Size() == 2) {
+			node.pivotX = static_cast<f32>(piv->At(0).AsNumber());
+			node.pivotY = static_cast<f32>(piv->At(1).AsNumber());
+		}
+		// Only Knob/Slider become plugin parameters (mirrors the export
+		// param collection); Buttons keep their baked generation state.
+		if (node.kind == AeuNodeKind::Knob || node.kind == AeuNodeKind::Slider) {
+			node.parameterIndex = nextParam++;
+			node.minValue = static_cast<f32>(JsonNum(mc, "min", 0.0));
+			node.maxValue = static_cast<f32>(JsonNum(mc, "max", 1.0));
+			// Manifest "default" is a REAL-WORLD value in [min, max];
+			// AeuNode.defaultValue is normalized 0..1 (export convention).
+			const double dMin = node.minValue, dMax = node.maxValue;
+			const double dDef = JsonNum(mc, "default", dMin + 0.5 * (dMax - dMin));
+			const double dClamped = dDef < dMin ? dMin : (dDef > dMax ? dMax : dDef);
+			node.defaultValue = static_cast<f32>(
+				dMax > dMin ? (dClamped - dMin) / (dMax - dMin) : 0.5);
+			node.stepValue = static_cast<f32>(JsonNum(mc, "step", 0.0));
+			node.unit = JsonStr(mc, "unit");
+		}
+		aeu_.root.children.push_back(std::move(node));
+		++imported;
+	}
+
+	root_.reset();
+	numBindings_ = 0;
+	viewModelDirty_ = true;
+	return imported;
+}
+
 gui::Widget* DesignerController::BuildNode(const AeuNode& node, gui::Widget* parent) {
 	gui::Widget* w = nullptr;
 
@@ -109,6 +297,13 @@ gui::Widget* DesignerController::BuildNode(const AeuNode& node, gui::Widget* par
 			auto* k = new gui::Knob(UnpackColor(node.background),
 									UnpackColor(node.foreground));
 			w = k;
+			break;
+		}
+		case AeuNodeKind::Image: {
+			// Sliced-image nodes render as images in exported plugins; the
+			// Qt-free widget tree uses a plain panel placeholder.
+			auto* panel = new gui::Panel(UnpackColor(node.background));
+			w = panel;
 			break;
 		}
 	}

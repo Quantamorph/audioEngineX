@@ -32,6 +32,7 @@
 #include <vector>
 
 class QLineEdit;
+class QFileSystemWatcher;
 class QComboBox;
 class QMenu;
 class QAction;
@@ -111,6 +112,8 @@ private:
 	void RefreshAssets();         // rebuild the asset gallery
 void SyncAssetsContext();     // push project path/name into the Assets page
 	void RefreshSetup();          // load project fields into the form
+	void UpdateProjectFileWatcher(); // watch projectPath_ for external edits
+	void OnProjectFileChangedExternally(const QString& path);
 	void SelectIde(int index);    // mark an IDE as the launch target
 	// Export a build bundle into folder, return it (empty on failure, with
 	// the export error optionally reported through errorOut).
@@ -135,6 +138,15 @@ void SyncAssetsContext();     // push project path/name into the Assets page
 	// Resolve (and create) the per-project "UI Generation/<Project>DesigneUi"
 	// folder that every generated image is written into. Empty Path if none.
 	Path UiGenDir();
+	// Folder the "UI Generation" asset libraries live under: the project
+	// folder when one is set (so IDEs/AI opened on it see the assets), else
+	// beside the .aeproj, else the working directory.
+	Path AssetsBaseDir();
+	Path UiGenerationRoot(); // AssetsBaseDir()/"UI Generation" (not created)
+	// Re-point the Assets page at AssetsBaseDir() (migrating a legacy
+	// beside-.aeproj library into the project folder on first use) and
+	// reload every gallery + the variation images from disk.
+	void ReloadAssetsFromDisk();
 	void SelectVariation(int row);   // load a variation into the controller
 	void RebuildVariationList(bool selectNewest); // refill the carousel
 
@@ -162,6 +174,7 @@ void SyncAssetsContext();     // push project path/name into the Assets page
 	// Active project file (.aeproj) and saved-state tracking for the File menu.
 	Path projectPath_;            // empty until the project is saved once
 	bool projectDirty_ = false;   // unsaved changes since last save/load
+	QFileSystemWatcher* projectWatcher_ = nullptr; // external .aeproj edits (AI in IDE)
 
 	// BYOK Fal.ai connection (owned here; the pipeline holds a reference).
 	std::unique_ptr<ai::IHttpClient> http_;

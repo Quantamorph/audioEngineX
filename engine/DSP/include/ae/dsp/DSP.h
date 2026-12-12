@@ -12,3 +12,6 @@
 #include <ae/dsp/Reverb.h>
 #include <ae/dsp/Filters.h>
 #include <ae/dsp/Waveshaper.h>
+#include <ae/dsp/Fft.h>
+#include <ae/dsp/SpectrumAnalyzer.h>
+#include <ae/dsp/LevelMeter.h>

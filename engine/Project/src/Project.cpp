@@ -202,6 +202,7 @@ const char* KindName(AeuNodeKind k) {
 		case AeuNodeKind::Slider: return "slider";
 		case AeuNodeKind::Button: return "button";
 		case AeuNodeKind::Knob: return "knob";
+		case AeuNodeKind::Image: return "image";
 	}
 	return "panel";
 }
@@ -211,6 +212,7 @@ AeuNodeKind KindFromName(const String& s) {
 	if (s == "slider") return AeuNodeKind::Slider;
 	if (s == "button") return AeuNodeKind::Button;
 	if (s == "knob") return AeuNodeKind::Knob;
+	if (s == "image") return AeuNodeKind::Image;
 	return AeuNodeKind::Panel;
 }
 
@@ -237,6 +239,9 @@ Json AeuNode::ToJson() const {
 	if (stepValue != 0.0f)
 		n.Set("stepValue", Json(static_cast<double>(stepValue)));
 	if (!unit.Empty()) n.Set("unit", Json(unit));
+	if (!imagePath.Empty()) n.Set("image", Json(imagePath));
+	if (pivotX >= 0.0f) n.Set("pivotX", Json(static_cast<double>(pivotX)));
+	if (pivotY >= 0.0f) n.Set("pivotY", Json(static_cast<double>(pivotY)));
 	if (!children.empty()) {
 		Json a = Json::Array();
 		for (const auto& c : children) a.PushBack(c.ToJson());
@@ -265,6 +270,9 @@ Result<AeuNode> AeuNode::FromJson(const Json& json) {
 	if (const Json* v = json.Find("defaultValue")) if (v->IsNumber()) n.defaultValue = static_cast<f32>(v->AsNumber());
 	if (const Json* v = json.Find("stepValue")) if (v->IsNumber()) n.stepValue = static_cast<f32>(v->AsNumber());
 	if (const Json* v = json.Find("unit")) if (v->IsString()) n.unit = v->AsString();
+	if (const Json* v = json.Find("image")) if (v->IsString()) n.imagePath = v->AsString();
+	if (const Json* v = json.Find("pivotX")) if (v->IsNumber()) n.pivotX = static_cast<f32>(v->AsNumber());
+	if (const Json* v = json.Find("pivotY")) if (v->IsNumber()) n.pivotY = static_cast<f32>(v->AsNumber());
 
 	if (const Json* c = json.Find("children")) {
 		if (!c->IsArray()) return Error(String("AEU children must be an array"));

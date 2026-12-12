@@ -614,10 +614,10 @@ DesignerPage::DesignerPage(QWidget* parent)
 	connect(customWEdit_, &QLineEdit::textChanged, this, &DesignerPage::OnCustomRatioChanged);
 	connect(customHEdit_, &QLineEdit::textChanged, this, &DesignerPage::OnCustomRatioChanged);
 
-	// Sync the initial state: the first preset box is checked but the signal is
-	// attached above, so apply it explicitly (loads 400 x 400 into W/H and leaves
-	// the fields read-only until Custom is chosen).
-	OnRatioSelected(0);
+	// Sync the initial state: the default preset box (1072 x 624) is checked
+	// but the signal is attached above, so apply it explicitly (loads the
+	// preset dimensions into W/H and shows the concept preset card).
+	OnRatioSelected(kDefaultRatioIndex);
 	connect(variationList_, &QListWidget::currentRowChanged, this,
 			[this](int row) { emit variationSelected(row); });
 }

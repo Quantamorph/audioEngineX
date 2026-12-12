@@ -47,6 +47,10 @@ public:
 
 	explicit DesignerPage(QWidget* parent = nullptr);
 
+	// Default exact preset for a fresh project: 1072 x 624 (landscape
+	// plugin UI), shown as the concept card before the first generation.
+	static constexpr int kDefaultRatioIndex = 1;
+
 	// Ratio-preset id helpers (ids encode exact vs nano tables; see .cpp).
 	[[nodiscard]] static bool IsNanoRatioPreset(int preset);
 	[[nodiscard]] static bool IsValidRatioPreset(int preset);
@@ -132,12 +136,12 @@ private:
 	QPushButton* customTitle_ = nullptr; // "Custom" toggle above the W/H fields
 	QLineEdit* customWEdit_ = nullptr;
 	QLineEdit* customHEdit_ = nullptr;
-	int selectedRatio_ = 0;      // index into the preset ratio table
+	int selectedRatio_ = kDefaultRatioIndex; // index into the preset ratio table
 	bool customRatio_ = false;   // true when the Custom row is active
 	// Nano-banana mode: the grid shows that model's fixed ratios at 1K instead
 	// of the exact-size presets. Each mode remembers its own selection.
 	bool nanoMode_ = false;
-	int lastExactRatio_ = 0;     // remembered exact-preset selection
+	int lastExactRatio_ = kDefaultRatioIndex; // remembered exact-preset selection
 	int lastNanoRatio_ = 5;      // remembered nano selection (1:1)
 	QString savedCustomW_;       // custom W/H text preserved across nano mode
 	QString savedCustomH_;
