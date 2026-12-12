@@ -410,12 +410,28 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 					add_subdirectory("${AE_VST3_SDK_DIR}" "${CMAKE_BINARY_DIR}/vst3sdk" EXCLUDE_FROM_ALL)
 				endif()
 				smtg_add_vst3plugin(${target}_vst3 PACKAGE_NAME "${AE_PLUGIN_NAME}" SOURCES_LIST ${AE_SOURCES})
+				# smtg_target_add_library_main only adds the platform entry
+				# file (linuxmain/macmain/dllmain: ModuleEntry/bundleEntry)
+				# when public_sdk_SOURCE_DIR is visible in the caller's
+				# directory scope. The SDK sets it in its own child scope
+				# during add_subdirectory above, so it is empty here and
+				# the entry file is silently skipped - hosts then fail to
+				# load the bundle. Add it ourselves in that case.
+				if(NOT public_sdk_SOURCE_DIR)
+					if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+						target_sources(${target}_vst3 PRIVATE
+							"${AE_VST3_SDK_DIR}/public.sdk/source/main/linuxmain.cpp")
+					elseif(APPLE)
+						target_sources(${target}_vst3 PRIVATE
+							"${AE_VST3_SDK_DIR}/public.sdk/source/main/macmain.cpp")
+					elseif(WIN32)
+						target_sources(${target}_vst3 PRIVATE
+							"${AE_VST3_SDK_DIR}/public.sdk/source/main/dllmain.cpp")
+					endif()
+				endif()
 				if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-					# SMTG hides all symbols by default; ModuleEntry and
-					# GetPluginFactory must be exported for hosts (and the
-					# moduleinfotool validation), and the SDK's visibility
-					# attribute on the declaration does not reach the
-					# definition in linuxmain.cpp under our build.
+					# Belt and braces: ModuleEntry/GetPluginFactory must be
+					# exported for hosts and moduleinfotool validation.
 					set_target_properties(${target}_vst3 PROPERTIES
 						CXX_VISIBILITY_PRESET default
 						C_VISIBILITY_PRESET default
