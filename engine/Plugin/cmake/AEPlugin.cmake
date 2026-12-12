@@ -35,10 +35,23 @@ include_guard(GLOBAL)
 # clap/clap.h). By default the vendored copy next to this file is used.
 set(AE_CLAP_INCLUDE_DIR "" CACHE PATH "Path to CLAP headers (dir containing clap/clap.h)")
 
+# Optional VST3 SDK root (directory containing public.sdk/). When unset,
+# a vendored copy at <source>/third_party/vst3sdk is auto-detected (the
+# audioEngine repo layout); exported bundles without a vendored SDK rely
+# on AE_VST3_SDK_DIR from the preset/project settings or the environment.
+set(AE_VST3_SDK_DIR "" CACHE PATH "Path to VST3 SDK root (dir containing public.sdk)")
+if(NOT AE_VST3_SDK_DIR AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/vst3sdk/CMakeLists.txt")
+	set(AE_VST3_SDK_DIR "${CMAKE_SOURCE_DIR}/third_party/vst3sdk" CACHE PATH "Path to VST3 SDK root (dir containing public.sdk)" FORCE)
+endif()
+
 # Optional AAX SDK root (directory containing Interfaces/AAX.h). When set,
 # ae_add_plugin builds a real .aaxplugin bundle (AAXLibrary is compiled
-# from the SDK sources).
+# from the SDK sources). A vendored copy at <source>/third_party/aaxsdk
+# is auto-detected when unset (audioEngine repo layout).
 set(AE_AAX_SDK_DIR "" CACHE PATH "Path to AAX SDK root (dir containing Interfaces/AAX.h)")
+if(NOT AE_AAX_SDK_DIR AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/aaxsdk/Interfaces/AAX.h")
+	set(AE_AAX_SDK_DIR "${CMAKE_SOURCE_DIR}/third_party/aaxsdk" CACHE PATH "Path to AAX SDK root (dir containing Interfaces/AAX.h)" FORCE)
+endif()
 
 # Optional AudioUnitSDK root (macOS). When set (and building on macOS),
 # ae_add_plugin builds a real AUv2 .component bundle from the AUBase
@@ -60,6 +73,60 @@ set(AE_NOTARY_PROFILE "" CACHE STRING "Keychain profile for notarytool (recommen
 set(AE_NOTARY_APPLE_ID "" CACHE STRING "Apple ID for notarytool (alternative to profile)")
 set(AE_NOTARY_TEAM_ID "" CACHE STRING "Apple Team ID for notarytool")
 set(AE_NOTARY_PASSWORD "" CACHE STRING "App-specific password for notarytool")
+
+# ae_plugin_editor_deps(<target>)
+# Links the platform libraries the generated editor scaffold needs and
+# defines AE_EDITOR_HAS_X11 on Linux when X11+Cairo dev libraries exist:
+#   Windows: user32/gdi32 (HWND + GDI+ replay; gdiplus via pragma lib)
+#   macOS:   Cocoa/CoreGraphics/CoreText/ImageIO (NSView + CG replay).
+#            Sources containing "@interface" are compiled as Objective-C++
+#            so the NSView subclass in the template works; plain C++
+#            sources (examples) are untouched.
+#   Linux:   X11 + Cairo when found (libx11-dev libcairo2-dev); otherwise
+#            a warning and the editor falls back to a stub (audio builds).
+# Reads AE_SOURCES from the calling ae_add_plugin scope.
+function(ae_plugin_editor_deps _tgt)
+	if(WIN32)
+		target_link_libraries(${_tgt} PRIVATE user32 gdi32)
+	elseif(APPLE)
+		target_link_libraries(${_tgt} PRIVATE
+			"-framework Cocoa" "-framework CoreGraphics"
+			"-framework CoreText" "-framework ImageIO")
+		if(NOT CMAKE_OBJCXX_COMPILER)
+			enable_language(OBJCXX)
+		endif()
+		foreach(_src IN LISTS AE_SOURCES)
+			set(_ae_src_path "${_src}")
+			if(NOT IS_ABSOLUTE "${_ae_src_path}" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
+				set(_ae_src_path "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
+			endif()
+			if(EXISTS "${_ae_src_path}")
+				file(READ "${_ae_src_path}" _ae_src_text)
+				string(FIND "${_ae_src_text}" "@interface" _ae_at)
+				if(NOT _ae_at EQUAL -1)
+					set_source_files_properties("${_src}" PROPERTIES LANGUAGE OBJCXX)
+				endif()
+			endif()
+		endforeach()
+	elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		find_package(X11 QUIET)
+		find_package(PkgConfig QUIET)
+		set(_ae_cairo_found OFF)
+		if(X11_FOUND AND PkgConfig_FOUND)
+			pkg_check_modules(_ae_cairo QUIET cairo)
+			if(_ae_cairo_FOUND)
+				set(_ae_cairo_found ON)
+			endif()
+		endif()
+		if(X11_FOUND AND _ae_cairo_found)
+			target_compile_definitions(${_tgt} PRIVATE AE_EDITOR_HAS_X11)
+			target_include_directories(${_tgt} PRIVATE ${_ae_cairo_INCLUDE_DIRS})
+			target_link_libraries(${_tgt} PRIVATE X11::X11 ${_ae_cairo_LIBRARIES} ${CMAKE_DL_LIBS})
+		else()
+			message(WARNING "ae_add_plugin: X11/Cairo dev libraries not found - Linux editor disabled for ${_tgt} (install libx11-dev libcairo2-dev to enable)")
+		endif()
+	endif()
+endfunction()
 
 # ae_plugin_bundle_name(<fmt> <plugin_name> <out_var>)
 # Sets <out_var> to the bundle file name for a format, e.g. "Gain.vst3".
@@ -289,6 +356,9 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 			target_include_directories(${target}_clap PRIVATE "${_clap_inc}")
 			target_compile_definitions(${target}_clap PRIVATE AE_FORMAT_CLAP)
 			target_compile_features(${target}_clap PRIVATE cxx_std_17)
+			# Editor scaffold (clap.gui): HWND/GDI+ (Windows), NSView/CG
+			# (macOS), X11/Cairo (Linux) - see ae_plugin_editor_deps.
+			ae_plugin_editor_deps(${target}_clap)
 			if(APPLE)
 				set(_clap_out "${bundle_root}/${AE_PLUGIN_NAME}.clap/Contents/MacOS")
 			else()
@@ -303,6 +373,18 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 				LIBRARY_OUTPUT_DIRECTORY "${_clap_out}"
 				RUNTIME_OUTPUT_DIRECTORY "${_clap_out}"
 				ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ae_implib/${target}_clap")
+			# Ship the sliced-UI assets next to the .clap so the editor can
+			# resolve them module-relatively (installed bundles included).
+			foreach(_ae_asset_sub "Ui Backgrounds" "Custom Ui Elements")
+				if(EXISTS "${CMAKE_SOURCE_DIR}/UI Generation/${_ae_asset_sub}")
+					add_custom_command(TARGET ${target}_clap POST_BUILD
+						COMMAND ${CMAKE_COMMAND} -E copy_directory
+							"${CMAKE_SOURCE_DIR}/UI Generation/${_ae_asset_sub}"
+							"$<TARGET_FILE_DIR:${target}_clap>/UI Generation/${_ae_asset_sub}"
+						COMMENT "Copying UI Generation/${_ae_asset_sub} for ${AE_PLUGIN_NAME} (CLAP)"
+						VERBATIM)
+				endif()
+			endforeach()
 			message(STATUS "ae_add_plugin: CLAP target ${target}_clap -> ${_clap_out}/${AE_PLUGIN_NAME}.clap")
 			if(WIN32)
 				ae_plugin_sign_target(${target}_clap "$<TARGET_FILE:${target}_clap>")
@@ -356,19 +438,56 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 				endif()
 				target_compile_definitions(${target}_vst3 PRIVATE AE_FORMAT_VST3)
 				target_compile_features(${target}_vst3 PRIVATE cxx_std_17)
+				# Editor scaffold view (IPlugView): platform editor deps
+				# (see ae_plugin_editor_deps).
+				ae_plugin_editor_deps(${target}_vst3)
 				get_target_property(_pkg_path ${target}_vst3 SMTG_PLUGIN_PACKAGE_PATH)
 				if(_pkg_path)
+					# Mirror the CLAP layout: bundles/<CONFIG>/<name>.vst3 for
+					# multi-config generators, bundles/<name>.vst3 otherwise.
+					if(CMAKE_CONFIGURATION_TYPES)
+						set(_vst3_dest "${bundle_root}/$<CONFIG>/${AE_PLUGIN_NAME}.vst3")
+					else()
+						set(_vst3_dest "${bundle_root}/${AE_PLUGIN_NAME}.vst3")
+					endif()
 					add_custom_command(TARGET ${target}_vst3 POST_BUILD
-						COMMAND ${CMAKE_COMMAND} -E copy_directory "${_pkg_path}" "${bundle_root}/${AE_PLUGIN_NAME}.vst3"
-						COMMENT "Copying VST3 bundle for ${AE_PLUGIN_NAME} -> ${bundle_root}/${AE_PLUGIN_NAME}.vst3"
+						COMMAND ${CMAKE_COMMAND} -E copy_directory "${_pkg_path}" "${_vst3_dest}"
+						COMMENT "Copying VST3 bundle for ${AE_PLUGIN_NAME} -> ${bundle_root}"
 						VERBATIM)
+					# Ship the sliced-UI assets inside the .vst3 bundle so
+					# the editor resolves them module-relatively anywhere.
+					# Copy to BOTH the bundles/ destination and the SMTG
+					# package path: hosts often load via the SMTG user
+					# folder link, whose tree otherwise has no assets and
+					# whose walk-up can never reach the project folder.
+					foreach(_ae_asset_sub "Ui Backgrounds" "Custom Ui Elements")
+						if(EXISTS "${CMAKE_SOURCE_DIR}/UI Generation/${_ae_asset_sub}")
+							add_custom_command(TARGET ${target}_vst3 POST_BUILD
+								COMMAND ${CMAKE_COMMAND} -E copy_directory
+									"${CMAKE_SOURCE_DIR}/UI Generation/${_ae_asset_sub}"
+									"${_vst3_dest}/UI Generation/${_ae_asset_sub}"
+								COMMENT "Copying UI Generation/${_ae_asset_sub} for ${AE_PLUGIN_NAME} (VST3)"
+								VERBATIM)
+							add_custom_command(TARGET ${target}_vst3 POST_BUILD
+								COMMAND ${CMAKE_COMMAND} -E copy_directory
+									"${CMAKE_SOURCE_DIR}/UI Generation/${_ae_asset_sub}"
+									"${_pkg_path}/UI Generation/${_ae_asset_sub}"
+								COMMENT "Copying UI Generation/${_ae_asset_sub} for ${AE_PLUGIN_NAME} (VST3 package)"
+								VERBATIM)
+						endif()
+					endforeach()
 				endif()
 				if(WIN32)
 					get_target_property(_ae_sign_arch ${target}_vst3 SMTG_WIN_ARCHITECTURE_NAME)
 					if(NOT _ae_sign_arch)
 						set(_ae_sign_arch "x86_64-win")
 					endif()
-					ae_plugin_sign_target(${target}_vst3 "${bundle_root}/${AE_PLUGIN_NAME}.vst3/Contents/${_ae_sign_arch}/${AE_PLUGIN_NAME}.vst3")
+					if(CMAKE_CONFIGURATION_TYPES)
+						set(_vst3_sign "${bundle_root}/$<CONFIG>/${AE_PLUGIN_NAME}.vst3/Contents/${_ae_sign_arch}/${AE_PLUGIN_NAME}.vst3")
+					else()
+						set(_vst3_sign "${bundle_root}/${AE_PLUGIN_NAME}.vst3/Contents/${_ae_sign_arch}/${AE_PLUGIN_NAME}.vst3")
+					endif()
+					ae_plugin_sign_target(${target}_vst3 "${_vst3_sign}")
 				elseif(APPLE)
 					ae_plugin_sign_target(${target}_vst3 "${bundle_root}/${AE_PLUGIN_NAME}.vst3")
 				endif()
@@ -578,6 +697,9 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 					message(WARNING "ae_add_plugin: standalone format needs SOURCES (binary mode) - skipping standalone target for ${AE_PLUGIN_NAME}")
 				else()
 					add_executable(${target}_standalone ${AE_SOURCES})
+					# Editor scaffold (headless AE_EDITOR_SCREENSHOT render)
+					# needs the same platform libs as the DAW editors.
+					ae_plugin_editor_deps(${target}_standalone)
 					target_compile_definitions(${target}_standalone PRIVATE AE_FORMAT_STANDALONE)
 					target_compile_features(${target}_standalone PRIVATE cxx_std_17)
 					set_target_properties(${target}_standalone PROPERTIES

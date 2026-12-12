@@ -5,8 +5,11 @@
 // Turns an approved design (a Project + its generated AEUIS) into an on-disk
 // export bundle: the project file, a generated CMake build skeleton, the
 // ae_add_plugin CMake helper, plugin source templates (CLAP + VST3 + AAX), an asset
-// manifest, CMake presets, and VS Code workspace recommendations
-// (.vscode/extensions.json + settings.json). This is the bridge from the AI/Designer
+// manifest, CMake presets, VS Code workspace recommendations
+// (.vscode/extensions.json + settings.json), and AI-assistant instructions
+// (AGENTS.md + .github/copilot-instructions.md) describing the UI asset
+// library so Copilot/agents in VS Code, VS 2026 or Xcode can find and inspect
+// the generated backgrounds, plugin UIs and custom elements. This is the bridge from the AI/Designer
 // flow (§14.10) to the build/export stage: the user keeps a variation, and the
 // platform emits a ready-to-build project skeleton for the target formats.
 //
@@ -36,6 +39,18 @@ struct ExportRequest {
 	// and the real AEPlugin.cmake is copied to cmake/AEPlugin.cmake so the
 	// bundle builds standalone. Empty = skip both (placeholder written).
 	Path clapIncludeDir;
+	// Optional: the Designer's "UI Generation" root (generated plugin UIs,
+	// extracted backgrounds/elements, uploaded custom elements incl. SVG).
+	// When set and present, it is copied into the bundle as "UI Generation/"
+	// so the asset library sits inside the IDE workspace and AI assistants
+	// opened on this folder can see it. Empty = skip the copy (the generated
+	// AGENTS.md still documents where the library lives).
+	Path uiGenerationDir;
+	// Optional: path to the ae_ui_slice tool binary. When set and present,
+	// it is copied into the bundle as tools/ae_ui_slice.exe so AI
+	// assistants opened on this folder can slice UI elements without
+	// hunting for the tool next to the Designer app. Empty = skip.
+	Path sliceToolPath;
 };
 
 // Summary of what was written (paths relative to outputDir are FileName-only).
@@ -54,6 +69,10 @@ struct ExportManifest {
 	Path readmeFile;           // README-BUILD.md (how to build the bundle)
 	Path workspaceFile;        // <name>.code-workspace (VS Code workspace)
 	Path clapIncludeDir;       // third_party/clap/include (empty if not copied)
+	Path aiInstructionsFile;   // AGENTS.md (AI assistants: VS Code/VS2026/Xcode)
+	Path copilotInstructionsFile; // .github/copilot-instructions.md (Copilot)
+	Path uiAssetsDir;          // UI Generation/ in the bundle (empty if none)
+	Path sliceToolFile;        // tools/ae_ui_slice.exe (empty if not copied)
 	u32 widgetCount = 0;
 };
 

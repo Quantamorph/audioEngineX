@@ -57,4 +57,11 @@ if(AE_BUILD_TESTS)
 	add_executable(ae_project_test_distribution tests/test_distribution.cpp)
 	target_link_libraries(ae_project_test_distribution PRIVATE ae::project)
 	add_test(NAME ae_project_test_distribution COMMAND ae_project_test_distribution)
+
+	# Bundle export CLI (CI plugin-template job): writes a minimal CiShot
+	# bundle so CI can build the generated template on every platform.
+	add_executable(ae_project_export_cli tests/export_cli.cpp)
+	target_link_libraries(ae_project_export_cli PRIVATE ae::project)
+	add_test(NAME ae_project_export_cli
+		COMMAND ae_project_export_cli "${CMAKE_CURRENT_BINARY_DIR}/export-cli-bundle")
 endif()

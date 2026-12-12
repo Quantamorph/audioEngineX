@@ -84,6 +84,9 @@ void TestExportWritesBundle() {
 	Check(File::Exists(r.Value().aaxPagesFile), "aax pages exists");
 	Check(File::Exists(r.Value().presetsFile), "cmake presets exists");
 	Check(File::Exists(r.Value().readmeFile), "readme exists");
+	Check(File::Exists(r.Value().aiInstructionsFile), "AGENTS.md exists");
+	Check(File::Exists(r.Value().copilotInstructionsFile),
+		  "copilot instructions exists");
 	Check(r.Value().widgetCount == 5, "widget count = 4 knobs + root");
 
 	// Plugin source template carries the CLAP + VST3 entry points.
@@ -255,6 +258,29 @@ void TestExportWritesBundle() {
 				  "workspace recommends extensions");
 		}
 	}
+
+	// AI instructions describe the UI asset library for IDE assistants.
+	auto ai = File::ReadAllText(r.Value().aiInstructionsFile);
+	Check(ai.HasValue(), "AGENTS.md readable");
+	if (ai) {
+		const std::string& s = ai.Value().Std();
+		Check(s.find("UI Generation/") != std::string::npos,
+			  "AGENTS.md maps UI Generation");
+		Check(s.find("Custom Ui Elements") != std::string::npos,
+			  "AGENTS.md maps custom elements");
+		Check(s.find("assets-index.json") != std::string::npos,
+			  "AGENTS.md points at assets index");
+		Check(s.find("Ui Backgrounds") != std::string::npos,
+			  "AGENTS.md maps backgrounds");
+	}
+	auto copilot = File::ReadAllText(r.Value().copilotInstructionsFile);
+	Check(copilot.HasValue() &&
+			  copilot.Value().Std().find("UI Generation/") != std::string::npos,
+		  "copilot instructions map UI Generation");
+	auto readmeAi = File::ReadAllText(r.Value().readmeFile);
+	Check(readmeAi.HasValue() &&
+			  readmeAi.Value().Std().find("## AI assistants") != std::string::npos,
+		  "readme documents AI assistants");
 
 	// Asset manifest is valid JSON with the widget count + formats.
 	auto am = File::ReadAllText(r.Value().assetManifest);
@@ -430,12 +456,55 @@ void TestExportStandaloneFormat() {
 	File::RemoveAll(dir);
 }
 
+void TestExportCopiesUiAssets() {
+	// Source UI Generation library (as the Designer would leave it).
+	Path srcRoot = File::TempDirectory().Value().Child("ae_export_ui_src");
+	File::RemoveAll(srcRoot);
+	const Path customDir =
+		srcRoot.Child("Custom Ui Elements");
+	const Path bgDir = srcRoot.Child("Ui Backgrounds");
+	File::CreateDirectories(customDir);
+	File::CreateDirectories(bgDir);
+	File::WriteAllText(customDir.Child("knob.svg"),
+					   "<svg xmlns=\"http://www.w3.org/2000/svg\" "
+					   "viewBox=\"0 0 10 10\"></svg>");
+	File::WriteAllText(bgDir.Child("WarmEQ-bg-1.png"), "not-a-real-png");
+
+	Path dir = File::TempDirectory().Value().Child("ae_export_ui_test");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	req.uiGenerationDir = srcRoot;
+
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "ui-assets export ok");
+	if (!r) return;
+	Check(!r.Value().uiAssetsDir.Empty(), "ui assets dir recorded");
+	Check(File::Exists(r.Value().uiAssetsDir.Child("Custom Ui Elements")
+						   .Child("knob.svg")),
+		  "custom SVG copied into bundle");
+	Check(File::Exists(r.Value().uiAssetsDir.Child("Ui Backgrounds")
+						   .Child("WarmEQ-bg-1.png")),
+		  "background copied into bundle");
+	auto ai = File::ReadAllText(r.Value().aiInstructionsFile);
+	Check(ai.HasValue(), "AGENTS.md readable (ui assets)");
+	if (ai) {
+		const std::string& s = ai.Value().Std();
+		Check(s.find("Custom Ui Elements/knob.svg") != std::string::npos,
+			  "AGENTS.md inventory lists custom SVG");
+		Check(s.find("Ui Backgrounds/WarmEQ-bg-1.png") != std::string::npos,
+			  "AGENTS.md inventory lists background");
+	}
+	File::RemoveAll(dir);
+	File::RemoveAll(srcRoot);
+}
+
 } // namespace
 
 int main() {
 	TestExportWritesBundle();
 	TestExportParamRanges();
 	TestExportStandaloneFormat();
+	TestExportCopiesUiAssets();
 	TestValidationGate();
 
 	if (g_failures != 0) {
