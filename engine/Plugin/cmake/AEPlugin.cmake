@@ -410,6 +410,17 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 					add_subdirectory("${AE_VST3_SDK_DIR}" "${CMAKE_BINARY_DIR}/vst3sdk" EXCLUDE_FROM_ALL)
 				endif()
 				smtg_add_vst3plugin(${target}_vst3 PACKAGE_NAME "${AE_PLUGIN_NAME}" SOURCES_LIST ${AE_SOURCES})
+				if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+					# SMTG hides all symbols by default; ModuleEntry and
+					# GetPluginFactory must be exported for hosts (and the
+					# moduleinfotool validation), and the SDK's visibility
+					# attribute on the declaration does not reach the
+					# definition in linuxmain.cpp under our build.
+					set_target_properties(${target}_vst3 PROPERTIES
+						CXX_VISIBILITY_PRESET default
+						C_VISIBILITY_PRESET default
+						VISIBILITY_INLINES_HIDDEN OFF)
+				endif()
 				set_target_properties(${target}_vst3 PROPERTIES
 					ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ae_implib/${target}_vst3")
 				target_link_libraries(${target}_vst3 PRIVATE sdk)

@@ -158,7 +158,7 @@ if(AE_SKIA_DIR)
 		endif()
 
 		if(APPLE)
-			foreach(_fw IN ITEMS Foundation CoreGraphics CoreText)
+			foreach(_fw IN ITEMS Foundation CoreGraphics CoreText CoreServices)
 				find_library(_ae_fw_${_fw} ${_fw})
 				if(_ae_fw_${_fw})
 					target_link_libraries(ae_gfx PUBLIC "${_ae_fw_${_fw}}")

@@ -2292,7 +2292,7 @@ inline void AeEditorReplayCg(CGContextRef ctx, const AeEditorCanvas& canvas,
 			if (line) {
 				CGContextSetTextPosition(ctx, cmd.x0,
 										 H - cmd.y0 - cmd.fontSize);
-				CTLineDraw(ctx, line);
+				CTLineDraw(line, ctx);
 				CFRelease(line);
 			}
 			if (astr) CFRelease(astr);
