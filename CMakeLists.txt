@@ -7,6 +7,15 @@ project(audioEngine
 	LANGUAGES CXX
 )
 
+# Objective-C++ is needed by generated-plugin templates (macOS editors)
+# and some VST3 SDK sources. Enable at top level so the language rules
+# are available in every directory below: enabling inside a function
+# does not persist CMAKE_OBJCXX_COMPILE_OBJECT to the caller's
+# directory and fails at generate time.
+if(APPLE)
+	enable_language(OBJCXX)
+endif()
+
 # ---------------------------------------------------------------------------
 # Global settings
 # ---------------------------------------------------------------------------

@@ -1235,6 +1235,8 @@ String PluginEntrySource(const ExportRequest& req) {
 
 #include <cstdint>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <vector>
 #if defined(AE_FORMAT_CLAP) || defined(AE_FORMAT_VST3) || defined(AE_FORMAT_STANDALONE)
 #include <atomic>

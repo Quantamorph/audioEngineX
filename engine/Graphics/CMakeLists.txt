@@ -150,8 +150,11 @@ if(AE_SKIA_DIR)
 		if(_ae_skia_fetched)
 			# The fetched prebuilt bundles Chrome's Cr_z_-prefixed zlib while
 			# freetype inside libskia.a references unprefixed inflate symbols;
-			# the shim forwards the four symbols freetype needs.
-			target_sources(ae_gfx PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/SkiaZlibShim.cpp")
+			# the shim forwards the four symbols freetype needs. Link it as
+			# an OBJECT library AFTER libskia: as a member of libae_gfx.a
+			# (before libskia.a on the link line) GNU ld discards it.
+			add_library(ae_gfx_zlib_shim OBJECT "${CMAKE_CURRENT_SOURCE_DIR}/src/SkiaZlibShim.cpp")
+			target_link_libraries(ae_gfx PUBLIC ae_gfx_zlib_shim)
 		endif()
 
 		if(APPLE)

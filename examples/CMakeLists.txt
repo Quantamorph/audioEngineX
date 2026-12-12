@@ -23,6 +23,12 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
 		DESCRIPTION "audioEngine example plugins (Gain/Synth/EQ)"
 		LANGUAGES CXX)
 
+	# Top-level OBJCXX enable (see root CMakeLists): function-scope
+	# enable_language does not persist language rules to this directory.
+	if(APPLE)
+		enable_language(OBJCXX)
+	endif()
+
 	set(CMAKE_CXX_STANDARD 20)
 	set(CMAKE_CXX_STANDARD_REQUIRED ON)
 	set(CMAKE_CXX_EXTENSIONS OFF)
