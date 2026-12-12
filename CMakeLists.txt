@@ -135,6 +135,13 @@ if(AE_INSTALL_SDK)
 	# in the export set so the exported targets' link interface resolves.
 	install(TARGETS ae_build_flags EXPORT aeTargets)
 
+	# The Skia zlib shim (created by Graphics when the pinned prebuilt is
+	# fetched) is linked PUBLIC by ae_gfx, so it must be exported too.
+	if(TARGET ae_gfx_zlib_shim)
+		install(TARGETS ae_gfx_zlib_shim EXPORT aeTargets
+			ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+	endif()
+
 	# Install every module's public headers (each module keeps <include>/ae/...).
 	# EXPORT_NAME makes the installed targets ae::core, ae::audio, ... (matching
 	# the in-tree ae::<mod> aliases) rather than ae::ae_<mod>.
