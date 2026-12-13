@@ -1,10 +1,9 @@
 name: CI
 
+# Manual-only: Actions minutes are limited (macOS jobs bill x10), so CI
+# runs only when dispatched from the Actions tab. Re-add push/PR triggers
+# after the quota resets (2027-01-01) or if the repo goes public.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
