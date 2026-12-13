@@ -40,8 +40,8 @@ SidebarWidget::SidebarWidget(QWidget* parent)
 	v->setContentsMargins(12, 14, 12, 14);
 	v->setSpacing(6);
 
-	// Top header: the AEX core logo mark (copied into the app resources as
-	// assets/AEX_CORE_FILL.svg) next to the product name.
+	// Top header: the combined core logo + title artwork (copied into
+	// the app resources as assets/audioEngineX.svg).
 	auto* navHeader = new QWidget(this);
 	navHeader->setToolTip(QStringLiteral("audioEngine X"));
 	{
@@ -49,11 +49,11 @@ SidebarWidget::SidebarWidget(QWidget* parent)
 		hh->setContentsMargins(0, 0, 0, 0);
 		hh->setSpacing(8);
 		auto* logo = new QLabel(navHeader);
-		QSvgRenderer renderer(QStringLiteral(":/assets/AEX_CORE_FILL.svg"));
+		QSvgRenderer renderer(QStringLiteral(":/assets/audioEngineX.svg"));
 		if (renderer.isValid()) {
 			const QSizeF vb = renderer.viewBoxF().size();
 			const qreal dpr = logo->devicePixelRatioF();
-			const int logicalH = 44;
+			const int logicalH = 56;
 			const int logicalW =
 				static_cast<int>(logicalH * vb.width() / vb.height() + 0.5);
 			QPixmap pix(static_cast<int>(logicalW * dpr + 0.5),
@@ -66,10 +66,6 @@ SidebarWidget::SidebarWidget(QWidget* parent)
 			logo->setPixmap(pix);
 		}
 		hh->addWidget(logo);
-		auto* name = new QLabel(QStringLiteral("audioEngine X"), navHeader);
-		name->setStyleSheet(
-			"color:#333a42; font-size:19px; font-weight:700;");
-		hh->addWidget(name);
 		hh->addStretch();
 	}
 	navHeader->setStyleSheet("padding:4px 0px 30px;");
