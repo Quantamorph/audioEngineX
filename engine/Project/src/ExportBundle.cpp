@@ -4652,7 +4652,11 @@ public:
 	Float64 GetTailTime() AE_AU_RTSAFE override { return 0.0; }
 
 #if AE_AU_NEW_API
-		OSStatus HandleNoteOn(UInt8 /*inChannel*/, UInt8 inNoteNumber,
+	// Pure virtual in the new AUBase; MusicDeviceBase does not
+	// implement it (AUEffectBase does), so provide it here.
+	bool CanScheduleParameters() const AE_AU_RTSAFE override { return false; }
+
+	OSStatus HandleNoteOn(UInt8 /*inChannel*/, UInt8 inNoteNumber,
 							  UInt8 inVelocity, UInt32 /*inStartFrame*/) override {
 			mSynth.NoteOn(static_cast<int>(inNoteNumber),
 						  static_cast<float>(inVelocity) / 127.0f);
