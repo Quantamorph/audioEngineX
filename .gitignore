@@ -24,8 +24,9 @@ third_party/vst3sdk/
 third_party/aaxsdk/
 third_party/_dl/
 
-# Install/package test output
-audioEngine 1.0/
+# Install/package test output + VS intermediate artifacts
+# (VS drops <SolutionName>/x64/... next to the .slnx)
+audioEngine X/
 
 # Session artifacts + test scratch
 session-state/
