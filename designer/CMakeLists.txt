@@ -101,16 +101,25 @@ if(Qt6_FOUND)
 	# GUI subsystem on Windows: end users get no console window. Developers
 	# set AE_DESIGNER_CONSOLE=1 to attach a terminal (see app/main.cpp).
 	set_target_properties(ae_designer_app PROPERTIES WIN32_EXECUTABLE ON)
+	if(WIN32)
+		# Executable file icon (Explorer / shortcuts / taskbar) from the
+		# AEX core mark (assets/AEX_CORE.ico, generated from AEX_CORE.png).
+		target_sources(ae_designer_app PRIVATE app/app.rc)
+	endif()
 	if(APPLE)
 		# .app bundle metadata for the macOS DMG (release workflow). The
 		# bundle is currently unsigned - codesigning/notarization steps
 		# join the workflow once an Apple Developer ID is available.
 		set_target_properties(ae_designer_app PROPERTIES
 			MACOSX_BUNDLE ON
+			MACOSX_BUNDLE_ICON_FILE "AEX_CORE.icns"
 			MACOSX_BUNDLE_BUNDLE_NAME "audioEngine X"
 			MACOSX_BUNDLE_GUI_IDENTIFIER "com.audioenginex.designer"
 			MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
 			MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
+		set_source_files_properties(app/assets/AEX_CORE.icns PROPERTIES
+			MACOSX_PACKAGE_LOCATION Resources)
+		target_sources(ae_designer_app PRIVATE app/assets/AEX_CORE.icns)
 	endif()
 
 	# Install rules for the end-user installer (packaging/windows): the app
