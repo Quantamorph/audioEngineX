@@ -668,7 +668,7 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 					add_library(${target}_au MODULE ${AE_SOURCES} ${_au_srcs})
 					target_include_directories(${target}_au PRIVATE ${_au_inc_dirs})
 					target_compile_definitions(${target}_au PRIVATE AE_FORMAT_AU)
-					target_compile_features(${target}_au PRIVATE cxx_std_17)
+					target_compile_features(${target}_au PRIVATE cxx_std_20)
 					target_link_libraries(${target}_au PRIVATE
 						"-framework AudioUnit"
 						"-framework CoreAudio"
