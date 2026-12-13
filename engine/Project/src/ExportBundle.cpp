@@ -4999,7 +4999,8 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& req) {
 		return Error(r.Error());
 
 	// 5b) Copy the real AEPlugin.cmake + vendored CLAP headers when the SDK
-	// location was provided (clapIncludeDir -> ../../cmake/AEPlugin.cmake).
+	// location was provided (repo layout: <Plugin>/cmake/AEPlugin.cmake;
+	// installed layout: <prefix>/lib/cmake/ae/AEPlugin.cmake).
 	// Without them the bundle gets a loud placeholder instead of a stub.
 	{
 		String aePluginText = AePluginCMakePlaceholder().Std();
@@ -5016,6 +5017,18 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& req) {
 				if (auto r = File::ReadAllText(sdkCMake); r) {
 					aePluginText = r.Value();
 					haveSdk = true;
+				}
+			}
+			if (!haveSdk) {
+				// Installed SDK layout: clapIncludeDir is <prefix>/include and
+				// AEPlugin.cmake ships at <prefix>/lib/cmake/ae/AEPlugin.cmake.
+				const Path installedCMake = Path(req.clapIncludeDir.Parent())
+					.Child("lib").Child("cmake").Child("ae").Child("AEPlugin.cmake");
+				if (File::Exists(installedCMake)) {
+					if (auto r = File::ReadAllText(installedCMake); r) {
+						aePluginText = r.Value();
+						haveSdk = true;
+					}
 				}
 			}
 			if (haveSdk) {

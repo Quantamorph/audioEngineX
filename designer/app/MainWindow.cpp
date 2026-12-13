@@ -1100,7 +1100,8 @@ void MainWindow::SelectIde(int index) {
 // Locate the vendored CLAP headers (+ SDK layout) so exports can copy them
 // into the bundle. Probes: AE_CLAP_INCLUDE_DIR env, the dev-build layout
 // relative to the executable (build/<cfg>/bin -> repo root), then installed
-// layouts next to the executable. Empty when not found.
+// SDK layouts (<prefix>/include next to bin/, or the macOS bundle's sibling
+// include/). Empty when not found.
 static Path FindClapIncludeDir() {
 	QStringList candidates;
 	const QString env = qEnvironmentVariable("AE_CLAP_INCLUDE_DIR");
@@ -1109,9 +1110,11 @@ static Path FindClapIncludeDir() {
 	candidates << appDir + QStringLiteral("/../../../engine/Plugin/third_party/clap/include");
 	candidates << appDir + QStringLiteral("/third_party/clap/include");
 	candidates << appDir + QStringLiteral("/../third_party/clap/include");
+	candidates << appDir + QStringLiteral("/../include");
+	candidates << appDir + QStringLiteral("/../../../include");
 	for (const QString& c : candidates) {
 		if (QFileInfo::exists(c + QStringLiteral("/clap/clap.h")))
-			return Path(c.toStdString());
+			return Path(QDir::cleanPath(c).toStdString());
 	}
 	return Path();
 }

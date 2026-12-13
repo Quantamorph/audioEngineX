@@ -491,20 +491,55 @@ void TestExportCopiesUiAssets() {
 		const std::string& s = ai.Value().Std();
 		Check(s.find("Custom Ui Elements/knob.svg") != std::string::npos,
 			  "AGENTS.md inventory lists custom SVG");
-		Check(s.find("Ui Backgrounds/WarmEQ-bg-1.png") != std::string::npos,
-			  "AGENTS.md inventory lists background");
-	}
-	File::RemoveAll(dir);
-	File::RemoveAll(srcRoot);
-}
+			Check(s.find("Ui Backgrounds/WarmEQ-bg-1.png") != std::string::npos,
+				  "AGENTS.md inventory lists background");
+			}
+			File::RemoveAll(dir);
+			File::RemoveAll(srcRoot);
+		}
 
-} // namespace
+		void TestExportInstalledSdkLayout() {
+			// Fake installed SDK prefix: include/clap/clap.h +
+			// lib/cmake/ae/AEPlugin.cmake (the layout the shipped Designer uses).
+			Path prefix = File::TempDirectory().Value().Child("ae_export_installed_sdk");
+			File::RemoveAll(prefix);
+			const Path includeDir = prefix.Child("include");
+			const Path clapDir = includeDir.Child("clap");
+			const Path cmakeDir = prefix.Child("lib").Child("cmake").Child("ae");
+			File::CreateDirectories(clapDir);
+			File::CreateDirectories(cmakeDir);
+			File::WriteAllText(clapDir.Child("clap.h"), "// fake clap.h");
+			File::WriteAllText(cmakeDir.Child("AEPlugin.cmake"),
+							   "# ae_plugin_add_format_targets installed-layout-marker\n");
+
+			Path dir = File::TempDirectory().Value().Child("ae_export_installed_test");
+			File::RemoveAll(dir);
+			ExportRequest req = MakeRequest(dir);
+			req.clapIncludeDir = includeDir;
+
+			auto r = ExportBundle::Export(req);
+			Check(r.HasValue(), "installed-layout export ok");
+			if (!r) return;
+			auto shim = File::ReadAllText(r.Value().ideShimFile);
+			Check(shim.HasValue(), "installed AEPlugin.cmake readable");
+			if (shim) {
+				Check(shim.Value().Std().find("installed-layout-marker") != std::string::npos,
+					  "installed-layout AEPlugin.cmake copied");
+			}
+			Check(File::Exists(r.Value().clapIncludeDir.Child("clap").Child("clap.h")),
+				  "installed-layout clap.h copied");
+			File::RemoveAll(dir);
+			File::RemoveAll(prefix);
+		}
+
+		} // namespace
 
 int main() {
 	TestExportWritesBundle();
 	TestExportParamRanges();
 	TestExportStandaloneFormat();
 	TestExportCopiesUiAssets();
+	TestExportInstalledSdkLayout();
 	TestValidationGate();
 
 	if (g_failures != 0) {
