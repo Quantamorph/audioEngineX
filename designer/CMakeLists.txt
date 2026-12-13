@@ -106,6 +106,7 @@ if(Qt6_FOUND)
 		# bundle is currently unsigned - codesigning/notarization steps
 		# join the workflow once an Apple Developer ID is available.
 		set_target_properties(ae_designer_app PROPERTIES
+			MACOSX_BUNDLE ON
 			MACOSX_BUNDLE_BUNDLE_NAME "audioEngine X"
 			MACOSX_BUNDLE_GUI_IDENTIFIER "com.audioenginex.designer"
 			MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"

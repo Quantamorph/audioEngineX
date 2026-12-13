@@ -272,7 +272,7 @@ jobs:
         shell: bash
         run: |
           cmake --install build --prefix "$PWD/AppDir/usr"
-          mkdir -p AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps
+          mkdir -p AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps AppDir/usr/third_party
           cp packaging/linux/audioEngineX.desktop AppDir/usr/share/applications/
           cp packaging/linux/audioEngineX.svg AppDir/usr/share/icons/hicolor/scalable/apps/
           cp -r third_party/vst3sdk AppDir/usr/third_party/vst3sdk
