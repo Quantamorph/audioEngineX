@@ -4455,30 +4455,45 @@ AAX_Result GetEffectDescriptions(AAX_ICollection* outCollection) {
 // ---------------------------------------------------------------------------
 // Audio Unit entry point (AUv2 .component; macOS only).
 // Requires the AudioUnitSDK (AUBase sources) - see AE_AU_SDK_DIR.
-// Effects use AUEffectBase; synths/MIDI inputs use AUMusicDeviceBase so
-// hosts can send notes (MusicDeviceStartNote -> StartNote/StopNote).
+// Effects use AUEffectBase; synths/MIDI inputs use the music-device
+// base so hosts can send notes. Both AudioUnitSDK generations are
+// supported (see AE_AU_NEW_API below).
 // ---------------------------------------------------------------------------
 
 #include <AudioUnit/AudioUnit.h>
 #include "AUBase.h"
 #include "AUEffectBase.h"
-// Classic AudioUnitSDK ships AUMusicDeviceBase (StartNote/StopNote);
-// the apple/AudioUnitSDK repo renamed it to MusicDeviceBase with
-// HandleNoteOn/HandleNoteOff. Support both layouts.
+// Classic AudioUnitSDK: global classes, AUMusicDeviceBase with
+// StartNote/StopNote, AudioComponentInstanceStorage ctors, void
+// GetParameterInfo, pointer-based ProcessBufferLists.
+// apple/AudioUnitSDK (current): ausdk:: namespace, MusicDeviceBase
+// with HandleNoteOn/HandleNoteOff, AudioComponentInstance ctors,
+// OSStatus GetParameterInfo, reference-based ProcessBufferLists.
 #if __has_include("AUMusicDeviceBase.h")
 #include "AUMusicDeviceBase.h"
 #define AE_AU_SYNTH_BASE AUMusicDeviceBase
-#define AE_AU_SYNTH_NEW_API 0
+#define AE_AU_NEW_API 0
+#define AE_AU_RTSAFE
+#define AE_AU_PARAMINFO_RET void
 #else
 #include "MusicDeviceBase.h"
 #define AE_AU_SYNTH_BASE MusicDeviceBase
-#define AE_AU_SYNTH_NEW_API 1
+#define AE_AU_NEW_API 1
+#define AE_AU_RTSAFE AUSDK_RTSAFE
+#define AE_AU_PARAMINFO_RET OSStatus
+using namespace ausdk;
 #endif
 
 #include <cstring>
 #include <vector>
 
 namespace {
+
+#if AE_AU_NEW_API
+using AeAuElement = AudioUnitElement;
+#else
+using AeAuElement = AudioUnitElementInstance;
+#endif
 
 AudioUnitParameterUnit UnitFromString(const char* u) {
 	if (std::strcmp(u, "Hz") == 0) return kAudioUnitParameterUnit_Hertz;
@@ -4491,27 +4506,35 @@ AudioUnitParameterUnit UnitFromString(const char* u) {
 
 class AeAU final : public AUEffectBase {
 public:
+#if AE_AU_NEW_API
+	AeAU(AudioComponentInstance inInstance) : AUEffectBase(inInstance) {
+#else
 	AeAU(AudioComponentInstanceStorage inInstanceStorage)
 		: AUEffectBase(inInstanceStorage) {
+#endif
 		for (uint32_t i = 0; i < kNumParams; ++i)
 			mValues[i] = static_cast<float>(kParamDefaults[i]);
 	}
 
-	ComponentResult Initialize() override {
+	OSStatus Initialize() override {
 		return AUEffectBase::Initialize();
 	}
 
-	bool SupportsTail() override { return true; }
-	Float64 GetTailTime() override { return 0.0; }
+	bool SupportsTail() AE_AU_RTSAFE override { return true; }
+	Float64 GetTailTime() AE_AU_RTSAFE override { return 0.0; }
 
-	void GetParameterInfo(AudioUnitScope inScope,
-						  AudioUnitParameterID inParameterID,
-						  AudioUnitParameterInfo& outParameterInfo) override {
+	AE_AU_PARAMINFO_RET GetParameterInfo(AudioUnitScope inScope,
+										AudioUnitParameterID inParameterID,
+										AudioUnitParameterInfo& outParameterInfo) override {
 		if (inScope != kAudioUnitScope_Global || inParameterID < 1 ||
 			inParameterID > kNumParams) {
 			outParameterInfo.name[0] = '\0';
 			outParameterInfo.flags = 0;
+#if AE_AU_NEW_API
+			return kAudioUnitErr_InvalidParameter;
+#else
 			return;
+#endif
 		}
 		std::strncpy(outParameterInfo.name, kParamNames[inParameterID - 1],
 					 sizeof(outParameterInfo.name) - 1);
@@ -4525,35 +4548,62 @@ public:
 			static_cast<Float32>(kParamDefaults[inParameterID - 1]);
 		outParameterInfo.flags = kAudioUnitParameterFlag_IsWritable |
 								 kAudioUnitParameterFlag_IsReadable;
+#if AE_AU_NEW_API
+		return noErr;
+#endif
 	}
 
-	ComponentResult GetParameter(AudioUnitParameterID inParameterID,
-								 AudioUnitScope inScope,
-								 AudioUnitElementInstance inElement,
-								 Float32& outValue) override {
+	OSStatus GetParameter(AudioUnitParameterID inParameterID,
+						  AudioUnitScope inScope,
+						  AeAuElement inElement,
+						  Float32& outValue) AE_AU_RTSAFE override {
+		(void)inElement;
 		if (inParameterID < 1 || inParameterID > kNumParams)
 			return kAudioUnitErr_InvalidParameter;
 		outValue = mValues[inParameterID - 1];
 		return noErr;
 	}
 
-	ComponentResult SetParameter(AudioUnitParameterID inParameterID,
-								 AudioUnitScope inScope,
-								 AudioUnitElementInstance inElement,
-								 Float32 inValue,
-								 UInt32 inBufferOffsetInFrames) override {
+	OSStatus SetParameter(AudioUnitParameterID inParameterID,
+						  AudioUnitScope inScope,
+						  AeAuElement inElement,
+						  Float32 inValue,
+						  UInt32 inBufferOffsetInFrames) AE_AU_RTSAFE override {
+		(void)inElement;
 		if (inParameterID < 1 || inParameterID > kNumParams)
 			return kAudioUnitErr_InvalidParameter;
 		mValues[inParameterID - 1] = inValue;
 		return noErr;
 	}
 
-	ComponentResult ProcessBufferLists(AudioBufferList* inBufferList,
-									   AudioBufferList* outBufferList,
-									   UInt32 inNumFrames,
-									   UInt32 inStartIoCycle) override {
-		const float gain = kNumParams > 0 ? mValues[0] : 1.0f;
-		const UInt32 numOut = outBufferList ? outBufferList->mNumberBuffers : 0;
+	#if AE_AU_NEW_API
+		OSStatus ProcessBufferLists(AudioUnitRenderActionFlags& /*ioActionFlags*/,
+									const AudioBufferList& inBuffer,
+									AudioBufferList& outBuffer,
+									UInt32 inNumFrames) AE_AU_RTSAFE override {
+			const float gain = kNumParams > 0 ? mValues[0] : 1.0f;
+			const UInt32 numOut = outBuffer.mNumberBuffers;
+			for (UInt32 ch = 0; ch < numOut; ++ch) {
+				float* outCh = outBuffer.mBuffers[ch].mData
+					? static_cast<float*>(outBuffer.mBuffers[ch].mData)
+					: nullptr;
+				if (!outCh) continue;
+				const float* inCh =
+					(ch < inBuffer.mNumberBuffers && inBuffer.mBuffers[ch].mData)
+						? static_cast<const float*>(inBuffer.mBuffers[ch].mData)
+						: nullptr;
+				for (UInt32 i = 0; i < inNumFrames; ++i)
+					outCh[i] = inCh ? inCh[i] * gain : 0.0f;
+			}
+			return noErr;
+		}
+	#else
+		ComponentResult ProcessBufferLists(AudioBufferList* inBufferList,
+										   AudioBufferList* outBufferList,
+										   UInt32 inNumFrames,
+										   UInt32 inStartIoCycle) override {
+			const float gain = kNumParams > 0 ? mValues[0] : 1.0f;
+			const UInt32 numOut = outBufferList ? outBufferList->mNumberBuffers : 0;
 		for (UInt32 ch = 0; ch < numOut; ++ch) {
 			float* outCh = outBufferList->mBuffers[ch].mData
 				? static_cast<float*>(outBufferList->mBuffers[ch].mData)
@@ -4569,6 +4619,7 @@ public:
 		}
 		return noErr;
 	}
+#endif
 
 private:
 	float mValues[kNumParams > 0 ? kNumParams : 1];
@@ -4582,20 +4633,25 @@ private:
 // (same semantics as the CLAP/VST3 templates).
 class AeAUSynth final : public AE_AU_SYNTH_BASE {
 public:
+#if AE_AU_NEW_API
+	AeAUSynth(AudioComponentInstance inInstance)
+		: AE_AU_SYNTH_BASE(inInstance, 0, 1) {
+#else
 	AeAUSynth(AudioComponentInstanceStorage inInstanceStorage)
 		: AE_AU_SYNTH_BASE(inInstanceStorage) {
+#endif
 		for (uint32_t i = 0; i < kNumParams; ++i)
 			mValues[i] = static_cast<float>(kParamDefaults[i]);
 	}
 
-	ComponentResult Initialize() override {
+	OSStatus Initialize() override {
 		return AE_AU_SYNTH_BASE::Initialize();
 	}
 
-	bool SupportsTail() override { return true; }
-	Float64 GetTailTime() override { return 0.0; }
+	bool SupportsTail() AE_AU_RTSAFE override { return true; }
+	Float64 GetTailTime() AE_AU_RTSAFE override { return 0.0; }
 
-	#if AE_AU_SYNTH_NEW_API
+#if AE_AU_NEW_API
 		OSStatus HandleNoteOn(UInt8 /*inChannel*/, UInt8 inNoteNumber,
 							  UInt8 inVelocity, UInt32 /*inStartFrame*/) override {
 			mSynth.NoteOn(static_cast<int>(inNoteNumber),
@@ -4626,14 +4682,18 @@ public:
 		}
 	#endif
 
-	void GetParameterInfo(AudioUnitScope inScope,
-						  AudioUnitParameterID inParameterID,
-						  AudioUnitParameterInfo& outParameterInfo) override {
+	AE_AU_PARAMINFO_RET GetParameterInfo(AudioUnitScope inScope,
+										AudioUnitParameterID inParameterID,
+										AudioUnitParameterInfo& outParameterInfo) override {
 		if (inScope != kAudioUnitScope_Global || inParameterID < 1 ||
 			inParameterID > kNumParams) {
 			outParameterInfo.name[0] = '\0';
 			outParameterInfo.flags = 0;
+#if AE_AU_NEW_API
+			return kAudioUnitErr_InvalidParameter;
+#else
 			return;
+#endif
 		}
 		std::strncpy(outParameterInfo.name, kParamNames[inParameterID - 1],
 					 sizeof(outParameterInfo.name) - 1);
@@ -4647,29 +4707,64 @@ public:
 			static_cast<Float32>(kParamDefaults[inParameterID - 1]);
 		outParameterInfo.flags = kAudioUnitParameterFlag_IsWritable |
 								 kAudioUnitParameterFlag_IsReadable;
+#if AE_AU_NEW_API
+		return noErr;
+#endif
 	}
 
-	ComponentResult GetParameter(AudioUnitParameterID inParameterID,
-								 AudioUnitScope inScope,
-								 AudioUnitElementInstance inElement,
-								 Float32& outValue) override {
+	OSStatus GetParameter(AudioUnitParameterID inParameterID,
+						  AudioUnitScope inScope,
+						  AeAuElement inElement,
+						  Float32& outValue) AE_AU_RTSAFE override {
+		(void)inElement;
 		if (inParameterID < 1 || inParameterID > kNumParams)
 			return kAudioUnitErr_InvalidParameter;
 		outValue = mValues[inParameterID - 1];
 		return noErr;
 	}
 
-	ComponentResult SetParameter(AudioUnitParameterID inParameterID,
-								 AudioUnitScope inScope,
-								 AudioUnitElementInstance inElement,
-								 Float32 inValue,
-								 UInt32 inBufferOffsetInFrames) override {
+	OSStatus SetParameter(AudioUnitParameterID inParameterID,
+						  AudioUnitScope inScope,
+						  AeAuElement inElement,
+						  Float32 inValue,
+						  UInt32 inBufferOffsetInFrames) AE_AU_RTSAFE override {
+		(void)inElement;
 		if (inParameterID < 1 || inParameterID > kNumParams)
 			return kAudioUnitErr_InvalidParameter;
 		mValues[inParameterID - 1] = inValue;
 		return noErr;
 	}
 
+#if AE_AU_NEW_API
+	OSStatus ProcessBufferLists(AudioUnitRenderActionFlags& /*ioActionFlags*/,
+								const AudioBufferList& inBuffer,
+								AudioBufferList& outBuffer,
+								UInt32 inNumFrames) AE_AU_RTSAFE override {
+		const float gain = kNumParams > 0 ? mValues[0] : 1.0f;
+		const double sampleRate =
+			GetStreamFormat(kAudioUnitScope_Output, 0).mSampleRate;
+		std::vector<float> mono;
+		if (kIsSynth) {
+			mono.resize(inNumFrames);
+			for (UInt32 i = 0; i < inNumFrames; ++i)
+				mono[i] = mSynth.Next(sampleRate) * gain;
+		}
+		const UInt32 numOut = outBuffer.mNumberBuffers;
+		for (UInt32 ch = 0; ch < numOut; ++ch) {
+			float* outCh = outBuffer.mBuffers[ch].mData
+				? static_cast<float*>(outBuffer.mBuffers[ch].mData)
+				: nullptr;
+			if (!outCh) continue;
+			const float* inCh =
+				(ch < inBuffer.mNumberBuffers && inBuffer.mBuffers[ch].mData)
+					? static_cast<const float*>(inBuffer.mBuffers[ch].mData)
+					: nullptr;
+			for (UInt32 i = 0; i < inNumFrames; ++i)
+				outCh[i] = kIsSynth ? mono[i] : (inCh ? inCh[i] * gain : 0.0f);
+		}
+		return noErr;
+	}
+#else
 	ComponentResult ProcessBufferLists(AudioBufferList* inBufferList,
 									   AudioBufferList* outBufferList,
 									   UInt32 inNumFrames,
@@ -4699,6 +4794,7 @@ public:
 		}
 		return noErr;
 	}
+#endif
 
 private:
 	float mValues[kNumParams > 0 ? kNumParams : 1];
@@ -4756,20 +4852,10 @@ inline void AeAuEdSetValue(void* ctx, uint32_t i, double real) {
 // AU-backed parameters; if view creation fails the host shows its
 // generic editor instead.
 @interface AeAUView : AeEditorNSView {
-	AudioUnit _au;
 	AeAuViewCtx* _ctx;
 }
 - (instancetype)initWithAudioUnit:(AudioUnit)au;
 @end
-
-static void AeAUParamChanged(void* refcon, AudioUnitParameterID inParameterID,
-							 AudioUnitScope inScope,
-							 AudioUnitElementInstance inElement) {
-	(void)inParameterID;
-	(void)inScope;
-	(void)inElement;
-	[(AeAUView*)refcon setNeedsDisplay:YES];
-}
 
 @implementation AeAUView
 - (instancetype)initWithAudioUnit:(AudioUnit)au {
@@ -4790,12 +4876,8 @@ static void AeAUParamChanged(void* refcon, AudioUnitParameterID inParameterID,
 	self = [super initWithFrame:NSMakeRect(0, 0, st->width, st->height)
 						  state:st];
 	if (self) {
-		_au = au;
 		_ctx = ctx;
 		st->nsView = self; // borrowed: repaint requests only message it
-		if (au)
-			AudioUnitAddPropertyListener(au, kAudioUnitProperty_ParameterValue,
-										 AeAUParamChanged, (void*)self);
 	} else {
 		delete st;
 		delete ctx;
@@ -4803,9 +4885,6 @@ static void AeAUParamChanged(void* refcon, AudioUnitParameterID inParameterID,
 	return self;
 }
 - (void)dealloc {
-	if (_au)
-		AudioUnitRemovePropertyListener(_au, kAudioUnitProperty_ParameterValue,
-										AeAUParamChanged, (void*)self);
 	delete static_cast<AeEditorState*>(_state);
 	delete _ctx;
 	[super dealloc];
@@ -4817,9 +4896,15 @@ static void AeAUParamChanged(void* refcon, AudioUnitParameterID inParameterID,
 // Synths/MIDI inputs get the music-device class so hosts can send notes;
 // plain effects get AUEffectBase.
 extern "C" void* AeAUFactory(void* inComponentInstanceStorage) {
+#if AE_AU_NEW_API
+	auto* instance = (AudioComponentInstance)inComponentInstanceStorage;
+	if (kIsSynth || kMidiInput) return new AeAUSynth(instance);
+	return new AeAU(instance);
+#else
 	auto* storage = (AudioComponentInstanceStorage)inComponentInstanceStorage;
 	if (kIsSynth || kMidiInput) return new AeAUSynth(storage);
 	return new AeAU(storage);
+#endif
 }
 
 #endif // AE_FORMAT_AU
