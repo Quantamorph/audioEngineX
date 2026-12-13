@@ -73,6 +73,11 @@ String CMakeSkeleton(const ExportRequest& req) {
 	s += "project(" + d.name.Std() + " VERSION " +
 		 (d.version.Empty() ? std::string("1.0.0") : d.version.Std()) +
 		 " LANGUAGES CXX)\n\n";
+	s += "# The editor scaffold's macOS NSView glue is Objective-C++ (guarded\n";
+	s += "# by __OBJC__; AEPlugin also auto-detects @interface per source).\n";
+	s += "if(APPLE)\n";
+	s += "  enable_language(OBJCXX)\n";
+	s += "endif()\n\n";
 	s += "# Real ae_add_plugin (copied from the audioEngine SDK at export time).\n";
 	s += "# Set AE_VST3_SDK_DIR / AE_AAX_SDK_DIR / AE_AU_SDK_DIR to SDK checkouts\n";
 	s += "# to also build the .vst3 / .aaxplugin / .component (CMake presets do\n";
@@ -193,7 +198,10 @@ void CollectParamInfos(const AeuNode& n, std::vector<ParamInfo>& out) {
 			info.name = "Parameter " + std::to_string(out.size() + 1);
 		info.minValue = n.minValue;
 		info.maxValue = n.maxValue;
-		info.defaultNorm = n.defaultValue;
+		// defaultValue is normalized 0..1 by convention; clamp so a bad
+		// node can never emit an out-of-range default to hosts.
+		info.defaultNorm = n.defaultValue < 0.0f ? 0.0
+						   : (n.defaultValue > 1.0f ? 1.0 : n.defaultValue);
 		if (out.empty() && info.defaultNorm == 0.5) {
 			// Template unity-gain first parameter: real-world default 1.0.
 			const double span = info.maxValue - info.minValue;
@@ -205,6 +213,44 @@ void CollectParamInfos(const AeuNode& n, std::vector<ParamInfo>& out) {
 		out.push_back(std::move(info));
 	}
 	for (const AeuNode& ch : n.children) CollectParamInfos(ch, out);
+}
+
+// Sliced-image layout collected from the design tree (absolute rects,
+// pre-order). kind: 0=static, 1=knob, 2=slider, 3=button. param is the
+// CollectParamInfos index for knob/slider nodes, else -1.
+struct UiImageInfo {
+	std::string path;
+	float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+	float pivotX = 0.0f, pivotY = 0.0f;
+	int32_t param = -1;
+	int32_t kind = 0;
+};
+
+void CollectUiImages(const AeuNode& n, float parentX, float parentY,
+					 std::vector<UiImageInfo>& out, int32_t& nextParam) {
+	const float absX = parentX + n.x;
+	const float absY = parentY + n.y;
+	int32_t myParam = -1;
+	if (n.kind == AeuNodeKind::Knob || n.kind == AeuNodeKind::Slider)
+		myParam = nextParam++;
+	if (!n.imagePath.Empty()) {
+		UiImageInfo info;
+		info.path = n.imagePath.Std();
+		info.x = absX;
+		info.y = absY;
+		info.w = n.w;
+		info.h = n.h;
+		info.pivotX = n.pivotX >= 0.0f ? n.pivotX : n.w * 0.5f;
+		info.pivotY = n.pivotY >= 0.0f ? n.pivotY : n.h * 0.5f;
+		info.param = myParam;
+		info.kind = n.kind == AeuNodeKind::Knob	 ? 1
+					: n.kind == AeuNodeKind::Slider ? 2
+					: n.kind == AeuNodeKind::Button ? 3
+													: 0;
+		out.push_back(std::move(info));
+	}
+	for (const AeuNode& ch : n.children)
+		CollectUiImages(ch, absX, absY, out, nextParam);
 }
 
 // CLAP feature list for the descriptor: Plugin Setup tokens (trimmed,
@@ -518,6 +564,334 @@ bool CopyDirectoryRecursive(const Path& from, const Path& to) {
 	return !ec;
 }
 
+// True when two paths denote the same location (canonical, case-insensitive
+// so a UI Generation folder already inside the bundle is not copied onto
+// itself).
+bool SamePath(const Path& a, const Path& b) {
+	std::error_code ec;
+	auto canon = [&ec](const Path& p) {
+		std::string s = std::filesystem::weakly_canonical(
+							std::filesystem::path(p.ToString().Std()), ec)
+							.string();
+		for (char& c : s)
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		return s;
+	};
+	const std::string ca = canon(a);
+	if (ec) return false;
+	const std::string cb = canon(b);
+	return !ec && ca == cb;
+}
+
+// Sorted file names (not full paths) of the regular files directly inside dir.
+std::vector<std::string> SortedEntryNames(const std::filesystem::path& dir) {
+	std::vector<std::string> names;
+	std::error_code ec;
+	for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+		if (ec) break;
+		names.push_back(e.path().filename().string());
+	}
+	std::sort(names.begin(), names.end());
+	return names;
+}
+
+// Inventory of the copied UI Generation library for AGENTS.md: one relative
+// path per line. PNG-sequence folders collapse to a single line with their
+// frame-file count (sequence.json carries the authoritative fps/frames).
+std::vector<std::string> ScanUiAssets(const Path& root) {
+	std::vector<std::string> lines;
+	std::error_code ec;
+	const std::filesystem::path base(root.ToString().Std());
+	if (!std::filesystem::is_directory(base, ec)) return lines;
+	for (const std::string& name : SortedEntryNames(base)) {
+		const std::filesystem::path entry = base / name;
+		if (std::filesystem::is_regular_file(entry, ec)) {
+			lines.push_back(name);
+		} else if (std::filesystem::is_directory(entry, ec)) {
+			if (name == "Custom Ui Elements") {
+				for (const std::string& sub : SortedEntryNames(entry)) {
+					const std::filesystem::path subPath = entry / sub;
+					if (std::filesystem::is_directory(subPath, ec)) {
+						int frames = 0;
+						for (const auto& f :
+							 std::filesystem::directory_iterator(subPath, ec)) {
+							if (!ec && f.is_regular_file(ec)) ++frames;
+						}
+						lines.push_back(name + "/" + sub + "/ (PNG sequence, " +
+										std::to_string(frames) +
+										" frame file(s); see sequence.json)");
+					} else if (std::filesystem::is_regular_file(subPath, ec)) {
+						lines.push_back(name + "/" + sub);
+					}
+				}
+			} else {
+				for (const std::string& sub : SortedEntryNames(entry)) {
+					if (std::filesystem::is_regular_file(entry / sub, ec))
+						lines.push_back(name + "/" + sub);
+				}
+			}
+		}
+	}
+	return lines;
+}
+
+// AGENTS.md / copilot-instructions.md content: tells an AI assistant opened
+// on this folder (VS Code, Visual Studio 2026, Xcode) where everything is,
+// above all the UI asset library, so it can look at the generated plugin
+// UIs, backgrounds, elements and custom (incl. SVG) elements on request.
+String AiInstructionsMd(const ExportRequest& req,
+						const std::vector<std::string>& assetLines) {
+	const plugin::PluginDescription& d = req.project.description;
+	const std::string name = d.name.Std();
+	std::string s;
+	s += "# " + name + " - audioEngine plugin project\n\n";
+	s += "You are working in an audioEngine plugin project exported by the\n";
+	s += "audioEngine Designer. `" + name + ".aeproj` is the single source of\n";
+	s += "truth (plugin identity, formats, parameters and the generated\n";
+	s += "interface tree). `source/PluginEntry.cpp` is the generated plugin\n";
+	s += "source template (CLAP/VST3/AAX/AU/Standalone entry points); build\n";
+	s += "instructions and CMake presets are in `README-BUILD.md` and\n";
+	s += "`CMakePresets.json`.\n\n";
+	s += "## Code layout (`source/PluginEntry.cpp`)\n\n";
+	s += "The generated entry point is organized in sections, in order:\n\n";
+	s += "- **Identity + parameters** (top): plugin name/ID/version constants\n";
+	s += "  and the parameter tables (`kParamNames/Mins/Maxs/Defaults/Steps/\n";
+	s += "  Units/DefaultNorm`). These are generated from Plugin Setup +\n";
+	s += "  the `.aeproj` design - change parameters in the Designer and\n";
+	s += "  re-export instead of editing the tables by hand (re-export\n";
+	s += "  overwrites this file; keep your DSP/editor edits in the marked\n";
+	s += "  replaceable bodies described below).\n";
+	s += "- **Template DSP** (`TemplateSynth` + the `process()` bodies):\n";
+	s += "  placeholder only - first parameter = linear gain, synths render\n";
+	s += "  a sine voice. Replace with real DSP. Keep `process()`\n";
+	s += "  real-time safe: no allocation, locks, file or console I/O.\n";
+	s += "  This bundle is standalone (no audioEngine SDK linked): copy\n";
+	s += "  needed DSP code in, or link the SDK libraries explicitly.\n";
+	s += "  In the SDK, `ae::dsp::Biquad` provides Lowpass/Highpass/\n";
+	s += "  Bandpass/Notch/Allpass/Peaking/LowShelf/HighShelf (RBJ) plus\n";
+	s += "  `MagnitudeResponse(freqHz)` for drawing summed EQ curves.\n";
+	s += "- **Editor scaffold** (`PaintAeEditor`, `AeEditorCanvas`,\n";
+	s += "  `AeEditorState`): see the Editor section below.\n";
+	s += "- **CLAP entry** (`AE_FORMAT_CLAP`): descriptor, audio/note ports,\n";
+	s += "  params (get/flush), state save/load, `clap.gui` editor.\n";
+	s += "- **VST3 entry** (`AE_FORMAT_VST3`): single-component effect with\n";
+	s += "  RangeParameters, note events, state, and the `IPlugView` editor.\n";
+	s += "- **AAX / AU / Standalone entries**: native AAX effect, AUv2\n";
+	s += "  factory, and a console WAV-render app (smoke-test DSP with no DAW).\n\n";
+	s += "## Editor (GUI)\n\n";
+	s += "`PaintAeEditor()` is the one function to replace for a custom\n";
+	s += "interface. It records drawing commands into `AeEditorCanvas`\n";
+	s += "(`FillRect`, `FillCircle`, `DrawLine`, `FillPath`, `StrokePath`,\n";
+	s += "`DrawText`) - the same display-list shape as the SDK's\n";
+	s += "`ae::gfx::Canvas` (including `Path` polygons/polylines for EQ\n";
+	s += "curves and analyzer traces). The scaffold draws a dark panel,\n";
+	s += "the plugin title, and one draggable knob per parameter; knob\n";
+	s += "hit-rects are recorded in `AeKnobHit` for mouse handling.\n\n";
+	s += "- **Spectrum analyzer + meters (included)**: the bottom strip\n";
+	s += "  shows a live spectrum (48 log bands, 20 Hz..20 kHz) and the\n";
+	s += "  right strip shows L/R peak+RMS meters. Audio thread feeds a\n";
+	s += "  lock-free ring buffer (`AeFeedAnalysis`); the Hann FFT and\n";
+	s += "  meter ballistics run on the GUI thread in `Process()` - never\n";
+	s += "  in `process()`. Draw your EQ response curve over the spectrum\n";
+	s += "  via the `overlay` callback in `AeEditorParams` (geometry:\n";
+	s += "  `AeSpectrumRect`). LUFS/true-peak metering is not included.\n";
+	s += "- **Windows**: real embedded window (HWND child, GDI replay,\n";
+	s += "  double-buffered). CLAP hosts use `clap.gui` (win32 API); VST3\n";
+	s += "  hosts use `IPlugView` (`createView(\"editor\")`) plus\n";
+	s += "  `IParameterFinder`. Drag vertically (150 px = full range) or\n";
+	s += "  mouse-wheel over a knob to edit. Fixed size 640x360 physical\n";
+	s += "  pixels; `set_scale` is stored in `AeEditorState::scale` for\n";
+	s += "  DPI-aware text/stroke sizing.\n";
+	s += "- **Parameter changes from the GUI**: CLAP - the editor writes\n";
+	s += "  the value, marks it changed, calls `request_flush`, and\n";
+	s += "  `ParamsFlush` emits `CLAP_EVENT_PARAM_VALUE` (live) events.\n";
+	s += "  VST3 - `beginEdit` on press, `performEdit` on move (plus\n";
+	s += "  `setNormalized` so audio sees it immediately), `endEdit` on\n";
+	s += "  release. Keep this flow when customizing controls.\n";
+	s += "- **macOS**: real embedded editor (NSView subview, CoreGraphics\n";
+	s += "  replay; the source is compiled as Objective-C++ - AEPlugin\n";
+	s += "  auto-detects `@interface` in the sources). CLAP hosts use the\n";
+	s += "  `cocoa` window API; VST3 hosts pass an NSView parent. Canvas\n";
+	s += "  coordinates are top-left/y-down; the CG replay flips Y.\n";
+	s += "- **Linux**: real embedded editor (X11 child window + Cairo\n";
+	s += "  replay, dedicated event thread). Needs X11 + Cairo dev\n";
+	s += "  libraries (`libx11-dev libcairo2-dev` on Debian/Ubuntu);\n";
+	s += "  without them the editor falls back to a stub (hosts show\n";
+	s += "  generic sliders, audio unaffected). CLAP hosts use the `x11`\n";
+	s += "  window API; VST3 hosts pass an X11 embed window ID.\n";
+	s += "- **Headless screenshot (CI)**: run the standalone app with\n";
+	s += "  `AE_EDITOR_SCREENSHOT=<path.png>` to render the editor\n";
+	s += "  offscreen (no window/X server needed) - used by GitHub\n";
+	s += "  Actions to verify the editor on Windows/macOS/Linux.\n";
+	s += "- **Skia path (SDK builds)**: when building against the\n";
+	s += "  audioEngine SDK with Skia (`AE_GFX_HAS_SKIA`), replay the same\n";
+	s += "  display list with `ae::gfx::ReplayToSkia` onto an Skia surface\n";
+	s += "  (CPU raster or GPU) for anti-aliased curves/text, then blit.\n";
+	s += "  The standalone bundle intentionally has no Skia dependency so\n";
+	s += "  it builds anywhere with only the CLAP/VST3 headers.\n";
+	s += "- **AAX/AU**: not covered by the scaffold (AAX GUI pages and AU\n";
+	s += "  Cocoa views are separate systems); the audio/parameter code is\n";
+	s += "  shared, so only the view layer remains to be added.\n\n";
+	s += "## UI asset library (`UI Generation/`)\n\n";
+	s += "The Designer keeps the visual assets for this plugin in\n";
+	s += "`UI Generation/` next to this file:\n\n";
+	s += "- `UI Generation/<Project>DesigneUi/` - generated plugin UI\n";
+	s += "  variations (the MASTER PLUGIN UI gallery), files named\n";
+	s += "  `<Project>-<id>.png` / `.jpg`.\n";
+	s += "- `UI Generation/Ui Backgrounds/` - backgrounds extracted from a\n";
+	s += "  generated UI, files named `<Project>-bg-<n>.png` / `.jpg`.\n";
+	s += "- `UI Generation/Ui Elements/` - UI elements extracted onto\n";
+	s += "  transparency, files named `<Project>-el-<n>.png` / `.jpg`.\n";
+	s += "- `UI Generation/Custom Ui Elements/` - user-uploaded custom\n";
+	s += "  elements: single images (`.png`, `.jpg`, `.jpeg`, `.webp`),\n";
+	s += "  SVG vector files (`.svg`), and PNG sequence folders (one\n";
+	s += "  folder per animated element, with a `sequence.json` manifest\n";
+	s += "  holding `name`, `fps`, `frames`, `width`, `height`).\n";
+	s += "- `UI Generation/assets-index.json` - machine-readable index of\n";
+	s += "  the whole library (kind, relative path, width/height, and\n";
+	s += "  fps/frames for sequences), maintained by the Designer. Read\n";
+	s += "  this first for an inventory with dimensions.\n\n";
+	s += "When the user asks about the design, backgrounds, generated\n";
+	s += "plugin UIs or custom elements, look in `UI Generation/` first.\n";
+	s += "PNG/JPG/WebP files are binary images: open/view the image file\n";
+	s += "to see it. `.svg` files are text (XML vector graphics): read\n";
+	s += "them directly. Do not guess an asset's contents from its file\n";
+	s += "name alone when you can view the file itself.\n\n";
+	s += "Current inventory at export time:\n\n";
+	if (assetLines.empty()) {
+		s += "(no asset files found - the library is populated in the\n";
+		s += "Designer Assets page and copied here on export)\n";
+	} else {
+		for (const std::string& line : assetLines) s += "- `" + line + "`\n";
+	}
+	s += "\nNew assets are created in the Designer (Assets page); files\n";
+	s += "dropped into `UI Generation/Custom Ui Elements/` are picked up\n";
+	s += "by the Designer on next load. Formats selected in Plugin Setup: " +
+		 FormatTokens(d).Std() + ".\n\n";
+	s += "## Plugin Setup settings (you may edit these)\n\n";
+	s += "Plugin identity, formats and build settings live in the\n";
+	s += "`<Project>.aeproj` file in this folder, sections `description`\n";
+	s += "and `build` - the same values the Designer Plugin Setup page\n";
+	s += "shows. You can read and change them here; the Designer watches\n";
+	s += "the file and reloads the Plugin Setup page live when it\n";
+	s += "changes. Do NOT edit the `design`/`aeu` sections (the visual\n";
+	s += "layout) by hand.\n\n";
+	s += "`description` fields:\n";
+	s += "- `name`, `vendor` (required), `version` (semver X.Y.Z)\n";
+	s += "- `bundleId` (required, reverse-DNS e.g. com.vendor.plugin)\n";
+	s += "- `uniqueId`, `manufacturerCode`, `auSubtype` (exactly 4\n";
+	s += "  printable chars)\n";
+	s += "- `formats`: space-separated tokens from\n";
+	s += "  `vst3 au aax clap standalone` (at least one required)\n";
+	s += "- `numInputs`/`numOutputs` (audio channels, outputs >= 1),\n";
+	s += "  `channelLayout` (Mono/Stereo/2.1/5.0/5.1/7.1/7.1.4; its\n";
+	s += "  channel count must match `numOutputs`)\n";
+	s += "- `isSynth`, `midiInput`, `midiOutput`, `midiInputs`,\n";
+	s += "  `midiOutputs`, `latencySamples`, `tailSamples`,\n";
+	s += "  `supportsPresets`\n";
+	s += "- `copyright`, `website` (must contain '.'), `email` (must\n";
+	s += "  contain '@'), `pluginDescription`, `lv2Uri` (http://,\n";
+	s += "  https:// or urn:)\n";
+	s += "- `auMainType` (kAudioUnitType_Effect/_Instrument/_Generator;\n";
+	s += "  synth + Effect is invalid), `auExportPrefix`, `teamId`\n";
+	s += "- `aaxManufacturerId`, `aaxProductId` (non-zero if AAX on)\n";
+	s += "- `vst3Category` (comma list; Fx XOR Instrument),\n";
+	s += "  `aaxCategory`, `clapFeatures` (comma list)\n";
+	s += "- `minMacOs`, `minWindows`\n\n";
+	s += "`build` fields:\n";
+	s += "- `projectFolder` (this folder), `activeIde`\n";
+	s += "  (vscode/visualstudio/xcode), `buildType` (Release/Debug)\n";
+	s += "- `vst3SdkDir`, `aaxSdkDir`, `clapSdkDir`, `auSdkDir` (SDK\n";
+	s += "  roots; empty = auto-detect/env fallback at configure time)\n\n";
+	s += "Rules: keep valid JSON. After changing formats or SDK dirs,\n";
+	s += "tell the user to re-export (Launch IDE in Designer) and\n";
+	s += "reconfigure CMake (Delete Cache) so presets pick the values\n";
+	s += "up. The Designer validates on load and shows problems on the\n";
+	s += "Plugin Setup page.\n\n";
+	s += "## Slicing a generated UI into controls (do this yourself)\n\n";
+	s += "When the user provides generated artwork - the full UI\n";
+	s += "(`<Project>DesigneUi/<Project>-<id>.png`), the extracted background\n";
+	s += "(`Ui Backgrounds/<Project>-bg-<n>.png`) and the elements layer on\n";
+	s += "transparency (`Ui Elements/<Project>-el-<n>.png`) - turn it into a\n";
+	s += "working plugin UI like this:\n\n";
+	s += "0. **Check the existing design first**: `<Project>.aeproj` may\n";
+	s += "   already contain nodes for this UI (from a previous import)\n";
+	s += "   with intended names, boxes, parameter ranges and pivots -\n";
+	s += "   reuse them instead of inventing new ones. Pivot conventions:\n";
+	s += "   knob = cap center, fader/slider = thumb center.\n";
+	s += "1. **View all three images** (open the files; do not guess from\n";
+	s += "   names). Understand each control's function: knobs rotate around\n";
+	s += "   a pivot, faders slide, buttons toggle, meters/displays are\n";
+	s += "   static decoration. Some controls may be baked into the\n";
+	s += "   background (alpha 0 in the elements layer) - those need no\n";
+	s += "   slice; verify against the background image.\n";
+	s += "2. **Detect element boxes**: run the slicer in analyze mode:\n";
+	s += "   `ae_ui_slice analyze \"UI Generation/Ui Elements/<Project>-el-<n>.png\" 0 16`\n";
+	s += "   Args are `[mergeDist] [alphaThresh]` (defaults 16/16); use\n";
+	s += "   mergeDist 0 for exact components - the default merges\n";
+	s += "   neighbours (LED+button, meter+value bar). It prints candidate\n";
+	s += "   boxes as JSON and writes an annotated overlay\n";
+	s += "   `<elements>_analyze.png` (numbered boxes) next to the input -\n";
+	s += "   view it to map numbers to controls. Tool location:\n";
+	s += "   `tools/ae_ui_slice` in this project folder (copied at\n";
+	s += "   export; `.exe` on Windows); otherwise next to the Designer\n";
+	s += "   app (same `bin/` as `ae_designer_app` - search the\n";
+	s += "   audioEngine repo recursively for `ae_ui_slice*`). The\n";
+	s += "   Designer's Review\n";
+	s += "   Slices -> Re-slice button also runs it. If unavailable,\n";
+	s += "   estimate boxes from viewing the image.\n";
+	s += "3. **Write the manifest** next to the elements image,\n";
+	s += "   `UI Generation/Ui Elements/<Project>-el-<n>.manifest.json`:\n\n";
+	s += "   ```json\n";
+	s += "   { \"source\": \"<Project>-el-<n>.png\", \"imageSize\": [1072, 624],\n";
+	s += "     \"padding\": 6, \"snapMargin\": 24, \"alphaThreshold\": 16,\n";
+	s += "     \"controls\": [\n";
+	s += "       { \"name\": \"rotation_dial\", \"type\": \"knob\",\n";
+	s += "         \"box\": [x, y, w, h], \"pivot\": [x, y],\n";
+	s += "         \"min\": 0, \"max\": 360, \"default\": 0, \"unit\": \"deg\" } ] }\n";
+	s += "   ```\n\n";
+	s += "   `box`/`pivot` are absolute pixels in the elements image.\n";
+	s += "   `type` is free-form (`knob`, `fader`, `button`, `meter`, `led`,\n";
+	s += "   `display`, `decoration`, ...); knob/fader/button become plugin\n";
+	s += "   parameters. Give every control a semantic name.\n";
+	s += "   **Field ownership**: the slicer consumes `padding` (6),\n";
+	s += "   `snapMargin` (24), `alphaThreshold` (16) and per-control\n";
+	s += "   `box`/`pivot`/`snapMargin`/`padding`/`snap`. The Designer\n";
+	s += "   import consumes `min`/`max`/`default`/`unit`/`step` -\n";
+	s += "   `default` is a REAL-WORLD value inside [min, max] (e.g. 35\n";
+	s += "   on a 0..100 fader), not normalized.\n";
+	s += "   **Snap behaviour**: slicing snaps each box to the alpha bbox\n";
+	s += "   inside box+snapMargin, silently including neighbours. The\n";
+	s += "   tool warns on stderr when a snap region contains multiple\n";
+	s += "   components - heed it. Touching elements (knob+display,\n";
+	s += "   thumb+track) need `\"snapMargin\": 0` with tight boxes, or\n";
+	s += "   `\"snap\": false` for an exact crop. **Knob boxes must contain\n";
+	s += "   ONLY the rotating cap** - exclude housing/tick ring/displays\n";
+	s += "   or they swing when rotating; set `pivot` to the cap's visual\n";
+	s += "   center. Faders/sliders are drawn static (handle baked), so\n";
+	s += "   their boxes may include track + handle.\n";
+	s += "4. **Slice**: `ae_ui_slice slice <elements.png> <manifest.json>\n";
+	s += "   \"UI Generation/Custom Ui Elements\"` - writes one PNG per\n";
+	s += "   control plus `slice-report.json` (final boxes, pivots, and\n";
+	s += "   per-slice `alphaCoverage`). The Designer Assets page picks\n";
+	s += "   the new files up automatically.\n";
+	s += "5. **Verify**: transparent PNG areas render dark in viewers -\n";
+	s += "   indistinguishable from opaque black. Check `alphaCoverage`\n";
+	s += "   in the report and/or sample raw alpha (e.g. PowerShell +\n";
+	s += "   GDI+) before concluding a slice is wrong.\n";
+	s += "6. **Hand back to the Designer**: tell the user to open\n";
+	s += "   Assets -> Review Slices... (boxes/pivots can be dragged,\n";
+	s += "   Re-slice re-runs the tool), then Import to Design (which\n";
+	s += "   auto-saves the project), and Launch VS Code / Visual Studio\n";
+	s += "   to re-export and\n";
+	s += "   build. The background is added to the design automatically\n";
+	s += "   from `Ui Backgrounds/` on import.\n\n";
+	s += "Never hand-edit the generated parameter/image tables in\n";
+	s += "`source/PluginEntry.cpp` for sliced layouts: the Designer design\n";
+	s += "is the source of truth and re-export regenerates the tables.\n";
+	return String(s);
+}
+
 // Written when the real AEPlugin.cmake could not be located at export time:
 // fails the bundle configure loudly instead of silently doing nothing.
 String AePluginCMakePlaceholder() {
@@ -554,8 +928,14 @@ String CMakePresetsJson(const String& buildType, const String& vst3SdkDir,
 		sdkEntries.push_back(e);
 	if (auto e = sdkEntry(vst3SdkDir, "AE_VST3_SDK_DIR"); !e.empty())
 		sdkEntries.push_back(e);
+	else
+		// Fall back to the AE_VST3_SDK_DIR environment variable so a
+		// machine-level SDK setup works without per-project settings.
+		sdkEntries.push_back("\"AE_VST3_SDK_DIR\": \"$env{AE_VST3_SDK_DIR}\"");
 	if (auto e = sdkEntry(aaxSdkDir, "AE_AAX_SDK_DIR"); !e.empty())
 		sdkEntries.push_back(e);
+	else
+		sdkEntries.push_back("\"AE_AAX_SDK_DIR\": \"$env{AE_AAX_SDK_DIR}\"");
 	if (auto e = sdkEntry(auSdkDir, "AE_AU_SDK_DIR"); !e.empty())
 		sdkEntries.push_back(e);
 	std::string sdkOnly;
@@ -695,11 +1075,49 @@ String ReadmeBuildMd(const ExportRequest& req) {
 	s += "  additionally requires PACE Eden signing with an Avid-issued\n";
 	s += "  certificate - see the AAX SDK documentation (PACE Eden signing\n";
 	s += "  is not automated here).\n\n";
+	s += "## AI assistants\n\n";
+	s += "This folder is meant to be opened in VS Code, Visual Studio 2026\n";
+	s += "or Xcode with their AI assistants (Copilot/agents). `AGENTS.md`\n";
+	s += "(and `.github/copilot-instructions.md` for Copilot) describe the\n";
+	s += "project and the UI asset library in `UI Generation/` (generated\n";
+	s += "plugin UIs, extracted backgrounds/elements, custom elements\n";
+	s += "incl. SVG), so the assistant can look at the assets when you ask\n";
+	s += "about the design.\n\n";
 	s += "## Source template\n\n";
-	s += "`source/PluginEntry.cpp` contains working CLAP, VST3 and AAX entry points\n";
+	s += "`source/PluginEntry.cpp` contains working CLAP, VST3, AAX and AU entry points\n";
 	s += "with the descriptor, audio ports and parameters from this export.\n";
 	s += "The DSP is a template (first parameter = linear gain): replace the\n";
-	s += "process() bodies with your DSP, and add a graphical editor when ready.\n";
+	s += "process() bodies with your DSP.\n\n";
+	s += "## Editor (GUI)\n\n";
+	s += "A minimal editor scaffold is included and works out of the box on\n";
+	s += "Windows, macOS and Linux: `PaintAeEditor()` draws one knob per\n";
+	s += "parameter into a display list (rects, circles, lines, paths, text,\n";
+	s += "images) that is replayed natively (GDI+ / CoreGraphics / Cairo)\n";
+	s += "into a host-provided child window. It is wired as a\n";
+	s += "CLAP `clap.gui` extension and a VST3 `IPlugView` (with\n";
+	s += "`IParameterFinder` for AI-knob support); dragging a knob\n";
+	s += "vertically or using the mouse wheel edits the parameter (CLAP:\n";
+	s += "`request_flush` + param-value events from `ParamsFlush`; VST3:\n";
+	s += "`beginEdit`/`performEdit`/`endEdit`). The window is a fixed\n";
+	s += "640x360 (physical pixels on Windows; `set_scale` is stored for\n";
+	s += "DPI-aware drawing). macOS uses an NSView subview (Objective-C++,\n";
+	s += "auto-detected by AEPlugin); Linux uses an X11 child window and\n";
+	s += "needs `libx11-dev` + `libcairo2-dev` - without them the editor\n";
+	s += "falls back to a stub and hosts show generic sliders (audio\n";
+	s += "still works). Headless check on any platform: run the standalone\n";
+	s += "app with `AE_EDITOR_SCREENSHOT=<path.png>`.\n";
+	s += "AAX/AU use their hosts' own GUI systems and are not covered by\n";
+	s += "the scaffold. The scaffold also includes a live spectrum\n";
+	s += "analyzer (bottom strip, 48 log bands) and L/R peak+RMS meters\n";
+	s += "(right strip), fed from the audio thread via a lock-free ring\n";
+	s += "buffer with the FFT running on the GUI thread. To build a real\n";
+	s += "interface, replace the body of\n";
+	s += "`PaintAeEditor()` with custom drawing: EQ/response curves are\n";
+	s += "`FillPath`/`StrokePath` over sampled points, meters are rects,\n";
+	s += "and so on. When building against the full audioEngine SDK with\n";
+	s += "Skia available, the same drawing code can target\n";
+	s += "`ae::gfx::Canvas` + `ReplayToSkia` (GPU/CPU Skia surface) instead\n";
+	s += "of the native replay. See `AGENTS.md` for details.\n";
 	return String(s);
 }
 
@@ -760,6 +1178,32 @@ String PluginEntrySource(const ExportRequest& req) {
 	for (const std::string& f : ClapFeatures(d))
 		featuresInit += "\t\"" + EscapeCppString(f) + "\",\n";
 
+	// Sliced-image layout (manifest import): absolute rects + pivots.
+	std::vector<UiImageInfo> uiImages;
+	{
+		int32_t nextParam = 0;
+		CollectUiImages(req.aeu.root, 0.0f, 0.0f, uiImages, nextParam);
+	}
+	std::string uiImagesInit;
+	for (size_t i = 0; i < uiImages.size(); ++i) {
+		const UiImageInfo& im = uiImages[i];
+		if (i > 0) uiImagesInit += ", ";
+		uiImagesInit += "{\"";
+		uiImagesInit += EscapeCppString(im.path);
+		uiImagesInit += "\", ";
+		uiImagesInit += fmtD(im.x) + ", " + fmtD(im.y) + ", " + fmtD(im.w) +
+						", " + fmtD(im.h) + ", " + fmtD(im.pivotX) + ", " +
+						fmtD(im.pivotY) + ", " + std::to_string(im.param) +
+						", " + std::to_string(im.kind) + "}";
+	}
+	// MSVC rejects zero-size arrays: emit one dummy element when the
+	// design has no sliced images (kNumUiImages stays 0, never drawn).
+	if (uiImagesInit.empty()) uiImagesInit = "{\"\" , 0, 0, 0, 0, 0, 0, -1, 0}";
+	const std::string designWInit =
+		uiImages.empty() ? "0" : std::to_string(static_cast<int>(req.aeu.root.w + 0.5f));
+	const std::string designHInit =
+		uiImages.empty() ? "0" : std::to_string(static_cast<int>(req.aeu.root.h + 0.5f));
+
 	const std::array<u32, 4> uid = MakeVst3Uid(d);
 	char uidBuf[128];
 	std::snprintf(uidBuf, sizeof(uidBuf), "0x%08Xu, 0x%08Xu, 0x%08Xu, 0x%08Xu",
@@ -785,12 +1229,21 @@ String PluginEntrySource(const ExportRequest& req) {
 // Generated by the audioEngine Designer export. The descriptor, audio
 // ports and parameters below come from Plugin Setup and the UI design.
 // This is a starting template: replace the template DSP (first parameter
-// = linear gain) in the process() functions with your own DSP, and add a
-// graphical editor when you are ready (see README-BUILD.md).
+// = linear gain) in the process() functions with your own DSP. A minimal
+// editor scaffold is included (PaintAeEditor + CLAP gui / VST3 view on
+// Windows): replace its body with custom drawing for a real interface
+// (see README-BUILD.md and AGENTS.md).
 
 #include <cstdint>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <vector>
+#if defined(AE_FORMAT_CLAP) || defined(AE_FORMAT_VST3) || defined(AE_FORMAT_STANDALONE)
+#include <atomic>
+#include <complex>
+#include <memory>
+#endif
 
 namespace {
 
@@ -818,6 +1271,23 @@ constexpr double kParamMaxs[] = { @@PARAM_MAXS@@ };
 constexpr double kParamSteps[] = { @@PARAM_STEPS@@ };
 constexpr const char* kParamUnits[] = { @@PARAM_UNITS@@ };
 constexpr uint32_t kNumParams = @@NUM_PARAMS@@u;
+
+// Sliced-image layout from the UI design (ae_ui_slice manifest import):
+// PaintAeEditor draws these images at their design positions when the
+// table is non-empty (knobs rotate around their pivots); otherwise it
+// falls back to the vector scaffold. kind: 0=static, 1=knob, 2=slider,
+// 3=button. Paths are relative to the bundle/project root.
+struct AeUiImageDef {
+	const char* path;
+	float x, y, w, h;
+	float pivotX, pivotY;
+	int32_t param;
+	uint8_t kind;
+};
+constexpr AeUiImageDef kUiImages[] = { @@UI_IMAGES@@ };
+constexpr uint32_t kNumUiImages = @@NUM_UI_IMAGES@@u;
+constexpr int kDesignW = @@DESIGN_W@@;
+constexpr int kDesignH = @@DESIGN_H@@;
 constexpr bool kIsSynth = @@IS_SYNTH@@;
 constexpr bool kMidiInput = @@MIDI_INPUT@@;
 
@@ -846,6 +1316,1764 @@ struct TemplateSynth {
 
 } // namespace
 
+#if defined(AE_FORMAT_CLAP) || defined(AE_FORMAT_VST3) || defined(AE_FORMAT_STANDALONE)
+// ---------------------------------------------------------------------------
+// Minimal plugin editor (scaffold)
+// ---------------------------------------------------------------------------
+// PaintAeEditor() records a display list (rects, circles, lines, paths,
+// text, images) - the same shape as the audioEngine ae::gfx::Canvas,
+// kept self-contained here so this bundle builds without the SDK. The
+// list is replayed per platform into a host-provided child window
+// (CLAP clap.gui + VST3 IPlugView share it): GDI+ on Windows (HWND),
+// CoreGraphics on macOS (NSView, Objective-C++), Cairo on Linux (X11
+// child window + event thread; needs AE_EDITOR_HAS_X11 from the build
+// system - without X11/Cairo dev libraries the editor falls back to a
+// stub and audio still builds). Replace the PaintAeEditor() body with
+// custom drawing for a real interface: EQ curves are FillPath/
+// StrokePath over sampled points, knobs are circles + indicator lines,
+// and so on. Dragging a knob vertically (or mouse wheel over it) edits
+// its parameter through the callbacks below. When building against the
+// full audioEngine SDK with Skia available, the same drawing code can
+// target ae::gfx::Canvas and ReplayToSkia instead of the native replay
+// used here. Headless screenshot (CI): run the standalone app with
+// AE_EDITOR_SCREENSHOT=<path.png> to render the editor offscreen.
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef DrawText
+#undef CreateWindow
+#include <objbase.h> // COM types GDI+ headers need (WIN32_LEAN_AND_MEAN above)
+#include <gdiplus.h>
+#pragma comment(lib, "gdiplus.lib")
+#elif defined(__APPLE__) && defined(__OBJC__)
+#import <Cocoa/Cocoa.h>
+#import <ImageIO/ImageIO.h>
+#define AE_EDITOR_MACOS 1
+#elif defined(__linux__) && defined(AE_EDITOR_HAS_X11)
+#include <X11/Xlib.h>
+#include <X11/keysym.h>
+#include <cairo.h>
+#include <cairo-xlib.h>
+#include <chrono>
+#define AE_EDITOR_LINUX_X11 1
+#endif
+#include <atomic>
+#include <map>
+#include <string>
+#include <thread>
+#include <utility>
+
+namespace {
+
+struct AePt {
+	float x = 0.0f;
+	float y = 0.0f;
+};
+
+struct AeColor {
+	uint8_t r = 0;
+	uint8_t g = 0;
+	uint8_t b = 0;
+	uint8_t a = 255;
+};
+
+enum class AeCmdKind : uint8_t { Rect, Circle, Line, Path, Text, Image };
+
+struct AeDrawCmd {
+	AeCmdKind kind = AeCmdKind::Rect;
+	AeColor color{};
+	// Rect: x,y,w,h | Circle: cx,cy,r | Line: x0,y0,x1,y1 | Text: x,y.
+	float x0 = 0.0f;
+	float y0 = 0.0f;
+	float x1 = 0.0f;
+	float y1 = 0.0f;
+	float strokeWidth = 1.0f;
+	bool filled = true;
+	bool closed = false;
+	std::vector<AePt> points; // Path vertices, in order
+	std::string text;		  // Text payload
+	float fontSize = 12.0f;
+	// Image: x0,y0,x1,y1 = destination rect; pivotX/pivotY = absolute
+	// rotation pivot (canvas coords); angleDeg = rotation around pivot.
+	std::string imagePath;
+	float angleDeg = 0.0f;
+	float pivotX = 0.0f;
+	float pivotY = 0.0f;
+};
+
+struct AeEditorCanvas {
+	std::vector<AeDrawCmd> cmds;
+
+	void Clear() { cmds.clear(); }
+
+	void FillRect(float x, float y, float w, float h, AeColor c) {
+		AeDrawCmd cmd;
+		cmd.kind = AeCmdKind::Rect;
+		cmd.color = c;
+		cmd.x0 = x;
+		cmd.y0 = y;
+		cmd.x1 = w;
+		cmd.y1 = h;
+		cmds.push_back(std::move(cmd));
+	}
+	void FillCircle(float cx, float cy, float r, AeColor c) {
+		AeDrawCmd cmd;
+		cmd.kind = AeCmdKind::Circle;
+		cmd.color = c;
+		cmd.x0 = cx;
+		cmd.y0 = cy;
+		cmd.x1 = r;
+		cmds.push_back(std::move(cmd));
+	}
+	void DrawLine(float x0, float y0, float x1, float y1, AeColor c,
+				  float strokeWidth = 1.0f) {
+		AeDrawCmd cmd;
+		cmd.kind = AeCmdKind::Line;
+		cmd.color = c;
+		cmd.x0 = x0;
+		cmd.y0 = y0;
+		cmd.x1 = x1;
+		cmd.y1 = y1;
+		cmd.strokeWidth = strokeWidth;
+		cmds.push_back(std::move(cmd));
+	}
+	void FillPath(const std::vector<AePt>& points, AeColor c) {
+		AeDrawCmd cmd;
+		cmd.kind = AeCmdKind::Path;
+		cmd.color = c;
+		cmd.points = points;
+		cmd.closed = true;
+		cmd.filled = true;
+		cmds.push_back(std::move(cmd));
+	}
+	void StrokePath(const std::vector<AePt>& points, AeColor c,
+					float strokeWidth = 1.0f, bool closed = false) {
+		AeDrawCmd cmd;
+		cmd.kind = AeCmdKind::Path;
+		cmd.color = c;
+		cmd.strokeWidth = strokeWidth;
+		cmd.points = points;
+		cmd.closed = closed;
+		cmd.filled = false;
+		cmds.push_back(std::move(cmd));
+	}
+	void DrawText(float x, float y, const std::string& text, float fontSize,
+				  AeColor c) {
+		AeDrawCmd cmd;
+		cmd.kind = AeCmdKind::Text;
+		cmd.color = c;
+		cmd.x0 = x;
+		cmd.y0 = y;
+		cmd.text = text;
+		cmd.fontSize = fontSize;
+		cmds.push_back(std::move(cmd));
+	}
+	// Draw a PNG image into the destination rect, rotated angleDeg around
+	// the absolute pivot (canvas coords). All platform replays support it
+	// (GDI+ / CoreGraphics / Cairo).
+	void DrawImage(const std::string& path, float x, float y, float w,
+				   float h, float angleDeg = 0.0f, float pivotX = 0.0f,
+				   float pivotY = 0.0f) {
+		AeDrawCmd cmd;
+		cmd.kind = AeCmdKind::Image;
+		cmd.color = AeColor{255, 255, 255, 255};
+		cmd.x0 = x;
+		cmd.y0 = y;
+		cmd.x1 = w;
+		cmd.y1 = h;
+		cmd.imagePath = path;
+		cmd.angleDeg = angleDeg;
+		cmd.pivotX = pivotX;
+		cmd.pivotY = pivotY;
+		cmds.push_back(std::move(cmd));
+	}
+};
+
+struct AeKnobHit {
+	float cx = 0.0f;
+	float cy = 0.0f;
+	float r = 0.0f;
+	uint32_t param = 0;
+};
+
+// Parameter access for the editor. Values are real-world (denormalized);
+// the editor converts to/from normalized for knob angles and dragging.
+struct AeEditorParams {
+	uint32_t count = 0;
+	const char* (*name)(void* ctx, uint32_t i) = nullptr;
+	double (*value)(void* ctx, uint32_t i) = nullptr;
+	double (*minValue)(void* ctx, uint32_t i) = nullptr;
+	double (*maxValue)(void* ctx, uint32_t i) = nullptr;
+	void (*setValue)(void* ctx, uint32_t i, double real) = nullptr;
+	void (*editBegin)(void* ctx, uint32_t i) = nullptr; // optional
+	void (*editEnd)(void* ctx, uint32_t i) = nullptr;	// optional
+	// Optional analysis displays (all may be null):
+	// spectrumBands fills outDb with log-band levels in dB (48 bands,
+	// 20 Hz..20 kHz) and returns the band count.
+	int (*spectrumBands)(void* ctx, float* outDb, int maxBands) = nullptr;
+	// levels returns display peak/RMS (linear) for L/R meters.
+	void (*levels)(void* ctx, float* peakL, float* peakR, float* rmsL,
+				   float* rmsR) = nullptr;
+	// overlay draws custom content (e.g. an EQ response curve) over the
+	// spectrum area; use AeSpectrumRect() for its geometry.
+	void (*overlay)(void* ctx, AeEditorCanvas& c, int w, int h) = nullptr;
+	// assetPath resolves a bundle-relative asset path (e.g.
+	// "UI Generation/Custom Ui Elements/time_knob.png") to a filesystem
+	// path the replay can open. Optional; null = use the path as-is.
+	const char* (*assetPath)(void* ctx, const char* rel) = nullptr;
+	void* ctx = nullptr;
+};
+
+// Spectrum area geometry shared by PaintAeEditor and overlay callbacks.
+inline void AeSpectrumRect(int w, int h, bool hasLevels, float& x0, float& y0,
+						   float& x1, float& y1) {
+	x0 = 14.0f;
+	y0 = static_cast<float>(h) * 0.60f;
+	x1 = static_cast<float>(w) - (hasLevels ? 78.0f : 14.0f);
+	y1 = static_cast<float>(h) - 12.0f;
+}
+
+inline double AeNormOf(const AeEditorParams& p, uint32_t i) {
+	if (!p.value || !p.minValue || !p.maxValue) return 0.5;
+	const double mn = p.minValue(p.ctx, i);
+	const double mx = p.maxValue(p.ctx, i);
+	if (mx <= mn) return 0.5;
+	const double n = (p.value(p.ctx, i) - mn) / (mx - mn);
+	return n < 0.0 ? 0.0 : (n > 1.0 ? 1.0 : n);
+}
+
+// Resolve a bundle-relative asset path through the optional assetPath
+// callback (module-relative resolution in the format glue).
+inline std::string AeResolveAsset(const AeEditorParams& p, const char* rel) {
+	if (p.assetPath) {
+		if (const char* full = p.assetPath(p.ctx, rel)) return full;
+	}
+	return rel ? rel : "";
+}
+
+inline int AeEditorHitTest(const std::vector<AeKnobHit>& hits, float x,
+						   float y) {
+	for (std::size_t i = 0; i < hits.size(); ++i) {
+		const float dx = x - hits[i].cx;
+		const float dy = y - hits[i].cy;
+		const float rr = hits[i].r + 6.0f;
+		if (dx * dx + dy * dy <= rr * rr) return static_cast<int>(i);
+	}
+	return -1;
+}
+
+// Default scaffold UI: dark panel, title, one knob per parameter (drag
+// vertically or use the mouse wheel). Replace this body with custom
+// drawing (curves, meters, artwork) for a real plugin interface.
+inline void PaintAeEditor(AeEditorCanvas& c, int w, int h, const char* title,
+						  const AeEditorParams& p,
+						  std::vector<AeKnobHit>* hits) {
+	c.Clear();
+	if (hits) hits->clear();
+
+	// Sliced-image layout (manifest import): draw design images at their
+	// positions; knobs rotate around their pivots and stay draggable.
+	if (kNumUiImages > 0) {
+		for (uint32_t i = 0; i < kNumUiImages; ++i) {
+			const AeUiImageDef& im = kUiImages[i];
+			float angle = 0.0f;
+			if (im.kind == 1 && im.param >= 0 &&
+				static_cast<uint32_t>(im.param) < p.count) {
+				const double norm =
+					AeNormOf(p, static_cast<uint32_t>(im.param));
+				angle = static_cast<float>(-135.0 + norm * 270.0);
+				if (hits)
+					hits->push_back(AeKnobHit{
+						im.x + im.pivotX, im.y + im.pivotY,
+						(im.w < im.h ? im.w : im.h) * 0.5f,
+						static_cast<uint32_t>(im.param)});
+			}
+			c.DrawImage(AeResolveAsset(p, im.path), im.x, im.y, im.w, im.h,
+						angle, im.x + im.pivotX, im.y + im.pivotY);
+		}
+		if (p.overlay) p.overlay(p.ctx, c, w, h);
+		return;
+	}
+
+	const AeColor bg{26, 26, 30, 255};
+	const AeColor grid{42, 42, 50, 255};
+	const AeColor knobBody{52, 52, 62, 255};
+	const AeColor knobRing{120, 120, 135, 255};
+	const AeColor accent{255, 176, 66, 255};
+	const AeColor label{205, 205, 212, 255};
+	const AeColor value{150, 150, 162, 255};
+
+	c.FillRect(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), bg);
+	for (int x = 48; x < w; x += 48)
+		c.DrawLine(static_cast<float>(x), 0.0f, static_cast<float>(x),
+				   static_cast<float>(h), grid, 1.0f);
+	for (int y = 48; y < h; y += 48)
+		c.DrawLine(0.0f, static_cast<float>(y), static_cast<float>(w),
+				   static_cast<float>(y), grid, 1.0f);
+	c.DrawText(14.0f, 24.0f, title ? title : "", 15.0f, label);
+
+	// Optional spectrum analyzer (bottom strip) + overlay (EQ curve) +
+	// peak/RMS meters (right strip). Knobs use the remaining area.
+	const bool hasSpectrum = p.spectrumBands != nullptr;
+	const bool hasLevels = p.levels != nullptr;
+	float specX0 = 0.0f, specY0 = 0.0f, specX1 = 0.0f, specY1 = 0.0f;
+	if (hasSpectrum) {
+		AeSpectrumRect(w, h, hasLevels, specX0, specY0, specX1, specY1);
+		float bandDb[64];
+		int bands = p.spectrumBands(p.ctx, bandDb, 64);
+		if (bands > 64) bands = 64;
+		if (bands > 0) {
+			const AeColor specFill{38, 46, 58, 255};
+			const AeColor specLine{96, 150, 210, 255};
+			std::vector<AePt> fill;
+			std::vector<AePt> top;
+			fill.push_back(AePt{specX0, specY1});
+			for (int i = 0; i < bands; ++i) {
+				const float t = static_cast<float>(i) /
+								static_cast<float>(bands > 1 ? bands - 1 : 1);
+				float norm = (bandDb[i] + 60.0f) / 60.0f; // -60..0 dB
+				if (norm < 0.0f) norm = 0.0f;
+				if (norm > 1.0f) norm = 1.0f;
+				const float x = specX0 + (specX1 - specX0) * t;
+				const float y = specY1 - norm * (specY1 - specY0);
+				fill.push_back(AePt{x, y});
+				top.push_back(AePt{x, y});
+			}
+			fill.push_back(AePt{specX1, specY1});
+			c.FillPath(fill, specFill);
+			c.StrokePath(top, specLine, 1.5f, false);
+		}
+		c.DrawLine(specX0, specY1, specX1, specY1, grid, 1.0f);
+	}
+	if (p.overlay) p.overlay(p.ctx, c, w, h);
+	if (hasLevels) {
+		float peakL = 0.0f, peakR = 0.0f, rmsL = 0.0f, rmsR = 0.0f;
+		p.levels(p.ctx, &peakL, &peakR, &rmsL, &rmsR);
+		const AeColor meterTrack{36, 36, 42, 255};
+		const AeColor meterPeak{255, 176, 66, 255};
+		const AeColor meterRms{84, 190, 110, 255};
+		const float meterTop = 48.0f;
+		const float meterBottom = static_cast<float>(h) - 24.0f;
+		const float meterH = meterBottom - meterTop;
+		auto drawMeter = [&](float x, float peak, float rms) {
+			c.FillRect(x, meterTop, 14.0f, meterH, meterTrack);
+			auto frac = [](float linear) {
+				float db = linear > 1.0e-4f
+							   ? 20.0f * std::log10(linear)
+							   : -60.0f;
+				if (db < -60.0f) db = -60.0f;
+				if (db > 0.0f) db = 0.0f;
+				return (db + 60.0f) / 60.0f;
+			};
+			const float peakFrac = frac(peak);
+			const float rmsFrac = frac(rms);
+			if (rmsFrac > 0.0f)
+				c.FillRect(x, meterBottom - rmsFrac * meterH, 14.0f,
+						   rmsFrac * meterH, meterRms);
+			if (peakFrac > 0.0f)
+				c.FillRect(x, meterBottom - peakFrac * meterH, 14.0f, 2.0f,
+						   meterPeak);
+		};
+		drawMeter(static_cast<float>(w) - 64.0f, peakL, rmsL);
+		drawMeter(static_cast<float>(w) - 40.0f, peakR, rmsR);
+		c.DrawText(static_cast<float>(w) - 60.0f,
+				   static_cast<float>(h) - 8.0f, "L", 11.0f, value);
+		c.DrawText(static_cast<float>(w) - 36.0f,
+				   static_cast<float>(h) - 8.0f, "R", 11.0f, value);
+	}
+
+	if (p.count == 0 || !p.name || !p.value) {
+		c.DrawText(14.0f, 52.0f, "No parameters", 13.0f, value);
+		return;
+	}
+	const uint32_t cols = p.count <= 2 ? p.count : (p.count <= 6 ? 3 : 4);
+	const uint32_t rows = (p.count + cols - 1) / cols;
+	const float availW =
+		static_cast<float>(w) - 48.0f - (hasLevels ? 64.0f : 0.0f);
+	const float knobBottom =
+		hasSpectrum ? specY0 - 12.0f : static_cast<float>(h) - 8.0f;
+	const float availH = knobBottom - 56.0f;
+	const float cellW = availW / static_cast<float>(cols);
+	const float cellH = availH / static_cast<float>(rows);
+	float r = (cellW < cellH ? cellW : cellH) * 0.30f;
+	if (r < 12.0f) r = 12.0f;
+	if (r > 42.0f) r = 42.0f;
+
+	for (uint32_t i = 0; i < p.count; ++i) {
+		const uint32_t col = i % cols;
+		const uint32_t row = i / cols;
+		const float cx = 24.0f + cellW * (static_cast<float>(col) + 0.5f);
+		const float cy = 56.0f + cellH * (static_cast<float>(row) + 0.40f);
+		if (hits) hits->push_back(AeKnobHit{cx, cy, r, i});
+
+		// Ring as a stroked circle path (demonstrates StrokePath).
+		std::vector<AePt> ring;
+		for (int s = 0; s < 36; ++s) {
+			const float a = static_cast<float>(s) * 6.2831853f / 36.0f;
+			ring.push_back(AePt{cx + (r + 3.0f) * std::cos(a),
+								cy + (r + 3.0f) * std::sin(a)});
+		}
+		c.StrokePath(ring, knobRing, 2.0f, true);
+		c.FillCircle(cx, cy, r, knobBody);
+
+		const double norm = AeNormOf(p, i);
+		const float theta =
+			static_cast<float>(2.3561945 + norm * 4.712389); // 135deg..405deg
+		c.DrawLine(cx, cy, cx + r * 0.72f * std::cos(theta),
+				   cy + r * 0.72f * std::sin(theta), accent, 3.0f);
+
+		const char* nm = p.name(p.ctx, i);
+		const std::string labelText = nm ? nm : "";
+		const float labelW = static_cast<float>(labelText.size()) * 7.2f;
+		c.DrawText(cx - labelW * 0.5f, cy + r + 18.0f, labelText, 12.0f,
+				   label);
+		if (p.value) {
+			char buf[64];
+			std::snprintf(buf, sizeof(buf), "%.2f", p.value(p.ctx, i));
+			const float valueW = static_cast<float>(std::strlen(buf)) * 6.6f;
+			c.DrawText(cx - valueW * 0.5f, cy + r + 34.0f, buf, 11.0f, value);
+		}
+	}
+}
+
+struct AeEditorState {
+#if defined(_WIN32)
+	HWND hwnd = nullptr;
+	HDC memDC = nullptr;
+	HBITMAP memBitmap = nullptr;
+	int memW = 0;
+	int memH = 0;
+#elif defined(AE_EDITOR_MACOS)
+	void* nsView = nullptr; // AeEditorNSView* (owned alloc ref)
+#elif defined(AE_EDITOR_LINUX_X11)
+	Display* xDisplay = nullptr;
+	Window xWindow = 0;
+	std::thread xThread;
+	std::atomic<bool> xThreadRun{false};
+#endif
+	int width = kDesignW > 0 ? kDesignW : 640;
+	int height = kDesignH > 0 ? kDesignH : 360;
+	double scale = 1.0;
+	const char* title = "";
+	AeEditorParams params;
+	AeEditorCanvas canvas;
+	std::vector<AeKnobHit> hits;
+	int dragParam = -1;
+	int dragStartY = 0;
+	double dragStartNorm = 0.0;
+};
+
+// Platform glue implemented below per OS (window creation, repaint
+// requests, offscreen rendering for headless screenshots).
+inline void AeEditorRequestPaint(AeEditorState& st);
+inline bool AeEditorRenderOffscreen(AeEditorState& st, const char* path);
+inline void AeEditorAttachToParent(AeEditorState& st, void* parent);
+inline void AeEditorShowWindow(AeEditorState& st, bool show);
+
+// Shared input handling: every platform glue translates native events
+// into these calls (canvas coordinates, y down, origin top-left).
+inline void AeEditorRecordPaint(AeEditorState& st, int w, int h) {
+	PaintAeEditor(st.canvas, w, h, st.title, st.params, &st.hits);
+}
+
+inline bool AeEditorMouseDown(AeEditorState& st, float x, float y) {
+	const int hit = AeEditorHitTest(st.hits, x, y);
+	if (hit < 0) return false;
+	st.dragParam = static_cast<int>(st.hits[hit].param);
+	st.dragStartY = static_cast<int>(y);
+	st.dragStartNorm = AeNormOf(st.params,
+								static_cast<uint32_t>(st.dragParam));
+	if (st.params.editBegin)
+		st.params.editBegin(st.params.ctx,
+							static_cast<uint32_t>(st.dragParam));
+	return true;
+}
+
+inline void AeEditorMouseMove(AeEditorState& st, float x, float y) {
+	(void)x;
+	if (st.dragParam < 0 || !st.params.setValue || !st.params.minValue ||
+		!st.params.maxValue)
+		return;
+	const uint32_t i = static_cast<uint32_t>(st.dragParam);
+	double norm = st.dragStartNorm +
+				  static_cast<double>(st.dragStartY - static_cast<int>(y)) /
+					  150.0;
+	if (norm < 0.0) norm = 0.0;
+	if (norm > 1.0) norm = 1.0;
+	const double mn = st.params.minValue(st.params.ctx, i);
+	const double mx = st.params.maxValue(st.params.ctx, i);
+	st.params.setValue(st.params.ctx, i, mn + norm * (mx - mn));
+	AeEditorRequestPaint(st);
+}
+
+inline void AeEditorMouseUp(AeEditorState& st) {
+	if (st.dragParam < 0) return;
+	if (st.params.editEnd)
+		st.params.editEnd(st.params.ctx,
+						  static_cast<uint32_t>(st.dragParam));
+	st.dragParam = -1;
+}
+
+inline bool AeEditorMouseWheel(AeEditorState& st, float x, float y,
+							   double normDelta) {
+	const int hit = AeEditorHitTest(st.hits, x, y);
+	if (hit < 0 || !st.params.setValue || !st.params.minValue ||
+		!st.params.maxValue)
+		return false;
+	const uint32_t i = st.hits[hit].param;
+	if (st.params.editBegin) st.params.editBegin(st.params.ctx, i);
+	double norm = AeNormOf(st.params, i) + normDelta;
+	if (norm < 0.0) norm = 0.0;
+	if (norm > 1.0) norm = 1.0;
+	const double mn = st.params.minValue(st.params.ctx, i);
+	const double mx = st.params.maxValue(st.params.ctx, i);
+	st.params.setValue(st.params.ctx, i, mn + norm * (mx - mn));
+	if (st.params.editEnd) st.params.editEnd(st.params.ctx, i);
+	AeEditorRequestPaint(st);
+	return true;
+}
+
+#if defined(_WIN32)
+inline COLORREF AeToColorRef(AeColor c) {
+	return RGB(c.r, c.g, c.b);
+}
+
+inline void AeEditorReplayGdi(HDC dc, const AeEditorCanvas& canvas) {
+	for (const AeDrawCmd& cmd : canvas.cmds) {
+		if (cmd.color.a == 0) continue;
+		switch (cmd.kind) {
+		case AeCmdKind::Rect: {
+			HBRUSH brush = CreateSolidBrush(AeToColorRef(cmd.color));
+			RECT rc{static_cast<int>(cmd.x0), static_cast<int>(cmd.y0),
+					static_cast<int>(cmd.x0 + cmd.x1),
+					static_cast<int>(cmd.y0 + cmd.y1)};
+			FillRect(dc, &rc, brush);
+			DeleteObject(brush);
+			break;
+		}
+		case AeCmdKind::Circle: {
+			HBRUSH brush = CreateSolidBrush(AeToColorRef(cmd.color));
+			HGDIOBJ oldBrush = SelectObject(dc, brush);
+			HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+			Ellipse(dc, static_cast<int>(cmd.x0 - cmd.x1),
+					static_cast<int>(cmd.y0 - cmd.x1),
+					static_cast<int>(cmd.x0 + cmd.x1),
+					static_cast<int>(cmd.y0 + cmd.x1));
+			SelectObject(dc, oldPen);
+			SelectObject(dc, oldBrush);
+			DeleteObject(brush);
+			break;
+		}
+		case AeCmdKind::Line: {
+			HPEN pen = CreatePen(PS_SOLID,
+								 static_cast<int>(cmd.strokeWidth + 0.5f),
+								 AeToColorRef(cmd.color));
+			HGDIOBJ oldPen = SelectObject(dc, pen);
+			MoveToEx(dc, static_cast<int>(cmd.x0), static_cast<int>(cmd.y0),
+					 nullptr);
+			LineTo(dc, static_cast<int>(cmd.x1), static_cast<int>(cmd.y1));
+			SelectObject(dc, oldPen);
+			DeleteObject(pen);
+			break;
+		}
+		case AeCmdKind::Path: {
+			if (cmd.points.size() < 2) break;
+			std::vector<POINT> pts;
+			pts.reserve(cmd.points.size());
+			for (const AePt& pt : cmd.points)
+				pts.push_back(POINT{static_cast<int>(pt.x + 0.5f),
+									static_cast<int>(pt.y + 0.5f)});
+			if (cmd.filled) {
+				HBRUSH brush = CreateSolidBrush(AeToColorRef(cmd.color));
+				HGDIOBJ oldBrush = SelectObject(dc, brush);
+				HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+				Polygon(dc, pts.data(), static_cast<int>(pts.size()));
+				SelectObject(dc, oldPen);
+				SelectObject(dc, oldBrush);
+				DeleteObject(brush);
+			} else {
+				HPEN pen = CreatePen(PS_SOLID,
+									 static_cast<int>(cmd.strokeWidth + 0.5f),
+									 AeToColorRef(cmd.color));
+				HGDIOBJ oldPen = SelectObject(dc, pen);
+				Polyline(dc, pts.data(), static_cast<int>(pts.size()));
+				if (cmd.closed && pts.size() > 2) {
+					MoveToEx(dc, pts.back().x, pts.back().y, nullptr);
+					LineTo(dc, pts.front().x, pts.front().y);
+				}
+				SelectObject(dc, oldPen);
+				DeleteObject(pen);
+			}
+			break;
+		}
+		case AeCmdKind::Text: {
+			if (cmd.text.empty()) break;
+			const int oldMode = SetBkMode(dc, TRANSPARENT);
+			const COLORREF oldColor = SetTextColor(dc, AeToColorRef(cmd.color));
+			HFONT font = CreateFontA(
+				-static_cast<int>(cmd.fontSize + 0.5f), 0, 0, 0, FW_NORMAL,
+				FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+				CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+				DEFAULT_PITCH | FF_DONTCARE, "Segoe UI");
+			HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
+			TextOutA(dc, static_cast<int>(cmd.x0), static_cast<int>(cmd.y0),
+					 cmd.text.c_str(), static_cast<int>(cmd.text.size()));
+			if (font) {
+				SelectObject(dc, oldFont);
+				DeleteObject(font);
+			}
+			SetTextColor(dc, oldColor);
+			SetBkMode(dc, oldMode);
+			break;
+		}
+		case AeCmdKind::Image: {
+			if (cmd.imagePath.empty()) break;
+			static ULONG_PTR gdiToken = 0;
+			if (!gdiToken) {
+				Gdiplus::GdiplusStartupInput gdiIn;
+				Gdiplus::GdiplusStartup(&gdiToken, &gdiIn, nullptr);
+			}
+			static std::map<std::string, Gdiplus::Bitmap*> imageCache;
+			auto it = imageCache.find(cmd.imagePath);
+			if (it == imageCache.end()) {
+				const int wn = MultiByteToWideChar(
+					CP_UTF8, 0, cmd.imagePath.c_str(), -1, nullptr, 0);
+				std::wstring wide(
+					static_cast<size_t>(wn > 0 ? wn - 1 : 0), L'\0');
+				if (wn > 1)
+					MultiByteToWideChar(CP_UTF8, 0, cmd.imagePath.c_str(),
+										-1, wide.data(), wn);
+				auto* bmp = new Gdiplus::Bitmap(wide.c_str());
+				if (bmp->GetLastStatus() != Gdiplus::Ok) {
+					delete bmp;
+					bmp = nullptr;
+				}
+				it = imageCache.emplace(cmd.imagePath, bmp).first;
+			}
+			if (!it->second) break;
+			Gdiplus::Graphics g(dc);
+			Gdiplus::REAL savedState = 0;
+			if (cmd.angleDeg != 0.0f) {
+				savedState = g.Save();
+				g.TranslateTransform(cmd.pivotX, cmd.pivotY);
+				g.RotateTransform(cmd.angleDeg);
+				g.TranslateTransform(-cmd.pivotX, -cmd.pivotY);
+			}
+			g.DrawImage(it->second,
+						Gdiplus::RectF(cmd.x0, cmd.y0, cmd.x1, cmd.y1));
+			if (cmd.angleDeg != 0.0f) g.Restore(savedState);
+			break;
+		}
+		}
+	}
+}
+
+inline LRESULT CALLBACK AeEditorWndProc(HWND hwnd, UINT msg, WPARAM wParam,
+										LPARAM lParam) {
+	AeEditorState* st = nullptr;
+	if (msg == WM_NCCREATE) {
+		auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+		st = static_cast<AeEditorState*>(cs->lpCreateParams);
+		SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+						  reinterpret_cast<LONG_PTR>(st));
+		if (st) st->hwnd = hwnd;
+	} else {
+		st = reinterpret_cast<AeEditorState*>(
+			GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+	}
+	if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+	switch (msg) {
+	case WM_ERASEBKGND:
+		return 1; // we paint the full client area (double-buffered)
+	case WM_PAINT: {
+		PAINTSTRUCT ps;
+		HDC hdc = BeginPaint(hwnd, &ps);
+		RECT rc{};
+		GetClientRect(hwnd, &rc);
+		const int w = rc.right - rc.left;
+		const int h = rc.bottom - rc.top;
+		if (w > 0 && h > 0) {
+			if (!st->memDC) st->memDC = CreateCompatibleDC(hdc);
+			if (st->memDC && (st->memW != w || st->memH != h)) {
+				if (st->memBitmap) DeleteObject(st->memBitmap);
+				st->memBitmap = CreateCompatibleBitmap(hdc, w, h);
+				st->memW = w;
+				st->memH = h;
+			}
+			if (st->memDC && st->memBitmap) {
+				HGDIOBJ oldBmp = SelectObject(st->memDC, st->memBitmap);
+				AeEditorRecordPaint(*st, w, h);
+				AeEditorReplayGdi(st->memDC, st->canvas);
+				BitBlt(hdc, 0, 0, w, h, st->memDC, 0, 0, SRCCOPY);
+				SelectObject(st->memDC, oldBmp);
+			}
+		}
+		EndPaint(hwnd, &ps);
+		return 0;
+	}
+	case WM_SIZE:
+		st->width = LOWORD(lParam);
+		st->height = HIWORD(lParam);
+		InvalidateRect(hwnd, nullptr, FALSE);
+		return 0;
+	case WM_LBUTTONDOWN: {
+		const float x = static_cast<float>(LOWORD(lParam));
+		const float y = static_cast<float>(HIWORD(lParam));
+		if (AeEditorMouseDown(*st, x, y)) SetCapture(hwnd);
+		return 0;
+	}
+	case WM_MOUSEMOVE:
+		AeEditorMouseMove(*st, static_cast<float>(LOWORD(lParam)),
+						  static_cast<float>(HIWORD(lParam)));
+		return 0;
+	case WM_LBUTTONUP:
+		if (st->dragParam >= 0) {
+			AeEditorMouseUp(*st);
+			ReleaseCapture();
+		}
+		return 0;
+	case WM_MOUSEWHEEL: {
+		const float x = static_cast<float>(LOWORD(lParam));
+		const float y = static_cast<float>(HIWORD(lParam));
+		if (AeEditorMouseWheel(
+				*st, x, y,
+				static_cast<double>(GET_WHEEL_DELTA_WPARAM(wParam)) / 120.0 *
+					0.04))
+			return 0;
+		return DefWindowProcW(hwnd, msg, wParam, lParam);
+	}
+	case WM_DESTROY:
+		st->hwnd = nullptr;
+		return 0;
+	default:
+		return DefWindowProcW(hwnd, msg, wParam, lParam);
+	}
+}
+
+inline bool AeEditorEnsureClass() {
+	static bool registered = false;
+	if (registered) return true;
+	WNDCLASSEXW wc{};
+	wc.cbSize = sizeof(wc);
+	wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+	wc.lpfnWndProc = &AeEditorWndProc;
+	wc.hInstance = GetModuleHandleW(nullptr);
+	wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // IDC_ARROW
+	wc.lpszClassName = L"AePluginEditor";
+	registered = RegisterClassExW(&wc) != 0 ||
+				 GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+	return registered;
+}
+
+inline bool AeEditorCreateWindow(AeEditorState& st, void* parentPtr) {
+	HWND parent = static_cast<HWND>(parentPtr);
+	if (st.hwnd) return true;
+	if (!AeEditorEnsureClass()) return false;
+	const DWORD style =
+		parent ? (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS) : WS_POPUP;
+	st.hwnd = CreateWindowExW(0, L"AePluginEditor", L"", style, 0, 0,
+							  st.width, st.height, parent, nullptr,
+							  GetModuleHandleW(nullptr), &st);
+	return st.hwnd != nullptr;
+}
+
+inline void AeEditorDestroyWindow(AeEditorState& st) {
+	if (st.hwnd) {
+		DestroyWindow(st.hwnd);
+		st.hwnd = nullptr;
+	}
+	if (st.memBitmap) {
+		DeleteObject(st.memBitmap);
+		st.memBitmap = nullptr;
+	}
+	if (st.memDC) {
+		DeleteDC(st.memDC);
+		st.memDC = nullptr;
+	}
+	st.memW = 0;
+	st.memH = 0;
+}
+
+inline void AeEditorResize(AeEditorState& st, int w, int h) {
+	st.width = w;
+	st.height = h;
+	if (st.hwnd)
+		SetWindowPos(st.hwnd, nullptr, 0, 0, w, h,
+					 SWP_NOZORDER | SWP_NOMOVE);
+}
+
+inline void AeEditorFitToParent(AeEditorState& st) {
+	if (!st.hwnd) return;
+	HWND parent = GetParent(st.hwnd);
+	if (!parent) return;
+	RECT rc{};
+	GetClientRect(parent, &rc);
+	AeEditorResize(st, rc.right - rc.left, rc.bottom - rc.top);
+	SetWindowPos(st.hwnd, nullptr, 0, 0, 0, 0,
+				 SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE);
+}
+
+inline void AeEditorRequestPaint(AeEditorState& st) {
+	if (st.hwnd) InvalidateRect(st.hwnd, nullptr, FALSE);
+}
+
+inline void AeEditorAttachToParent(AeEditorState& st, void* parent) {
+	if (!st.hwnd || !parent) return;
+	SetParent(st.hwnd, static_cast<HWND>(parent));
+	AeEditorFitToParent(st);
+	ShowWindow(st.hwnd, SW_SHOW);
+}
+
+inline void AeEditorShowWindow(AeEditorState& st, bool show) {
+	if (st.hwnd) ShowWindow(st.hwnd, show ? SW_SHOW : SW_HIDE);
+}
+
+// Headless editor screenshot (CI): record + replay into a bitmap and
+// save PNG. No window needed.
+inline bool AeEditorRenderOffscreen(AeEditorState& st, const char* path) {
+	if (!path || !*path || st.width <= 0 || st.height <= 0) return false;
+	HDC screen = GetDC(nullptr);
+	HDC mem = CreateCompatibleDC(screen);
+	HBITMAP bmp = CreateCompatibleBitmap(screen, st.width, st.height);
+	if (!mem || !bmp) {
+		if (bmp) DeleteObject(bmp);
+		if (mem) DeleteDC(mem);
+		ReleaseDC(nullptr, screen);
+		return false;
+	}
+	HGDIOBJ old = SelectObject(mem, bmp);
+	AeEditorRecordPaint(st, st.width, st.height);
+	AeEditorReplayGdi(mem, st.canvas);
+	SelectObject(mem, old);
+	static ULONG_PTR token = 0;
+	if (!token) {
+		Gdiplus::GdiplusStartupInput in;
+		Gdiplus::GdiplusStartup(&token, &in, nullptr);
+	}
+	Gdiplus::Bitmap* img = Gdiplus::Bitmap::FromHBITMAP(bmp, nullptr);
+	DeleteObject(bmp);
+	DeleteDC(mem);
+	ReleaseDC(nullptr, screen);
+	if (!img) return false;
+	UINT num = 0, size = 0;
+	Gdiplus::GetImageEncodersSize(&num, &size);
+	std::vector<char> buf(size);
+	Gdiplus::ImageCodecInfo* encoders =
+		reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+	Gdiplus::GetImageEncoders(num, size, encoders);
+	CLSID clsid{};
+	bool found = false;
+	for (UINT i = 0; i < num; ++i) {
+		if (wcscmp(encoders[i].MimeType, L"image/png") == 0) {
+			clsid = encoders[i].Clsid;
+			found = true;
+			break;
+		}
+	}
+	const int wn = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
+	std::wstring wide(static_cast<size_t>(wn > 0 ? wn - 1 : 0), L'\0');
+	if (wn > 1)
+		MultiByteToWideChar(CP_UTF8, 0, path, -1, wide.data(), wn);
+	const bool ok =
+		found && img->Save(wide.c_str(), &clsid, nullptr) == Gdiplus::Ok;
+	delete img;
+	return ok;
+}
+#elif defined(AE_EDITOR_MACOS)
+// --- macOS editor (NSView + CoreGraphics replay) ---------------------------
+// The canvas is recorded in top-left coordinates (y down, like Windows);
+// NSView/CoreGraphics use y-up, so the CG replay flips Y by the height.
+inline CGColorRef AeCgColor(AeColor c) {
+	return CGColorCreateGenericRGB(c.r / 255.0f, c.g / 255.0f, c.b / 255.0f,
+								   c.a / 255.0f);
+}
+
+inline CGImageRef AeCgLoadImage(const std::string& path) {
+	static std::map<std::string, CGImageRef> cache;
+	auto it = cache.find(path);
+	if (it != cache.end()) return it->second;
+	CGImageRef img = nullptr;
+	CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+		kCFAllocatorDefault,
+		reinterpret_cast<const UInt8*>(path.c_str()), path.size(), false);
+	if (url) {
+		CGImageSourceRef src = CGImageSourceCreateWithURL(url, nullptr);
+		if (src) {
+			img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+			CFRelease(src);
+		}
+		CFRelease(url);
+	}
+	cache.emplace(path, img);
+	return img;
+}
+
+inline void AeEditorReplayCg(CGContextRef ctx, const AeEditorCanvas& canvas,
+							 int height) {
+	const float H = static_cast<float>(height);
+	for (const AeDrawCmd& cmd : canvas.cmds) {
+		if (cmd.color.a == 0) continue;
+		switch (cmd.kind) {
+		case AeCmdKind::Rect: {
+			CGColorRef col = AeCgColor(cmd.color);
+			CGContextSetFillColorWithColor(ctx, col);
+			CGContextFillRect(ctx, CGRectMake(cmd.x0, H - cmd.y0 - cmd.x1,
+											  cmd.x1, cmd.y1));
+			CGColorRelease(col);
+			break;
+		}
+		case AeCmdKind::Circle: {
+			CGColorRef col = AeCgColor(cmd.color);
+			CGContextSetFillColorWithColor(ctx, col);
+			CGContextFillEllipseInRect(
+				ctx, CGRectMake(cmd.x0 - cmd.x1, H - cmd.y0 - cmd.x1,
+								cmd.x1 * 2.0f, cmd.x1 * 2.0f));
+			CGColorRelease(col);
+			break;
+		}
+		case AeCmdKind::Line: {
+			CGColorRef col = AeCgColor(cmd.color);
+			CGContextSetStrokeColorWithColor(ctx, col);
+			CGContextSetLineWidth(ctx, cmd.strokeWidth);
+			CGContextBeginPath(ctx);
+			CGContextMoveToPoint(ctx, cmd.x0, H - cmd.y0);
+			CGContextAddLineToPoint(ctx, cmd.x1, H - cmd.y1);
+			CGContextStrokePath(ctx);
+			CGColorRelease(col);
+			break;
+		}
+		case AeCmdKind::Path: {
+			if (cmd.points.size() < 2) break;
+			CGMutablePathRef path = CGPathCreateMutable();
+			CGPathMoveToPoint(path, nullptr, cmd.points[0].x,
+							  H - cmd.points[0].y);
+			for (std::size_t i = 1; i < cmd.points.size(); ++i)
+				CGPathAddLineToPoint(path, nullptr, cmd.points[i].x,
+									 H - cmd.points[i].y);
+			if (cmd.closed) CGPathCloseSubpath(path);
+			CGColorRef col = AeCgColor(cmd.color);
+			CGContextAddPath(ctx, path);
+			if (cmd.filled) {
+				CGContextSetFillColorWithColor(ctx, col);
+				CGContextFillPath(ctx);
+			} else {
+				CGContextSetStrokeColorWithColor(ctx, col);
+				CGContextSetLineWidth(ctx, cmd.strokeWidth);
+				CGContextStrokePath(ctx);
+			}
+			CGColorRelease(col);
+			CGPathRelease(path);
+			break;
+		}
+		case AeCmdKind::Text: {
+			if (cmd.text.empty()) break;
+			CTFontRef font =
+				CTFontCreateWithName(CFSTR("Helvetica"), cmd.fontSize, nullptr);
+			CGColorRef col = AeCgColor(cmd.color);
+			const void* keys[] = {kCTFontAttributeName,
+								  kCTForegroundColorAttributeName};
+			const void* vals[] = {font, col};
+			CFDictionaryRef attrs = CFDictionaryCreate(
+				kCFAllocatorDefault, keys, vals, 2,
+				&kCFTypeDictionaryKeyCallBacks,
+				&kCFTypeDictionaryValueCallBacks);
+			CFStringRef str = CFStringCreateWithCString(
+				kCFAllocatorDefault, cmd.text.c_str(), kCFStringEncodingUTF8);
+			CFAttributedStringRef astr =
+				str ? CFAttributedStringCreate(kCFAllocatorDefault, str, attrs)
+					: nullptr;
+			CTLineRef line =
+				astr ? CTLineCreateWithAttributedString(astr) : nullptr;
+			if (line) {
+				CGContextSetTextPosition(ctx, cmd.x0,
+										 H - cmd.y0 - cmd.fontSize);
+				CTLineDraw(line, ctx);
+				CFRelease(line);
+			}
+			if (astr) CFRelease(astr);
+			if (str) CFRelease(str);
+			CFRelease(attrs);
+			CGColorRelease(col);
+			CFRelease(font);
+			break;
+		}
+		case AeCmdKind::Image: {
+			if (cmd.imagePath.empty()) break;
+			CGImageRef img = AeCgLoadImage(cmd.imagePath);
+			if (!img) break;
+			const CGRect rect =
+				CGRectMake(cmd.x0, H - cmd.y0 - cmd.y1, cmd.x1, cmd.y1);
+			if (cmd.angleDeg != 0.0f) {
+				CGContextSaveGState(ctx);
+				const float px = cmd.pivotX, py = H - cmd.pivotY;
+				CGContextTranslateCTM(ctx, px, py);
+				CGContextRotateCTM(ctx, -cmd.angleDeg * 3.14159265f / 180.0f);
+				CGContextTranslateCTM(ctx, -px, -py);
+			}
+			CGContextDrawImage(ctx, rect, img);
+			if (cmd.angleDeg != 0.0f) CGContextRestoreGState(ctx);
+			break;
+		}
+		}
+	}
+}
+
+} // namespace
+
+@interface AeEditorNSView : NSView {
+	void* _state;
+}
+- (instancetype)initWithFrame:(NSRect)frame state:(void*)state;
+@end
+
+@implementation AeEditorNSView
+- (instancetype)initWithFrame:(NSRect)frame state:(void*)state {
+	self = [super initWithFrame:frame];
+	if (self) _state = state;
+	return self;
+}
+- (BOOL)acceptsFirstResponder {
+	return YES;
+}
+- (void)drawRect:(NSRect)rect {
+	(void)rect;
+	AeEditorState* st = static_cast<AeEditorState*>(_state);
+	if (!st) return;
+	AeEditorRecordPaint(*st, st->width, st->height);
+	CGContextRef cg = [[NSGraphicsContext currentContext] CGContext];
+	if (cg) AeEditorReplayCg(cg, st->canvas, st->height);
+}
+- (void)aeMouse:(NSEvent*)event moved:(BOOL)moved {
+	AeEditorState* st = static_cast<AeEditorState*>(_state);
+	if (!st) return;
+	NSPoint p = [event locationInWindow];
+	p = [self convertPoint:p fromView:nil];
+	const float x = static_cast<float>(p.x);
+	const float y = static_cast<float>([self bounds].size.height - p.y);
+	if (moved) {
+		AeEditorMouseMove(*st, x, y);
+	} else if (AeEditorMouseDown(*st, x, y)) {
+		[self setNeedsDisplay:YES];
+	}
+}
+- (void)mouseDown:(NSEvent*)event {
+	[self.window makeFirstResponder:self];
+	[self aeMouse:event moved:NO];
+}
+- (void)mouseMoved:(NSEvent*)event {
+	[self aeMouse:event moved:YES];
+}
+- (void)mouseDragged:(NSEvent*)event {
+	[self aeMouse:event moved:YES];
+}
+- (void)mouseUp:(NSEvent*)event {
+	(void)event;
+	AeEditorState* st = static_cast<AeEditorState*>(_state);
+	if (st) {
+		AeEditorMouseUp(*st);
+		[self setNeedsDisplay:YES];
+	}
+}
+- (void)scrollWheel:(NSEvent*)event {
+	AeEditorState* st = static_cast<AeEditorState*>(_state);
+	if (!st) return;
+	NSPoint p = [event locationInWindow];
+	p = [self convertPoint:p fromView:nil];
+	const float x = static_cast<float>(p.x);
+	const float y = static_cast<float>([self bounds].size.height - p.y);
+	if (AeEditorMouseWheel(*st, x, y, [event deltaY] * 0.04))
+		[self setNeedsDisplay:YES];
+}
+- (void)keyDown:(NSEvent*)event {
+	(void)event; // swallow: the scaffold has no text input
+}
+@end
+
+namespace {
+
+inline bool AeEditorCreateWindow(AeEditorState& st, void* parent) {
+	if (st.nsView) return true;
+	NSRect frame = NSMakeRect(0, 0, st.width, st.height);
+	AeEditorNSView* view =
+		[[AeEditorNSView alloc] initWithFrame:frame state:&st];
+	if (!view) return false;
+	if (parent) [static_cast<NSView*>(parent) addSubview:view];
+	[view setHidden:NO];
+	st.nsView = view; // owned alloc ref; released in DestroyWindow
+	return true;
+}
+
+inline void AeEditorDestroyWindow(AeEditorState& st) {
+	if (st.nsView) {
+		NSView* view = static_cast<NSView*>(st.nsView);
+		[view removeFromSuperview];
+		[view release];
+		st.nsView = nullptr;
+	}
+}
+
+inline void AeEditorResize(AeEditorState& st, int w, int h) {
+	st.width = w;
+	st.height = h;
+	if (st.nsView)
+		[static_cast<NSView*>(st.nsView) setFrameSize:NSMakeSize(w, h)];
+}
+
+inline void AeEditorFitToParent(AeEditorState& st) {
+	if (!st.nsView) return;
+	NSView* view = static_cast<NSView*>(st.nsView);
+	NSView* parent = [view superview];
+	if (parent)
+		AeEditorResize(st, static_cast<int>([parent bounds].size.width),
+					   static_cast<int>([parent bounds].size.height));
+}
+
+inline void AeEditorRequestPaint(AeEditorState& st) {
+	if (st.nsView) [static_cast<NSView*>(st.nsView) setNeedsDisplay:YES];
+}
+
+inline void AeEditorAttachToParent(AeEditorState& st, void* parent) {
+	if (!st.nsView || !parent) return;
+	NSView* view = static_cast<NSView*>(st.nsView);
+	[view removeFromSuperview];
+	[static_cast<NSView*>(parent) addSubview:view];
+	AeEditorFitToParent(st);
+	[view setHidden:NO];
+	[view setNeedsDisplay:YES];
+}
+
+inline void AeEditorShowWindow(AeEditorState& st, bool show) {
+	if (!st.nsView) return;
+	NSView* view = static_cast<NSView*>(st.nsView);
+	[view setHidden:!show];
+	if (show) [view setNeedsDisplay:YES];
+}
+
+// Headless editor screenshot (CI): replay into a bitmap context, save PNG.
+inline bool AeEditorRenderOffscreen(AeEditorState& st, const char* path) {
+	if (!path || !*path || st.width <= 0 || st.height <= 0) return false;
+	CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+	CGContextRef ctx = CGBitmapContextCreate(
+		nullptr, st.width, st.height, 8, st.width * 4, cs,
+		kCGImageAlphaPremultipliedLast);
+	CGColorSpaceRelease(cs);
+	if (!ctx) return false;
+	AeEditorRecordPaint(st, st.width, st.height);
+	AeEditorReplayCg(ctx, st.canvas, st.height);
+	CGImageRef img = CGBitmapContextCreateImage(ctx);
+	CGContextRelease(ctx);
+	if (!img) return false;
+	bool ok = false;
+	CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+		kCFAllocatorDefault, reinterpret_cast<const UInt8*>(path),
+		std::strlen(path), false);
+	if (url) {
+		CGImageDestinationRef dest =
+			CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1,
+											nullptr);
+		if (dest) {
+			CGImageDestinationAddImage(dest, img, nullptr);
+			ok = CGImageDestinationFinalize(dest);
+			CFRelease(dest);
+		}
+		CFRelease(url);
+	}
+	CGImageRelease(img);
+	return ok;
+}
+#elif defined(AE_EDITOR_LINUX_X11)
+// --- Linux editor (X11 child window + Cairo replay) ------------------------
+// The canvas is recorded in top-left coordinates (y down), which matches
+// both X11 and Cairo natively. A dedicated event thread polls the X
+// connection (XInitThreads makes RequestPaint from the GUI thread safe).
+inline cairo_surface_t* AeCairoLoadImage(const std::string& path) {
+	static std::map<std::string, cairo_surface_t*> cache;
+	auto it = cache.find(path);
+	if (it != cache.end()) return it->second;
+	cairo_surface_t* surf = cairo_image_surface_create_from_png(path.c_str());
+	if (surf && cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+		cairo_surface_destroy(surf);
+		surf = nullptr;
+	}
+	cache.emplace(path, surf);
+	return surf;
+}
+
+inline void AeEditorReplayCairo(cairo_t* cr, const AeEditorCanvas& canvas) {
+	for (const AeDrawCmd& cmd : canvas.cmds) {
+		if (cmd.color.a == 0) continue;
+		cairo_set_source_rgba(cr, cmd.color.r / 255.0, cmd.color.g / 255.0,
+							  cmd.color.b / 255.0, cmd.color.a / 255.0);
+		switch (cmd.kind) {
+		case AeCmdKind::Rect:
+			cairo_rectangle(cr, cmd.x0, cmd.y0, cmd.x1, cmd.y1);
+			cairo_fill(cr);
+			break;
+		case AeCmdKind::Circle:
+			cairo_arc(cr, cmd.x0, cmd.y0, cmd.x1, 0.0, 6.283185307179586);
+			cairo_fill(cr);
+			break;
+		case AeCmdKind::Line:
+			cairo_set_line_width(cr, cmd.strokeWidth);
+			cairo_move_to(cr, cmd.x0, cmd.y0);
+			cairo_line_to(cr, cmd.x1, cmd.y1);
+			cairo_stroke(cr);
+			break;
+		case AeCmdKind::Path: {
+			if (cmd.points.size() < 2) break;
+			cairo_move_to(cr, cmd.points[0].x, cmd.points[0].y);
+			for (std::size_t i = 1; i < cmd.points.size(); ++i)
+				cairo_line_to(cr, cmd.points[i].x, cmd.points[i].y);
+			if (cmd.filled) {
+				cairo_close_path(cr);
+				cairo_fill(cr);
+			} else {
+				if (cmd.closed) cairo_close_path(cr);
+				cairo_set_line_width(cr, cmd.strokeWidth);
+				cairo_stroke(cr);
+			}
+			break;
+		}
+		case AeCmdKind::Text:
+			if (cmd.text.empty()) break;
+			cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL,
+								   CAIRO_FONT_WEIGHT_NORMAL);
+			cairo_set_font_size(cr, cmd.fontSize);
+			cairo_move_to(cr, cmd.x0, cmd.y0 + cmd.fontSize);
+			cairo_show_text(cr, cmd.text.c_str());
+			break;
+		case AeCmdKind::Image: {
+			if (cmd.imagePath.empty()) break;
+			cairo_surface_t* surf = AeCairoLoadImage(cmd.imagePath);
+			if (!surf) break;
+			const int iw = cairo_image_surface_get_width(surf);
+			const int ih = cairo_image_surface_get_height(surf);
+			if (iw <= 0 || ih <= 0) break;
+			cairo_save(cr);
+			if (cmd.angleDeg != 0.0f) {
+				cairo_translate(cr, cmd.pivotX, cmd.pivotY);
+				cairo_rotate(cr, cmd.angleDeg * 3.14159265 / 180.0);
+				cairo_translate(cr, -cmd.pivotX, -cmd.pivotY);
+			}
+			cairo_translate(cr, cmd.x0, cmd.y0);
+			cairo_scale(cr, cmd.x1 / iw, cmd.y1 / ih);
+			cairo_set_source_surface(cr, surf, 0.0, 0.0);
+			cairo_paint(cr);
+			cairo_restore(cr);
+			break;
+		}
+		}
+	}
+}
+
+inline void AeEditorPaintX11(AeEditorState& st) {
+	if (!st.xDisplay || !st.xWindow) return;
+	AeEditorRecordPaint(st, st.width, st.height);
+	cairo_surface_t* surf = cairo_xlib_surface_create(
+		st.xDisplay, st.xWindow,
+		DefaultVisual(st.xDisplay, DefaultScreen(st.xDisplay)), st.width,
+		st.height);
+	if (!surf) return;
+	cairo_t* cr = cairo_create(surf);
+	AeEditorReplayCairo(cr, st.canvas);
+	cairo_surface_flush(surf);
+	cairo_destroy(cr);
+	cairo_surface_destroy(surf);
+}
+
+inline void AeEditorX11Thread(AeEditorState* st) {
+	while (st->xThreadRun.load()) {
+		bool did = false;
+		while (st->xThreadRun.load() && XPending(st->xDisplay)) {
+			XEvent ev;
+			XNextEvent(st->xDisplay, &ev);
+			did = true;
+			switch (ev.type) {
+			case Expose:
+				if (ev.xexpose.count == 0) AeEditorPaintX11(*st);
+				break;
+			case ConfigureNotify:
+				st->width = ev.xconfigure.width;
+				st->height = ev.xconfigure.height;
+				AeEditorPaintX11(*st);
+				break;
+			case ButtonPress: {
+				const float x = static_cast<float>(ev.xbutton.x);
+				const float y = static_cast<float>(ev.xbutton.y);
+				if (ev.xbutton.button == 1)
+					AeEditorMouseDown(*st, x, y);
+				else if (ev.xbutton.button == 4)
+					AeEditorMouseWheel(*st, x, y, 0.04);
+				else if (ev.xbutton.button == 5)
+					AeEditorMouseWheel(*st, x, y, -0.04);
+				break;
+			}
+			case ButtonRelease:
+				if (ev.xbutton.button == 1) AeEditorMouseUp(*st);
+				break;
+			case MotionNotify:
+				AeEditorMouseMove(*st, static_cast<float>(ev.xmotion.x),
+								  static_cast<float>(ev.xmotion.y));
+				break;
+			case KeyPress: {
+				KeySym ks = XLookupKeysym(&ev.xkey, 0);
+				if (ks == XK_Escape) AeEditorMouseUp(*st);
+				break;
+			}
+			default:
+				break;
+			}
+		}
+		if (!did) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+}
+
+inline bool AeEditorCreateWindow(AeEditorState& st, void* parent) {
+	if (st.xWindow) return true;
+	static bool threadsInit = false;
+	if (!threadsInit) {
+		XInitThreads();
+		threadsInit = true;
+	}
+	st.xDisplay = XOpenDisplay(nullptr);
+	if (!st.xDisplay) return false;
+	const int screen = DefaultScreen(st.xDisplay);
+	Window parentWin =
+		parent ? static_cast<Window>(reinterpret_cast<uintptr_t>(parent))
+			   : RootWindow(st.xDisplay, screen);
+	XSetWindowAttributes attrs{};
+	attrs.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask |
+					   PointerMotionMask | ButtonMotionMask |
+					   StructureNotifyMask | KeyPressMask;
+	st.xWindow = XCreateWindow(st.xDisplay, parentWin, 0, 0, st.width,
+							   st.height, 0, CopyFromParent, InputOutput,
+							   CopyFromParent, CWEventMask, &attrs);
+	if (!st.xWindow) {
+		XCloseDisplay(st.xDisplay);
+		st.xDisplay = nullptr;
+		return false;
+	}
+	XMapWindow(st.xDisplay, st.xWindow);
+	XFlush(st.xDisplay);
+	st.xThreadRun.store(true);
+	st.xThread = std::thread(&AeEditorX11Thread, &st);
+	return true;
+}
+
+inline void AeEditorDestroyWindow(AeEditorState& st) {
+	if (st.xThreadRun.load()) {
+		st.xThreadRun.store(false);
+		if (st.xThread.joinable()) st.xThread.join();
+	}
+	if (st.xDisplay && st.xWindow) XDestroyWindow(st.xDisplay, st.xWindow);
+	st.xWindow = 0;
+	if (st.xDisplay) {
+		XCloseDisplay(st.xDisplay);
+		st.xDisplay = nullptr;
+	}
+}
+
+inline void AeEditorResize(AeEditorState& st, int w, int h) {
+	st.width = w;
+	st.height = h;
+	if (st.xDisplay && st.xWindow) {
+		XResizeWindow(st.xDisplay, st.xWindow, w, h);
+		XFlush(st.xDisplay);
+	}
+}
+
+inline void AeEditorFitToParent(AeEditorState& st) {
+	if (!st.xDisplay || !st.xWindow) return;
+	Window root = 0, parentWin = 0, *children = nullptr;
+	unsigned int nChildren = 0;
+	if (!XQueryTree(st.xDisplay, st.xWindow, &root, &parentWin, &children,
+					&nChildren))
+		return;
+	if (children) XFree(children);
+	if (!parentWin) return;
+	XWindowAttributes attrs{};
+	if (XGetWindowAttributes(st.xDisplay, parentWin, &attrs))
+		AeEditorResize(st, attrs.width, attrs.height);
+}
+
+inline void AeEditorRequestPaint(AeEditorState& st) {
+	if (st.xDisplay && st.xWindow) {
+		XClearArea(st.xDisplay, st.xWindow, 0, 0, 0, 0, True);
+		XFlush(st.xDisplay);
+	}
+}
+
+inline void AeEditorAttachToParent(AeEditorState& st, void* parent) {
+	if (!st.xDisplay || !st.xWindow || !parent) return;
+	XReparentWindow(st.xDisplay, st.xWindow,
+					static_cast<Window>(reinterpret_cast<uintptr_t>(parent)),
+					0, 0);
+	AeEditorFitToParent(st);
+	XMapWindow(st.xDisplay, st.xWindow);
+	XFlush(st.xDisplay);
+}
+
+inline void AeEditorShowWindow(AeEditorState& st, bool show) {
+	if (!st.xDisplay || !st.xWindow) return;
+	if (show) {
+		XMapWindow(st.xDisplay, st.xWindow);
+		XRaiseWindow(st.xDisplay, st.xWindow);
+	} else {
+		XUnmapWindow(st.xDisplay, st.xWindow);
+	}
+	XFlush(st.xDisplay);
+}
+
+// Headless editor screenshot (CI): replay onto an image surface, save PNG.
+// Needs no X server.
+inline bool AeEditorRenderOffscreen(AeEditorState& st, const char* path) {
+	if (!path || !*path || st.width <= 0 || st.height <= 0) return false;
+	cairo_surface_t* surf =
+		cairo_image_surface_create(CAIRO_FORMAT_ARGB32, st.width, st.height);
+	if (!surf) return false;
+	cairo_t* cr = cairo_create(surf);
+	AeEditorRecordPaint(st, st.width, st.height);
+	AeEditorReplayCairo(cr, st.canvas);
+	cairo_surface_flush(surf);
+	const cairo_status_t status = cairo_surface_write_to_png(surf, path);
+	cairo_destroy(cr);
+	cairo_surface_destroy(surf);
+	return status == CAIRO_STATUS_SUCCESS;
+}
+#else
+// No editor platform available (e.g. Linux without X11/Cairo dev
+// libraries): window creation fails, hosts show generic controls and
+// audio is unaffected.
+inline bool AeEditorCreateWindow(AeEditorState&, void*) {
+	return false;
+}
+inline void AeEditorDestroyWindow(AeEditorState&) {}
+inline void AeEditorResize(AeEditorState& st, int w, int h) {
+	st.width = w;
+	st.height = h;
+}
+inline void AeEditorFitToParent(AeEditorState&) {}
+inline void AeEditorRequestPaint(AeEditorState&) {}
+inline void AeEditorAttachToParent(AeEditorState&, void*) {}
+inline void AeEditorShowWindow(AeEditorState&, bool) {}
+inline bool AeEditorRenderOffscreen(AeEditorState&, const char*) {
+	return false;
+}
+#endif
+
+// --- Spectrum analyzer + level meter (self-contained) ----------------------
+// Audio thread: AeFeedAnalysis() writes a lock-free ring buffer and atomic
+// meter accumulators (no allocation/locks). GUI thread: Process() runs the
+// Hann-windowed FFT + ballistics once per repaint. LUFS/true-peak metering
+// is NOT included (needs BS.1770 K-weighting / oversampling - see AGENTS.md).
+
+inline void AeFftTransform(std::complex<float>* data, int n) noexcept {
+	if (!data || n < 2 || (n & (n - 1)) != 0) return;
+	for (int i = 1, j = 0; i < n; ++i) {
+		int bit = n >> 1;
+		for (; j & bit; bit >>= 1) j ^= bit;
+		j ^= bit;
+		if (i < j) std::swap(data[i], data[j]);
+	}
+	for (int len = 2; len <= n; len <<= 1) {
+		const float ang = -6.2831853f / static_cast<float>(len);
+		const std::complex<float> wlen(std::cos(ang), std::sin(ang));
+		for (int i = 0; i < n; i += len) {
+			std::complex<float> w(1.0f, 0.0f);
+			for (int j = 0; j < len / 2; ++j) {
+				const std::complex<float> u = data[i + j];
+				const std::complex<float> v = data[i + j + len / 2] * w;
+				data[i + j] = u + v;
+				data[i + j + len / 2] = u - v;
+				w *= wlen;
+			}
+		}
+	}
+}
+
+inline void AeMagnitudeSpectrum(const float* samples, int n,
+								float* magnitudes) {
+	if (!samples || !magnitudes || n < 2 || (n & (n - 1)) != 0) return;
+	std::vector<std::complex<float>> buf(static_cast<size_t>(n));
+	float windowSum = 0.0f;
+	for (int i = 0; i < n; ++i) {
+		const float w = 0.5f - 0.5f * std::cos(6.2831853f *
+											   static_cast<float>(i) /
+											   static_cast<float>(n - 1));
+		windowSum += w;
+		buf[static_cast<size_t>(i)] =
+			std::complex<float>(samples[i] * w, 0.0f);
+	}
+	AeFftTransform(buf.data(), n);
+	const float scale = windowSum > 0.0f ? 2.0f / windowSum : 0.0f;
+	for (int k = 0; k <= n / 2; ++k)
+		magnitudes[k] = std::abs(buf[static_cast<size_t>(k)]) * scale;
+}
+
+struct AeSpectrumAnalyzer {
+	int fftSize = 0;
+	double sampleRate = 44100.0;
+	std::unique_ptr<std::atomic<float>[]> ring;
+	uint64_t ringMask = 0;
+	std::atomic<uint64_t> writePos{0};
+	std::vector<float> snapshot, magnitudes, smoothed, peaks;
+
+	void Init(int size = 2048, double sr = 44100.0) {
+		fftSize = 256;
+		while (fftSize < size && fftSize < 16384) fftSize <<= 1;
+		sampleRate = sr > 0.0 ? sr : 44100.0;
+		const size_t ringSize = static_cast<size_t>(fftSize) * 4;
+		ring = std::make_unique<std::atomic<float>[]>(ringSize);
+		for (size_t i = 0; i < ringSize; ++i)
+			ring[i].store(0.0f, std::memory_order_relaxed);
+		ringMask = ringSize - 1;
+		writePos.store(0, std::memory_order_relaxed);
+		snapshot.assign(static_cast<size_t>(fftSize), 0.0f);
+		magnitudes.assign(static_cast<size_t>(fftSize / 2 + 1), 0.0f);
+		smoothed.assign(static_cast<size_t>(fftSize / 2 + 1), 0.0f);
+		peaks.assign(static_cast<size_t>(fftSize / 2 + 1), 0.0f);
+	}
+	void Reset() noexcept {
+		writePos.store(0, std::memory_order_relaxed);
+		for (auto& s : smoothed) s = 0.0f;
+		for (auto& p : peaks) p = 0.0f;
+	}
+	void Push(const float* samples, int count) noexcept {
+		if (!samples || count <= 0 || !ring) return;
+		uint64_t pos = writePos.load(std::memory_order_relaxed);
+		for (int i = 0; i < count; ++i) {
+			ring[static_cast<size_t>(pos & ringMask)].store(
+				samples[i], std::memory_order_relaxed);
+			++pos;
+		}
+		writePos.store(pos, std::memory_order_release);
+	}
+	void Process() {
+		if (fftSize <= 0 || !ring) return;
+		const uint64_t pos = writePos.load(std::memory_order_acquire);
+		const uint64_t avail =
+			pos < static_cast<uint64_t>(fftSize)
+				? pos
+				: static_cast<uint64_t>(fftSize);
+		const int pad = fftSize - static_cast<int>(avail);
+		for (int i = 0; i < pad; ++i) snapshot[static_cast<size_t>(i)] = 0.0f;
+		for (int i = 0; i < static_cast<int>(avail); ++i) {
+			const uint64_t idx = pos - avail + static_cast<uint64_t>(i);
+			snapshot[static_cast<size_t>(pad + i)] =
+				ring[static_cast<size_t>(idx & ringMask)].load(
+					std::memory_order_relaxed);
+		}
+		AeMagnitudeSpectrum(snapshot.data(), fftSize, magnitudes.data());
+		for (size_t k = 0; k < smoothed.size(); ++k) {
+			const float mag = magnitudes[k];
+			float& sm = smoothed[k];
+			sm = mag > sm ? mag : sm + (mag - sm) * 0.25f;
+			float& pk = peaks[k];
+			pk = mag > pk ? mag : pk * 0.985f;
+		}
+	}
+	// Log-band level (20 Hz..20 kHz) in dBFS, floored at -90 dB.
+	float BandLevelDb(int band, int numBands) const noexcept {
+		if (band < 0 || band >= numBands || numBands <= 0 || fftSize <= 0)
+			return -90.0f;
+		const float nyq = static_cast<float>(0.5 * sampleRate);
+		const float hi = 20000.0f < nyq ? 20000.0f : nyq;
+		const float lo = 20.0f;
+		if (hi <= lo) return -90.0f;
+		const double ratio = static_cast<double>(hi) / static_cast<double>(lo);
+		const double f0 = static_cast<double>(lo) *
+						  std::pow(ratio, static_cast<double>(band) / numBands);
+		const double f1 =
+			static_cast<double>(lo) *
+			std::pow(ratio, static_cast<double>(band + 1) / numBands);
+		const double binHz = sampleRate / static_cast<double>(fftSize);
+		int b0 = static_cast<int>(f0 / binHz);
+		int b1 = static_cast<int>(f1 / binHz);
+		if (b1 <= b0) b1 = b0 + 1;
+		if (b0 < 1) b0 = 1;
+		const int maxBin = fftSize / 2;
+		if (b1 > maxBin) b1 = maxBin;
+		float best = 0.0f;
+		for (int b = b0; b <= b1; ++b) {
+			const float m = smoothed[static_cast<size_t>(b)];
+			if (m > best) best = m;
+		}
+		if (best <= 1.0e-9f) return -90.0f;
+		const float db = 20.0f * std::log10(best);
+		return db < -90.0f ? -90.0f : db;
+	}
+};
+
+struct AeLevelMeter {
+	std::atomic<float> peakAccumL{0.0f}, peakAccumR{0.0f};
+	std::atomic<double> sumSqL{0.0}, sumSqR{0.0};
+	std::atomic<uint64_t> count{0};
+	float peakL = 0.0f, peakR = 0.0f, rmsL = 0.0f, rmsR = 0.0f; // GUI-owned
+
+	void Reset() noexcept {
+		peakAccumL.store(0.0f, std::memory_order_relaxed);
+		peakAccumR.store(0.0f, std::memory_order_relaxed);
+		sumSqL.store(0.0, std::memory_order_relaxed);
+		sumSqR.store(0.0, std::memory_order_relaxed);
+		count.store(0, std::memory_order_relaxed);
+		peakL = peakR = rmsL = rmsR = 0.0f;
+	}
+	void PushStereo(const float* l, const float* r, int n) noexcept {
+		if (!l || n <= 0) return;
+		float peakL = peakAccumL.load(std::memory_order_relaxed);
+		float peakR = peakAccumR.load(std::memory_order_relaxed);
+		double sumL = 0.0, sumR = 0.0;
+		for (int i = 0; i < n; ++i) {
+			const float sl = l[i];
+			const float sr = r ? r[i] : sl;
+			const float al = sl < 0.0f ? -sl : sl;
+			const float ar = sr < 0.0f ? -sr : sr;
+			if (al > peakL) peakL = al;
+			if (ar > peakR) peakR = ar;
+			sumL += static_cast<double>(sl) * sl;
+			sumR += static_cast<double>(sr) * sr;
+		}
+		float cur = peakAccumL.load(std::memory_order_relaxed);
+		while (peakL > cur &&
+			   !peakAccumL.compare_exchange_weak(cur, peakL,
+												 std::memory_order_relaxed)) {
+		}
+		cur = peakAccumR.load(std::memory_order_relaxed);
+		while (peakR > cur &&
+			   !peakAccumR.compare_exchange_weak(cur, peakR,
+												 std::memory_order_relaxed)) {
+		}
+		// CAS loops instead of fetch_add: bundles may build as C++14.
+		double curD = sumSqL.load(std::memory_order_relaxed);
+		while (!sumSqL.compare_exchange_weak(curD, curD + sumL,
+											 std::memory_order_relaxed)) {
+		}
+		curD = sumSqR.load(std::memory_order_relaxed);
+		while (!sumSqR.compare_exchange_weak(curD, curD + sumR,
+											 std::memory_order_relaxed)) {
+		}
+		count.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+	}
+	void Process(double dtSeconds = 1.0 / 60.0) noexcept {
+		const float pL = peakAccumL.exchange(0.0f, std::memory_order_relaxed);
+		const float pR = peakAccumR.exchange(0.0f, std::memory_order_relaxed);
+		const double sL = sumSqL.exchange(0.0, std::memory_order_relaxed);
+		const double sR = sumSqR.exchange(0.0, std::memory_order_relaxed);
+		const uint64_t n = count.exchange(0, std::memory_order_relaxed);
+		const float rL = n > 0 ? static_cast<float>(std::sqrt(sL / static_cast<double>(n))) : 0.0f;
+		const float rR = n > 0 ? static_cast<float>(std::sqrt(sR / static_cast<double>(n))) : 0.0f;
+		const double dt = dtSeconds > 0.0 ? dtSeconds : 1.0 / 60.0;
+		const float peakDecay = static_cast<float>(std::exp(-dt / 0.3));
+		const float rmsCoeff = static_cast<float>(1.0 - std::exp(-dt / 0.15));
+		peakL = pL > peakL ? pL : peakL * peakDecay;
+		peakR = pR > peakR ? pR : peakR * peakDecay;
+		rmsL += (rL - rmsL) * rmsCoeff;
+		rmsR += (rR - rmsR) * rmsCoeff;
+	}
+};
+
+// Feed rendered output into the analyzer (mono mixdown) + meter.
+// Audio-thread safe: ring writes + atomic accumulators only.
+inline void AeFeedAnalysis(AeSpectrumAnalyzer& analyzer, AeLevelMeter& meter,
+						   float* const* outs, uint32_t numCh,
+						   uint32_t frames) noexcept {
+	if (!outs || numCh == 0 || frames == 0) return;
+	meter.PushStereo(outs[0], numCh > 1 ? outs[1] : nullptr,
+					 static_cast<int>(frames));
+	float mono[512];
+	for (uint32_t off = 0; off < frames; off += 512) {
+		const uint32_t n = frames - off < 512 ? frames - off : 512;
+		for (uint32_t i = 0; i < n; ++i)
+			mono[i] = numCh > 1 ? 0.5f * (outs[0][off + i] + outs[1][off + i])
+								: outs[0][off + i];
+		analyzer.Push(mono, static_cast<int>(n));
+	}
+}
+
+} // namespace
+
+#endif // AE_FORMAT_CLAP || AE_FORMAT_VST3 || AE_FORMAT_STANDALONE
+
+#if defined(_WIN32)
+// Resolve a bundle-relative asset path ("UI Generation/...") against this
+// module's directory, walking up a few levels (build-tree layouts put the
+// binary under build/bundles/ while assets sit at the bundle root), then
+// falling back to the path as-is (CWD-relative). The returned buffer is
+// reused on the next call - copy it immediately (AeResolveAsset does).
+// Shared by the CLAP and VST3 editors - keep it outside both sections.
+const char* AeAssetPathImpl(void*, const char* rel) {
+	static std::string resolved;
+	if (!rel) return nullptr;
+	char modulePath[MAX_PATH] = {};
+	// Resolve our own module via FROM_ADDRESS: passing a bare function
+	// address to GetModuleFileNameA fails in some hosts (returns 0).
+	HMODULE self = nullptr;
+	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+						   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+					   reinterpret_cast<LPCWSTR>(
+						   reinterpret_cast<void*>(&AeAssetPathImpl)),
+					   &self);
+	const DWORD len = GetModuleFileNameA(
+		self ? self : reinterpret_cast<HMODULE>(&AeAssetPathImpl),
+		modulePath, MAX_PATH);
+	if (len > 0) {
+		std::string dir(modulePath, len);
+		const size_t slash = dir.find_last_of("\\/");
+		if (slash != std::string::npos) {
+			const std::string base = dir.substr(0, slash + 1);
+			// Walk up from the module directory: build-tree layouts nest
+			// the binary several levels below the project root (e.g.
+			// out/build/<preset>/bundles/<cfg>/<name>.vst3/Contents/
+			// <arch>/), while installed bundles carry the assets inside.
+			std::string prefix;
+			for (int level = 0; level <= 12; ++level) {
+				resolved = base + prefix + rel;
+				if (GetFileAttributesA(resolved.c_str()) !=
+					INVALID_FILE_ATTRIBUTES)
+					return resolved.c_str();
+				prefix += "../";
+			}
+		}
+	}
+	resolved = rel;
+	return resolved.c_str();
+}
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+// POSIX (macOS/Linux): same walk-up resolution via dladdr() on this
+// function, which yields the loaded module's path (.dylib/.so, or the
+// standalone executable for the screenshot mode).
+const char* AeAssetPathImpl(void*, const char* rel) {
+	static std::string resolved;
+	if (!rel) return nullptr;
+	Dl_info info{};
+	if (dladdr(reinterpret_cast<void*>(&AeAssetPathImpl), &info) &&
+		info.dli_fname) {
+		std::string dir(info.dli_fname);
+		const std::size_t slash = dir.find_last_of('/');
+		if (slash != std::string::npos) {
+			const std::string base = dir.substr(0, slash + 1);
+			std::string prefix;
+			for (int level = 0; level <= 12; ++level) {
+				resolved = base + prefix + rel;
+				if (access(resolved.c_str(), F_OK) == 0)
+					return resolved.c_str();
+				prefix += "../";
+			}
+		}
+	}
+	resolved = rel;
+	return resolved.c_str();
+}
+#endif
+
 #if defined(AE_FORMAT_CLAP)
 // ---------------------------------------------------------------------------
 // CLAP entry point
@@ -854,6 +3082,7 @@ struct TemplateSynth {
 #include <clap/clap.h>
 #include <clap/entry.h>
 #include <clap/ext/audio-ports.h>
+#include <clap/ext/gui.h>
 #include <clap/ext/params.h>
 #include <clap/ext/state.h>
 #include <clap/ext/note-ports.h>
@@ -887,7 +3116,12 @@ struct Instance {
 	std::vector<double> values;
 	TemplateSynth synth;
 	double sampleRate = 44100.0;
-	Instance() : values(kNumParams, 0.5) {
+	const clap_host_t* host = nullptr;
+	AeEditorState* editor = nullptr;
+	std::vector<uint8_t> changed; // params edited from the GUI (flush events)
+	AeSpectrumAnalyzer analyzer; // fed from PluginProcess (audio thread)
+	AeLevelMeter meter;
+	Instance() : values(kNumParams, 0.5), changed(kNumParams, 0) {
 		for (uint32_t i = 0; i < kNumParams; ++i) values[i] = kParamDefaults[i];
 	}
 };
@@ -899,12 +3133,20 @@ Instance* GetInstance(const clap_plugin_t* plugin) {
 bool PluginInit(const clap_plugin_t*) { return true; }
 
 void PluginDestroy(const clap_plugin_t* plugin) {
-	delete GetInstance(plugin);
+	Instance* inst = GetInstance(plugin);
+	if (inst->editor) {
+		AeEditorDestroyWindow(*inst->editor);
+		delete inst->editor;
+	}
+	delete inst;
 	delete plugin;
 }
 
 bool PluginActivate(const clap_plugin_t* plugin, double sampleRate, uint32_t, uint32_t) {
-	GetInstance(plugin)->sampleRate = sampleRate;
+	Instance* inst = GetInstance(plugin);
+	inst->sampleRate = sampleRate;
+	inst->analyzer.Init(2048, sampleRate);
+	inst->meter.Reset();
 	return true;
 }
 void PluginDeactivate(const clap_plugin_t*) {}
@@ -956,6 +3198,17 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
 			for (uint32_t i = 0; i < process->frames_count; ++i)
 				outCh[i] = kIsSynth ? mono[i] : (inCh ? inCh[i] * gain : 0.0f);
 		}
+	}
+	// Feed the editor spectrum analyzer + meters from the rendered output.
+	if (process->audio_outputs_count > 0 &&
+		process->audio_outputs[0].data32 &&
+		process->audio_outputs[0].channel_count > 0) {
+		float* outs[2] = {process->audio_outputs[0].data32[0],
+						  process->audio_outputs[0].channel_count > 1
+							  ? process->audio_outputs[0].data32[1]
+							  : nullptr};
+		AeFeedAnalysis(inst->analyzer, inst->meter, outs,
+					   outs[1] ? 2u : 1u, process->frames_count);
 	}
 	return CLAP_PROCESS_CONTINUE;
 }
@@ -1026,8 +3279,24 @@ bool ParamsTextToValue(const clap_plugin_t*, clap_id param_id,
 }
 
 void ParamsFlush(const clap_plugin_t* plugin, const clap_input_events_t* in,
-				 const clap_output_events_t*) {
-	ApplyParamEvents(GetInstance(plugin), in);
+				 const clap_output_events_t* out) {
+	Instance* inst = GetInstance(plugin);
+	ApplyParamEvents(inst, in);
+	// Report GUI edits to the host as live param-value events.
+	if (out) {
+		for (uint32_t i = 0; i < kNumParams; ++i) {
+			if (!inst->changed[i]) continue;
+			clap_event_param_value_t ev{};
+			ev.header.type = CLAP_EVENT_PARAM_VALUE;
+			ev.header.flags = CLAP_EVENT_IS_LIVE;
+			ev.header.size = sizeof(ev);
+			ev.param_id = i + 1;
+			ev.cookie = nullptr;
+			ev.value = inst->values[i];
+			out->try_push(out, &ev.header);
+			inst->changed[i] = 0;
+		}
+	}
 }
 
 const clap_plugin_params_t kParamsExt = {
@@ -1100,11 +3369,233 @@ bool NotePortsGet(const clap_plugin_t*, uint32_t index, bool is_input,
 
 const clap_plugin_note_ports_t kNotePortsExt = { NotePortsCount, NotePortsGet };
 
+// --- clap.gui (editor scaffold; Windows embedded window, stub elsewhere) ---
+
+const char* EdName(void*, uint32_t i) { return kParamNames[i]; }
+double EdValue(void* ctx, uint32_t i) {
+	return static_cast<Instance*>(ctx)->values[i];
+}
+double EdMin(void*, uint32_t i) { return kParamMins[i]; }
+double EdMax(void*, uint32_t i) { return kParamMaxs[i]; }
+void EdSetValue(void* ctx, uint32_t i, double real) {
+	Instance* inst = static_cast<Instance*>(ctx);
+	inst->values[i] = real;
+	inst->changed[i] = 1;
+	if (inst->host && inst->host->get_extension) {
+		if (const auto* hp = static_cast<const clap_host_params_t*>(
+				inst->host->get_extension(inst->host, CLAP_EXT_PARAMS)))
+			hp->request_flush(inst->host);
+	}
+}
+int EdSpectrum(void* ctx, float* outDb, int maxBands) {
+	Instance* inst = static_cast<Instance*>(ctx);
+	inst->analyzer.Process();
+	const int bands = maxBands < 48 ? maxBands : 48;
+	for (int i = 0; i < bands; ++i)
+		outDb[i] = inst->analyzer.BandLevelDb(i, bands);
+	return bands;
+}
+void EdLevels(void* ctx, float* peakL, float* peakR, float* rmsL,
+			  float* rmsR) {
+	Instance* inst = static_cast<Instance*>(ctx);
+	inst->meter.Process();
+	*peakL = inst->meter.peakL;
+	*peakR = inst->meter.peakR;
+	*rmsL = inst->meter.rmsL;
+	*rmsR = inst->meter.rmsR;
+}
+
+bool GuiIsApiSupported(const clap_plugin_t*, const char* api, bool is_floating) {
+#if defined(_WIN32)
+	return !is_floating && api && std::strcmp(api, CLAP_WINDOW_API_WIN32) == 0;
+#elif defined(AE_EDITOR_MACOS)
+	return !is_floating && api && std::strcmp(api, CLAP_WINDOW_API_COCOA) == 0;
+#elif defined(AE_EDITOR_LINUX_X11)
+	return !is_floating && api && std::strcmp(api, CLAP_WINDOW_API_X11) == 0;
+#else
+	(void)api;
+	(void)is_floating;
+	return false;
+#endif
+}
+
+bool GuiGetPreferredApi(const clap_plugin_t*, const char** api,
+						bool* is_floating) {
+#if defined(_WIN32)
+	*api = CLAP_WINDOW_API_WIN32;
+	*is_floating = false;
+	return true;
+#elif defined(AE_EDITOR_MACOS)
+	*api = CLAP_WINDOW_API_COCOA;
+	*is_floating = false;
+	return true;
+#elif defined(AE_EDITOR_LINUX_X11)
+	*api = CLAP_WINDOW_API_X11;
+	*is_floating = false;
+	return true;
+#else
+	(void)api;
+	(void)is_floating;
+	return false;
+#endif
+}
+
+bool GuiCreate(const clap_plugin_t* plugin, const char* api, bool is_floating) {
+#if defined(_WIN32) || defined(AE_EDITOR_MACOS) || defined(AE_EDITOR_LINUX_X11)
+#if defined(_WIN32)
+	const char* wantApi = CLAP_WINDOW_API_WIN32;
+#elif defined(AE_EDITOR_MACOS)
+	const char* wantApi = CLAP_WINDOW_API_COCOA;
+#else
+	const char* wantApi = CLAP_WINDOW_API_X11;
+#endif
+	if (is_floating || !api || std::strcmp(api, wantApi) != 0)
+		return false;
+	Instance* inst = GetInstance(plugin);
+	if (inst->editor) return true;
+	auto* st = new AeEditorState();
+	st->title = kPluginName;
+	st->params.count = kNumParams;
+	st->params.name = &EdName;
+	st->params.value = &EdValue;
+	st->params.minValue = &EdMin;
+	st->params.maxValue = &EdMax;
+	st->params.setValue = &EdSetValue;
+	st->params.spectrumBands = &EdSpectrum;
+	st->params.levels = &EdLevels;
+	st->params.assetPath = &AeAssetPathImpl;
+	st->params.ctx = inst;
+	if (!AeEditorCreateWindow(*st, nullptr)) {
+		delete st;
+		return false;
+	}
+	inst->editor = st;
+	return true;
+#else
+	(void)plugin;
+	(void)api;
+	(void)is_floating;
+	return false;
+#endif
+}
+
+void GuiDestroy(const clap_plugin_t* plugin) {
+	Instance* inst = GetInstance(plugin);
+	if (inst->editor) {
+		AeEditorDestroyWindow(*inst->editor);
+		delete inst->editor;
+		inst->editor = nullptr;
+	}
+}
+
+bool GuiSetScale(const clap_plugin_t* plugin, double scale) {
+	Instance* inst = GetInstance(plugin);
+	if (!inst->editor) return false;
+	inst->editor->scale = scale;
+	return true;
+}
+
+bool GuiGetSize(const clap_plugin_t* plugin, uint32_t* width,
+				uint32_t* height) {
+	Instance* inst = GetInstance(plugin);
+	if (!inst->editor) return false;
+	*width = static_cast<uint32_t>(inst->editor->width);
+	*height = static_cast<uint32_t>(inst->editor->height);
+	return true;
+}
+
+bool GuiCanResize(const clap_plugin_t*) { return false; }
+
+bool GuiGetResizeHints(const clap_plugin_t*, clap_gui_resize_hints_t* hints) {
+	hints->can_resize_horizontally = false;
+	hints->can_resize_vertically = false;
+	hints->preserve_aspect_ratio = false;
+	hints->aspect_ratio_width = 0;
+	hints->aspect_ratio_height = 0;
+	return true;
+}
+
+bool GuiAdjustSize(const clap_plugin_t*, uint32_t*, uint32_t*) { return false; }
+
+bool GuiSetSize(const clap_plugin_t* plugin, uint32_t width, uint32_t height) {
+	Instance* inst = GetInstance(plugin);
+	if (!inst->editor) return false;
+	AeEditorResize(*inst->editor, static_cast<int>(width),
+				   static_cast<int>(height));
+	return true;
+}
+
+bool GuiSetParent(const clap_plugin_t* plugin, const clap_window_t* window) {
+#if defined(_WIN32)
+	Instance* inst = GetInstance(plugin);
+	if (!inst->editor || !window ||
+		std::strcmp(window->api, CLAP_WINDOW_API_WIN32) != 0)
+		return false;
+	AeEditorAttachToParent(*inst->editor, window->win32);
+	return true;
+#elif defined(AE_EDITOR_MACOS)
+	Instance* inst = GetInstance(plugin);
+	if (!inst->editor || !window ||
+		std::strcmp(window->api, CLAP_WINDOW_API_COCOA) != 0)
+		return false;
+	AeEditorAttachToParent(*inst->editor, window->cocoa);
+	return true;
+#elif defined(AE_EDITOR_LINUX_X11)
+	Instance* inst = GetInstance(plugin);
+	if (!inst->editor || !window ||
+		std::strcmp(window->api, CLAP_WINDOW_API_X11) != 0)
+		return false;
+	AeEditorAttachToParent(
+		*inst->editor,
+		reinterpret_cast<void*>(static_cast<uintptr_t>(window->x11)));
+	return true;
+#else
+	(void)plugin;
+	(void)window;
+	return false;
+#endif
+}
+
+bool GuiSetTransient(const clap_plugin_t*, const clap_window_t*) { return false; }
+void GuiSuggestTitle(const clap_plugin_t*, const char*) {}
+
+bool GuiShow(const clap_plugin_t* plugin) {
+#if defined(_WIN32) || defined(AE_EDITOR_MACOS) || defined(AE_EDITOR_LINUX_X11)
+	Instance* inst = GetInstance(plugin);
+	if (!inst->editor) return false;
+	AeEditorShowWindow(*inst->editor, true);
+	return true;
+#else
+	(void)plugin;
+	return false;
+#endif
+}
+
+bool GuiHide(const clap_plugin_t* plugin) {
+#if defined(_WIN32) || defined(AE_EDITOR_MACOS) || defined(AE_EDITOR_LINUX_X11)
+	Instance* inst = GetInstance(plugin);
+	if (!inst->editor) return false;
+	AeEditorShowWindow(*inst->editor, false);
+	return true;
+#else
+	(void)plugin;
+	return false;
+#endif
+}
+
+const clap_plugin_gui_t kGuiExt = {
+	GuiIsApiSupported, GuiGetPreferredApi, GuiCreate,   GuiDestroy,
+	GuiSetScale,	   GuiGetSize,		 GuiCanResize, GuiGetResizeHints,
+	GuiAdjustSize,	   GuiSetSize,		 GuiSetParent, GuiSetTransient,
+	GuiSuggestTitle,   GuiShow,			 GuiHide,
+};
+
 const void* PluginGetExtension(const clap_plugin_t*, const char* id) {
 	if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &kAudioPorts;
 	if (std::strcmp(id, CLAP_EXT_PARAMS) == 0) return &kParamsExt;
 	if (std::strcmp(id, CLAP_EXT_STATE) == 0) return &kStateExt;
 	if (std::strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) return &kNotePortsExt;
+	if (std::strcmp(id, CLAP_EXT_GUI) == 0) return &kGuiExt;
 	return nullptr;
 }
 
@@ -1117,12 +3608,15 @@ const clap_plugin_descriptor_t* FactoryGetPluginDescriptor(const clap_plugin_fac
 	return index == 0 ? &kDescriptor : nullptr;
 }
 
-const clap_plugin_t* FactoryCreatePlugin(const clap_plugin_factory_t*, const clap_host_t*,
+const clap_plugin_t* FactoryCreatePlugin(const clap_plugin_factory_t*,
+										 const clap_host_t* host,
 										 const char* plugin_id) {
 	if (std::strcmp(plugin_id, kPluginId) != 0) return nullptr;
 	auto* plugin = new clap_plugin_t{};
 	plugin->desc = &kDescriptor;
-	plugin->plugin_data = new Instance();
+	auto* inst = new Instance();
+	inst->host = host;
+	plugin->plugin_data = inst;
 	plugin->init = PluginInit;
 	plugin->destroy = PluginDestroy;
 	plugin->activate = PluginActivate;
@@ -1176,6 +3670,9 @@ const clap_plugin_entry_t clap_entry = {
 #include "pluginterfaces/base/funknownimpl.h"
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/base/ustring.h"
+#include "pluginterfaces/gui/iplugview.h"
+#include "pluginterfaces/vst/ivstplugview.h"
+#include "base/source/fobject.h"
 
 namespace Steinberg {
 namespace Vst {
@@ -1262,6 +3759,8 @@ public:
 
 	tresult PLUGIN_API setupProcessing(ProcessSetup& setup) SMTG_OVERRIDE {
 		sampleRate_ = setup.sampleRate;
+		analyzer_.Init(2048, setup.sampleRate);
+		meter_.Reset();
 		return kResultOk;
 	}
 
@@ -1309,6 +3808,16 @@ public:
 				outCh[i] = kIsSynth ? mono[static_cast<size_t>(i)]
 									: (inCh ? inCh[i] * gain : 0.0f);
 		}
+		// Feed the editor spectrum analyzer + meters from the output.
+		if (numOutCh > 0) {
+			float* outs[2] = {data.outputs[0].channelBuffers32[0],
+							  numOutCh > 1
+								  ? data.outputs[0].channelBuffers32[1]
+								  : nullptr};
+			AeFeedAnalysis(analyzer_, meter_, outs,
+						   outs[1] ? 2u : 1u,
+						   static_cast<uint32_t>(data.numSamples));
+		}
 		return kResultOk;
 	}
 
@@ -1335,13 +3844,233 @@ public:
 		return kResultOk;
 	}
 
+	// Editor support: createView() is defined after AeEditorView below.
+	IPlugView* PLUGIN_API createView(FIDString name) SMTG_OVERRIDE;
+
+	const char* EditorParamName(uint32_t i) { return kParamNames[i]; }
+	double EditorParamValue(uint32_t i) {
+		auto* p = parameters.getParameter(static_cast<ParamID>(i + 1));
+		return p ? p->toPlain(p->getNormalized()) : kParamDefaults[i];
+	}
+	double EditorParamMin(uint32_t i) { return kParamMins[i]; }
+	double EditorParamMax(uint32_t i) { return kParamMaxs[i]; }
+	void EditorSetParam(uint32_t i, double real) {
+		auto* p = parameters.getParameter(static_cast<ParamID>(i + 1));
+		if (!p) return;
+		p->setNormalized(p->toNormalized(real));
+		if (auto* handler = getComponentHandler())
+			handler->performEdit(static_cast<ParamID>(i + 1),
+								 p->getNormalized());
+	}
+	void EditorBeginParam(uint32_t i) {
+		if (auto* handler = getComponentHandler())
+			handler->beginEdit(static_cast<ParamID>(i + 1));
+	}
+	void EditorEndParam(uint32_t i) {
+		if (auto* handler = getComponentHandler())
+			handler->endEdit(static_cast<ParamID>(i + 1));
+	}
+	int EditorSpectrumBands(float* outDb, int maxBands) {
+		analyzer_.Process();
+		const int bands = maxBands < 48 ? maxBands : 48;
+		for (int i = 0; i < bands; ++i)
+			outDb[i] = analyzer_.BandLevelDb(i, bands);
+		return bands;
+	}
+	void EditorLevels(float* peakL, float* peakR, float* rmsL, float* rmsR) {
+		meter_.Process();
+		*peakL = meter_.peakL;
+		*peakR = meter_.peakR;
+		*rmsL = meter_.rmsL;
+		*rmsR = meter_.rmsR;
+	}
+
 	OBJ_METHODS(AePlugin, SingleComponentEffect)
 	REFCOUNT_METHODS(SingleComponentEffect)
 
 private:
 	double sampleRate_ = 44100.0;
 	TemplateSynth synth_;
+	AeSpectrumAnalyzer analyzer_;
+	AeLevelMeter meter_;
 };
+
+namespace {
+
+const char* AeEdName(void* ctx, uint32_t i) {
+	return static_cast<AePlugin*>(ctx)->EditorParamName(i);
+}
+double AeEdValue(void* ctx, uint32_t i) {
+	return static_cast<AePlugin*>(ctx)->EditorParamValue(i);
+}
+double AeEdMin(void* ctx, uint32_t i) {
+	return static_cast<AePlugin*>(ctx)->EditorParamMin(i);
+}
+double AeEdMax(void* ctx, uint32_t i) {
+	return static_cast<AePlugin*>(ctx)->EditorParamMax(i);
+}
+void AeEdSetValue(void* ctx, uint32_t i, double real) {
+	static_cast<AePlugin*>(ctx)->EditorSetParam(i, real);
+}
+void AeEdBegin(void* ctx, uint32_t i) {
+	static_cast<AePlugin*>(ctx)->EditorBeginParam(i);
+}
+void AeEdEnd(void* ctx, uint32_t i) {
+	static_cast<AePlugin*>(ctx)->EditorEndParam(i);
+}
+int AeEdSpectrum(void* ctx, float* outDb, int maxBands) {
+	return static_cast<AePlugin*>(ctx)->EditorSpectrumBands(outDb, maxBands);
+}
+void AeEdLevels(void* ctx, float* peakL, float* peakR, float* rmsL,
+				float* rmsR) {
+	static_cast<AePlugin*>(ctx)->EditorLevels(peakL, peakR, rmsL, rmsR);
+}
+
+} // namespace
+
+// VST3 editor view: owns the shared AeEditorState window (HWND child on
+// Windows, NSView subview on macOS, X11 child window on Linux).
+class AeEditorView final : public FObject, public IPlugView, public IParameterFinder {
+public:
+	explicit AeEditorView(AePlugin* controller) : controller_(controller) {}
+	~AeEditorView() override {
+		if (state_) {
+			AeEditorDestroyWindow(*state_);
+			delete state_;
+		}
+	}
+
+	tresult PLUGIN_API isPlatformTypeSupported(FIDString type) SMTG_OVERRIDE {
+#if defined(_WIN32)
+		return (type && std::strcmp(type, kPlatformTypeHWND) == 0)
+				   ? kResultTrue
+				   : kResultFalse;
+#elif defined(AE_EDITOR_MACOS)
+		return (type && std::strcmp(type, kPlatformTypeNSView) == 0)
+				   ? kResultTrue
+				   : kResultFalse;
+#elif defined(AE_EDITOR_LINUX_X11)
+		return (type && std::strcmp(type, kPlatformTypeX11EmbedWindowID) == 0)
+				   ? kResultTrue
+				   : kResultFalse;
+#else
+		(void)type;
+		return kResultFalse;
+#endif
+	}
+
+	tresult PLUGIN_API attached(void* parent, FIDString type) SMTG_OVERRIDE {
+#if defined(_WIN32) || defined(AE_EDITOR_MACOS) || defined(AE_EDITOR_LINUX_X11)
+#if defined(_WIN32)
+		const char* wantType = kPlatformTypeHWND;
+#elif defined(AE_EDITOR_MACOS)
+		const char* wantType = kPlatformTypeNSView;
+#else
+		const char* wantType = kPlatformTypeX11EmbedWindowID;
+#endif
+		if (!type || std::strcmp(type, wantType) != 0)
+			return kResultFalse;
+		if (!state_) {
+			state_ = new AeEditorState();
+			state_->title = kPluginName;
+			state_->params.count = kNumParams;
+			state_->params.name = &AeEdName;
+			state_->params.value = &AeEdValue;
+			state_->params.minValue = &AeEdMin;
+			state_->params.maxValue = &AeEdMax;
+			state_->params.setValue = &AeEdSetValue;
+			state_->params.editBegin = &AeEdBegin;
+			state_->params.editEnd = &AeEdEnd;
+			state_->params.spectrumBands = &AeEdSpectrum;
+			state_->params.levels = &AeEdLevels;
+			state_->params.assetPath = &AeAssetPathImpl;
+			state_->params.ctx = controller_;
+		}
+		if (!AeEditorCreateWindow(*state_, parent))
+			return kResultFalse;
+		// No FitToParent here: the host sizes the view via onSize after
+		// attached(); the parent client rect may still be a placeholder.
+		return kResultOk;
+#else
+		(void)parent;
+		(void)type;
+		return kResultFalse;
+#endif
+	}
+
+	tresult PLUGIN_API removed() SMTG_OVERRIDE {
+		if (state_) AeEditorDestroyWindow(*state_);
+		return kResultOk;
+	}
+
+	tresult PLUGIN_API onWheel(float) SMTG_OVERRIDE { return kResultFalse; }
+	tresult PLUGIN_API onKeyDown(char16, int16, int16) SMTG_OVERRIDE {
+		return kResultFalse;
+	}
+	tresult PLUGIN_API onKeyUp(char16, int16, int16) SMTG_OVERRIDE {
+		return kResultFalse;
+	}
+
+	tresult PLUGIN_API getSize(ViewRect* size) SMTG_OVERRIDE {
+		if (!size) return kInvalidArgument;
+		size->left = 0;
+		size->top = 0;
+		// Hosts query the size before attached(): report the design size
+		// (not a placeholder) so the view is created at full size.
+		size->right = state_ ? state_->width
+							 : (kDesignW > 0 ? kDesignW : 640);
+		size->bottom = state_ ? state_->height
+							  : (kDesignH > 0 ? kDesignH : 360);
+		return kResultOk;
+	}
+
+	tresult PLUGIN_API onSize(ViewRect* newSize) SMTG_OVERRIDE {
+		if (!newSize) return kInvalidArgument;
+		if (state_)
+			AeEditorResize(*state_, newSize->getWidth(), newSize->getHeight());
+		return kResultOk;
+	}
+
+	tresult PLUGIN_API onFocus(TBool) SMTG_OVERRIDE { return kResultOk; }
+
+	tresult PLUGIN_API setFrame(IPlugFrame* frame) SMTG_OVERRIDE {
+		frame_ = frame;
+		return kResultOk;
+	}
+
+	tresult PLUGIN_API canResize() SMTG_OVERRIDE { return kResultFalse; }
+	tresult PLUGIN_API checkSizeConstraint(ViewRect*) SMTG_OVERRIDE {
+		return kResultFalse;
+	}
+
+	tresult PLUGIN_API findParameter(int32 xPos, int32 yPos,
+									 ParamID& resultTag) SMTG_OVERRIDE {
+		if (!state_) return kResultFalse;
+		if (state_->hits.empty())
+			PaintAeEditor(state_->canvas, state_->width, state_->height,
+						  state_->title, state_->params, &state_->hits);
+		const int hit = AeEditorHitTest(state_->hits, static_cast<float>(xPos),
+										static_cast<float>(yPos));
+		if (hit < 0) return kResultFalse;
+		resultTag = static_cast<ParamID>(state_->hits[hit].param + 1);
+		return kResultOk;
+	}
+
+	DEF_INTERFACES_2(IPlugView, IParameterFinder, FObject)
+	REFCOUNT_METHODS(FObject)
+	OBJ_METHODS(AeEditorView, FObject)
+
+private:
+	AePlugin* controller_ = nullptr;
+	AeEditorState* state_ = nullptr;
+	IPlugFrame* frame_ = nullptr;
+};
+
+IPlugView* PLUGIN_API AePlugin::createView(FIDString name) {
+	if (name && std::strcmp(name, ViewType::kEditor) == 0)
+		return new AeEditorView(this);
+	return nullptr;
+}
 
 } // namespace Vst
 } // namespace Steinberg
@@ -1584,18 +4313,19 @@ AAX_Result GetEffectDescriptions(AAX_ICollection* outCollection) {
 
 #if defined(AE_FORMAT_AU)
 // ---------------------------------------------------------------------------
-// Audio Unit entry point (AUv2 .component via AUEffectBase; macOS only).
+// Audio Unit entry point (AUv2 .component; macOS only).
 // Requires the AudioUnitSDK (AUBase sources) - see AE_AU_SDK_DIR.
+// Effects use AUEffectBase; synths/MIDI inputs use AUMusicDeviceBase so
+// hosts can send notes (MusicDeviceStartNote -> StartNote/StopNote).
 // ---------------------------------------------------------------------------
 
 #include <AudioUnit/AudioUnit.h>
 #include "AUBase.h"
 #include "AUEffectBase.h"
-
-// Note: AUEffectBase receives no MIDI. Synth/MIDI AU (AUMusicDeviceBase)
-// is not generated yet; AU exports are effects.
+#include "AUMusicDeviceBase.h"
 
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -1693,11 +4423,130 @@ private:
 	float mValues[kNumParams > 0 ? kNumParams : 1];
 };
 
+// Synth/MIDI-input AU: AUMusicDeviceBase receives host notes via
+// StartNote/StopNote (dispatched by the base Render before
+// ProcessBufferLists). Renders the template voice when kIsSynth,
+// otherwise passes input through with the first parameter as gain
+// (same semantics as the CLAP/VST3 templates).
+class AeAUSynth final : public AUMusicDeviceBase {
+public:
+	AeAUSynth(AudioComponentInstanceStorage inInstanceStorage)
+		: AUMusicDeviceBase(inInstanceStorage) {
+		for (uint32_t i = 0; i < kNumParams; ++i)
+			mValues[i] = static_cast<float>(kParamDefaults[i]);
+	}
+
+	ComponentResult Initialize() override {
+		return AUMusicDeviceBase::Initialize();
+	}
+
+	bool SupportsTail() override { return true; }
+	Float64 GetTailTime() override { return 0.0; }
+
+	void StartNote(MusicNoteNumber inNoteNumber,
+				   MusicVelocity inVelocity,
+				   UInt32 /*inInstrumentNumber*/,
+				   UInt32 /*inChannel*/,
+				   MusicTimeStamp /*inNoteDuration*/,
+				   MusicTimeStamp /*inNoteOffset*/) override {
+		mSynth.NoteOn(static_cast<int>(inNoteNumber),
+					  static_cast<float>(inVelocity) / 127.0f);
+	}
+
+	void StopNote(MusicNoteNumber inNoteNumber,
+				  UInt32 /*inChannel*/,
+				  MusicTimeStamp /*inNoteOffset*/) override {
+		mSynth.NoteOff(static_cast<int>(inNoteNumber));
+	}
+
+	void GetParameterInfo(AudioUnitScope inScope,
+						  AudioUnitParameterID inParameterID,
+						  AudioUnitParameterInfo& outParameterInfo) override {
+		if (inScope != kAudioUnitScope_Global || inParameterID < 1 ||
+			inParameterID > kNumParams) {
+			outParameterInfo.name[0] = '\0';
+			outParameterInfo.flags = 0;
+			return;
+		}
+		std::strncpy(outParameterInfo.name, kParamNames[inParameterID - 1],
+					 sizeof(outParameterInfo.name) - 1);
+		outParameterInfo.name[sizeof(outParameterInfo.name) - 1] = '\0';
+		outParameterInfo.unit = UnitFromString(kParamUnits[inParameterID - 1]);
+		outParameterInfo.minValue =
+			static_cast<Float32>(kParamMins[inParameterID - 1]);
+		outParameterInfo.maxValue =
+			static_cast<Float32>(kParamMaxs[inParameterID - 1]);
+		outParameterInfo.defaultValue =
+			static_cast<Float32>(kParamDefaults[inParameterID - 1]);
+		outParameterInfo.flags = kAudioUnitParameterFlag_IsWritable |
+								 kAudioUnitParameterFlag_IsReadable;
+	}
+
+	ComponentResult GetParameter(AudioUnitParameterID inParameterID,
+								 AudioUnitScope inScope,
+								 AudioUnitElementInstance inElement,
+								 Float32& outValue) override {
+		if (inParameterID < 1 || inParameterID > kNumParams)
+			return kAudioUnitErr_InvalidParameter;
+		outValue = mValues[inParameterID - 1];
+		return noErr;
+	}
+
+	ComponentResult SetParameter(AudioUnitParameterID inParameterID,
+								 AudioUnitScope inScope,
+								 AudioUnitElementInstance inElement,
+								 Float32 inValue,
+								 UInt32 inBufferOffsetInFrames) override {
+		if (inParameterID < 1 || inParameterID > kNumParams)
+			return kAudioUnitErr_InvalidParameter;
+		mValues[inParameterID - 1] = inValue;
+		return noErr;
+	}
+
+	ComponentResult ProcessBufferLists(AudioBufferList* inBufferList,
+									   AudioBufferList* outBufferList,
+									   UInt32 inNumFrames,
+									   UInt32 inStartIoCycle) override {
+		const float gain = kNumParams > 0 ? mValues[0] : 1.0f;
+		const double sampleRate =
+			GetOutputElement()->GetStreamFormat().mSampleRate;
+		std::vector<float> mono;
+		if (kIsSynth) {
+			mono.resize(inNumFrames);
+			for (UInt32 i = 0; i < inNumFrames; ++i)
+				mono[i] = mSynth.Next(sampleRate) * gain;
+		}
+		const UInt32 numOut = outBufferList ? outBufferList->mNumberBuffers : 0;
+		for (UInt32 ch = 0; ch < numOut; ++ch) {
+			float* outCh = outBufferList->mBuffers[ch].mData
+				? static_cast<float*>(outBufferList->mBuffers[ch].mData)
+				: nullptr;
+			if (!outCh) continue;
+			const float* inCh =
+				(inBufferList && ch < inBufferList->mNumberBuffers &&
+				 inBufferList->mBuffers[ch].mData)
+					? static_cast<const float*>(inBufferList->mBuffers[ch].mData)
+					: nullptr;
+			for (UInt32 i = 0; i < inNumFrames; ++i)
+				outCh[i] = kIsSynth ? mono[i] : (inCh ? inCh[i] * gain : 0.0f);
+		}
+		return noErr;
+	}
+
+private:
+	float mValues[kNumParams > 0 ? kNumParams : 1];
+	TemplateSynth mSynth;
+};
+
 } // namespace
 
 // Bundle factory referenced by Info.plist (AudioComponents/factoryFunction).
+// Synths/MIDI inputs get the music-device class so hosts can send notes;
+// plain effects get AUEffectBase.
 extern "C" void* AeAUFactory(void* inComponentInstanceStorage) {
-	return new AeAU((AudioComponentInstanceStorage)inComponentInstanceStorage);
+	auto* storage = (AudioComponentInstanceStorage)inComponentInstanceStorage;
+	if (kIsSynth || kMidiInput) return new AeAUSynth(storage);
+	return new AeAU(storage);
 }
 
 #endif // AE_FORMAT_AU
@@ -1714,6 +4563,7 @@ extern "C" void* AeAUFactory(void* inComponentInstanceStorage) {
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -1837,9 +4687,36 @@ bool AeWriteWav(const char* path, const AeWavData& in) {
 	return ok;
 }
 
+// Parameter accessors for the headless editor screenshot (values stay at
+// their defaults; the screenshot only needs the recorded display list).
+const char* AeShotName(void*, uint32_t i) { return kParamNames[i]; }
+double AeShotValue(void*, uint32_t i) { return kParamDefaults[i]; }
+double AeShotMin(void*, uint32_t i) { return kParamMins[i]; }
+double AeShotMax(void*, uint32_t i) { return kParamMaxs[i]; }
+void AeShotSet(void*, uint32_t, double) {}
+
 } // namespace
 
 int main(int argc, char** argv) {
+	// Headless editor screenshot (CI): AE_EDITOR_SCREENSHOT=<path.png>
+	// renders PaintAeEditor offscreen (no window, no X server needed on
+	// Linux) and exits. Lets CI verify the editor on every platform.
+	if (const char* shot = std::getenv("AE_EDITOR_SCREENSHOT");
+		shot && shot[0]) {
+		AeEditorState st;
+		st.title = "@@PLUGIN_NAME@@";
+		st.params.count = kNumParams;
+		st.params.name = &AeShotName;
+		st.params.value = &AeShotValue;
+		st.params.minValue = &AeShotMin;
+		st.params.maxValue = &AeShotMax;
+		st.params.setValue = &AeShotSet;
+		st.params.assetPath = &AeAssetPathImpl;
+		const bool ok = AeEditorRenderOffscreen(st, shot);
+		std::printf("@@PLUGIN_NAME@@ editor screenshot: %s -> %s\n",
+					ok ? "ok" : "FAILED", shot);
+		return ok ? 0 : 1;
+	}
 	const char* inPath = argc > 1 ? argv[1] : nullptr;
 	const char* outPath = argc > 2 ? argv[2] : "@@PLUGIN_NAME@@_standalone.wav";
 
@@ -1925,6 +4802,10 @@ int main(int argc, char** argv) {
 	ReplaceAll(s, "@@PARAM_STEPS@@", stepsInit);
 	ReplaceAll(s, "@@PARAM_UNITS@@", unitsInit);
 	ReplaceAll(s, "@@NUM_PARAMS@@", std::to_string(numParams));
+	ReplaceAll(s, "@@UI_IMAGES@@", uiImagesInit);
+	ReplaceAll(s, "@@NUM_UI_IMAGES@@", std::to_string(uiImages.size()));
+	ReplaceAll(s, "@@DESIGN_W@@", designWInit);
+	ReplaceAll(s, "@@DESIGN_H@@", designHInit);
 	ReplaceAll(s, "@@IS_SYNTH@@", d.isSynth ? "true" : "false");
 	ReplaceAll(s, "@@MIDI_INPUT@@", d.midiInput ? "true" : "false");
 	ReplaceAll(s, "@@FEATURES@@", featuresInit);
@@ -2071,6 +4952,7 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& req) {
 	if (auto r = File::CreateDirectories(dir.Child("source")); !r) return Error(r.Error());
 	if (auto r = File::CreateDirectories(dir.Child("assets")); !r) return Error(r.Error());
 	if (auto r = File::CreateDirectories(dir.Child(".vscode")); !r) return Error(r.Error());
+	if (auto r = File::CreateDirectories(dir.Child(".github")); !r) return Error(r.Error());
 
 	ExportManifest m;
 	m.outputDir = dir;
@@ -2089,6 +4971,9 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& req) {
 	m.presetsFile = dir.Child("CMakePresets.json");
 	m.readmeFile = dir.Child("README-BUILD.md");
 	m.workspaceFile = dir.Child(base.Std() + ".code-workspace");
+	m.aiInstructionsFile = dir.Child("AGENTS.md");
+	m.copilotInstructionsFile =
+		dir.Child(".github").Child("copilot-instructions.md");
 
 	// 4) Write the single source of truth (project + AEUIS).
 	Json doc = req.project.ToJson();
@@ -2150,6 +5035,46 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& req) {
 			}
 		}
 		if (auto r = File::WriteAllText(m.ideShimFile, aePluginText.Std()); !r)
+			return Error(r.Error());
+	}
+	// 5c) Copy the Designer UI asset library into the bundle (unless it
+	// already lives here) so AI assistants opened on this folder can see
+	// the generated backgrounds, plugin UIs and custom elements, then
+	// write the AI instructions (AGENTS.md + Copilot instructions) with a
+	// current inventory of that library.
+	if (!req.uiGenerationDir.Empty() && File::Exists(req.uiGenerationDir) &&
+		File::IsDirectory(req.uiGenerationDir)) {
+		m.uiAssetsDir = dir.Child("UI Generation");
+		if (!SamePath(req.uiGenerationDir, m.uiAssetsDir) &&
+			!CopyDirectoryRecursive(req.uiGenerationDir, m.uiAssetsDir))
+			return Error(String(
+				std::string("failed to copy UI assets from ") +
+				req.uiGenerationDir.ToString().Std()));
+	}
+	// 5d) Copy the ae_ui_slice tool into the bundle (tools/) when provided,
+	// so AI assistants in the IDE workspace can slice elements in place
+	// without hunting for the binary next to the Designer app.
+	if (!req.sliceToolPath.Empty() && File::Exists(req.sliceToolPath) &&
+		!File::IsDirectory(req.sliceToolPath)) {
+		const Path toolsDir = dir.Child("tools");
+		if (auto r = File::CreateDirectories(toolsDir); !r)
+			return Error(r.Error());
+		#if defined(_WIN32)
+				m.sliceToolFile = toolsDir.Child("ae_ui_slice.exe");
+		#else
+				m.sliceToolFile = toolsDir.Child("ae_ui_slice");
+		#endif
+		if (!SamePath(req.sliceToolPath, m.sliceToolFile)) {
+			if (auto r = File::Copy(req.sliceToolPath, m.sliceToolFile); !r)
+				return Error(r.Error());
+		}
+	}
+	{
+		const String aiText =
+			AiInstructionsMd(req, ScanUiAssets(m.uiAssetsDir));
+		if (auto r = File::WriteAllText(m.aiInstructionsFile, aiText.Std()); !r)
+			return Error(r.Error());
+		if (auto r = File::WriteAllText(m.copilotInstructionsFile, aiText.Std()); !r)
 			return Error(r.Error());
 	}
 	if (auto r = File::WriteAllText(m.assetManifest, AssetManifest(req, widgetCount).Std()); !r)

@@ -95,6 +95,11 @@ public:
 	void NoteOn(int /*note*/, float /*velocity*/) noexcept {}
 	void NoteOff(int /*note*/) noexcept {}
 
+	// Magnitude response of channel 0's biquad at freqHz (for editor curves).
+	[[nodiscard]] f32 MagnitudeResponse(f32 freqHz) const noexcept {
+		return biquads_.empty() ? 1.0f : biquads_[0].MagnitudeResponse(freqHz);
+	}
+
 	// Raw-pointer core used by the CLAP/VST3 entry points (zero-copy).
 	// `inputs` and `outputs` may be the same pointers (in-place).
 	void ProcessBlock(const float* const* inputs, float* const* outputs,

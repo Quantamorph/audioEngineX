@@ -7,6 +7,17 @@
 # This whole module is opt-in via AE_BUILD_DESIGNER (default OFF) so the engine
 # itself never links Qt.
 
+if(APPLE)
+	# QtGui still declares the legacy AGL framework, which newer macOS
+	# SDKs no longer stub - let ld also search the system frameworks
+	# (where AGL still ships at runtime) so linking succeeds. Must come
+	# before any target definitions to apply directory-wide.
+	add_link_options("-Wl,-F/System/Library/Frameworks")
+endif()
+
+# UI slicing utility (manifest-driven control extraction).
+add_subdirectory(tools/ui_slice)
+
 # --- Qt-free designer core (always available when the module is enabled) ---
 if(AE_BUILD_SHARED)
 	add_library(ae_designer_core SHARED
@@ -51,7 +62,7 @@ set_target_properties(ae_designer_core PROPERTIES
 # --- Optional Qt6 desktop app ---
 # Pass -DQT6_ROOT=<prefix> (or set CMAKE_PREFIX_PATH) to point at a Qt6 install.
 # The whole engine core stays Qt-free; only ae_designer_app links Qt.
-find_package(Qt6 QUIET COMPONENTS Widgets Network Svg)
+find_package(Qt6 QUIET COMPONENTS Widgets Network Svg Test)
 if(Qt6_FOUND)
 	message(STATUS "audioEngine: Qt6 found - building Designer desktop app")
 	qt_standard_project_setup()
@@ -61,6 +72,22 @@ if(Qt6_FOUND)
 		app/MainWindow.h
 		app/PreviewCanvas.cpp
 		app/PreviewCanvas.h
+		app/ProviderPage.cpp
+		app/ProviderPage.h
+		app/ExporterPage.cpp
+		app/ExporterPage.h
+		app/AssetsPage.cpp
+		app/AssetsPage.h
+		app/SliceReviewDialog.cpp
+		app/SliceReviewDialog.h
+		app/SetupPage.cpp
+		app/SetupPage.h
+		app/DesignerPage.cpp
+		app/DesignerPage.h
+		app/SidebarWidget.cpp
+		app/SidebarWidget.h
+		app/AppMenuBar.cpp
+		app/AppMenuBar.h
 		app/AssetThumbnail.cpp
 		app/AssetThumbnail.h
 		app/RatioBox.cpp
@@ -71,6 +98,49 @@ if(Qt6_FOUND)
 	)
 	target_link_libraries(ae_designer_app PRIVATE ae::designer ae::ai Qt6::Widgets Qt6::Network Qt6::Svg)
 	set_target_properties(ae_designer_app PROPERTIES AUTORCC ON)
+	# GUI subsystem on Windows: end users get no console window. Developers
+	# set AE_DESIGNER_CONSOLE=1 to attach a terminal (see app/main.cpp).
+	set_target_properties(ae_designer_app PROPERTIES WIN32_EXECUTABLE ON)
+	if(APPLE)
+		# .app bundle metadata for the macOS DMG (release workflow). The
+		# bundle is currently unsigned - codesigning/notarization steps
+		# join the workflow once an Apple Developer ID is available.
+		set_target_properties(ae_designer_app PROPERTIES
+			MACOSX_BUNDLE_BUNDLE_NAME "audioEngine X"
+			MACOSX_BUNDLE_GUI_IDENTIFIER "com.audioenginex.designer"
+			MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+			MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
+	endif()
+
+	# Install rules for the end-user installer (packaging/windows): the app
+	# and its core DLL land in bin/ next to the engine DLLs (installed by the
+	# top-level AE_INSTALL_SDK rules) and the Qt runtime deployed below.
+	install(TARGETS ae_designer_app
+		RUNTIME DESTINATION bin
+		BUNDLE DESTINATION .)
+	install(TARGETS ae_designer_core
+		RUNTIME DESTINATION bin
+		LIBRARY DESTINATION bin
+		ARCHIVE DESTINATION lib)
+	qt_generate_deploy_app_script(
+		TARGET ae_designer_app
+		OUTPUT_SCRIPT ae_deploy_script
+		NO_UNSUPPORTED_PLATFORM_ERROR
+		NO_TRANSLATIONS)
+	install(SCRIPT ${ae_deploy_script})
+	if(WIN32)
+		# qt6_deploy_runtime_dependencies (above) copies the Qt DLLs but not
+		# the platform/imageformat plugins with this Qt version - run
+		# windeployqt at install time so `cmake --install` alone yields a
+		# runnable tree (the release workflow's extra windeployqt pass is
+		# then a harmless no-op).
+		get_filename_component(_ae_qt_bin_dir "${Qt6Core_DIR}/../../../bin" ABSOLUTE)
+		install(CODE "
+			if(EXISTS \"${_ae_qt_bin_dir}/windeployqt.exe\")
+				execute_process(COMMAND \"${_ae_qt_bin_dir}/windeployqt.exe\" --release --no-translations --dir \"\${CMAKE_INSTALL_PREFIX}/bin\" \"\${CMAKE_INSTALL_PREFIX}/bin/ae_designer_app.exe\")
+			endif()
+		")
+	endif()
 
 	# M14 Qt app smoke test (offscreen; headless). Proves the Qt shell drives the
 	# core: chat -> generation -> preview -> assets. Skipped with the app if no Qt.
@@ -79,6 +149,22 @@ if(Qt6_FOUND)
 			tests/test_qt_app.cpp
 			app/MainWindow.cpp
 			app/PreviewCanvas.cpp
+			app/ProviderPage.cpp
+			app/ProviderPage.h
+			app/ExporterPage.cpp
+			app/ExporterPage.h
+			app/AssetsPage.cpp
+			app/AssetsPage.h
+			app/SliceReviewDialog.cpp
+			app/SliceReviewDialog.h
+			app/SetupPage.cpp
+			app/SetupPage.h
+			app/DesignerPage.cpp
+			app/DesignerPage.h
+			app/SidebarWidget.cpp
+			app/SidebarWidget.h
+			app/AppMenuBar.cpp
+			app/AppMenuBar.h
 			app/AssetThumbnail.cpp
 			app/RatioBox.cpp
 			app/FlowLayout.cpp
@@ -103,6 +189,49 @@ if(Qt6_FOUND)
 					COMMAND ${CMAKE_COMMAND} -E copy_if_different
 						"${_qt_prefix}/plugins/platforms/${_plat}"
 						"$<TARGET_FILE_DIR:ae_designer_test_qt_app>/platforms/${_plat}")
+			endif()
+		endforeach()
+
+		# QTest smoke tests: navigation (sidebar + View menu) and Plugin Setup
+		# settings persistence (edit -> autosave -> reopen).
+		qt_add_executable(ae_designer_test_qtest
+			tests/test_qtest.cpp
+			app/MainWindow.cpp
+			app/PreviewCanvas.cpp
+			app/ProviderPage.cpp
+			app/ProviderPage.h
+			app/ExporterPage.cpp
+			app/ExporterPage.h
+			app/AssetsPage.cpp
+			app/AssetsPage.h
+			app/SliceReviewDialog.cpp
+			app/SliceReviewDialog.h
+			app/SetupPage.cpp
+			app/SetupPage.h
+			app/DesignerPage.cpp
+			app/DesignerPage.h
+			app/SidebarWidget.cpp
+			app/SidebarWidget.h
+			app/AppMenuBar.cpp
+			app/AppMenuBar.h
+			app/AssetThumbnail.cpp
+			app/RatioBox.cpp
+			app/FlowLayout.cpp
+			app/resources.qrc
+		)
+		target_include_directories(ae_designer_test_qtest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/app)
+		target_link_libraries(ae_designer_test_qtest PRIVATE ae::designer ae::ai Qt6::Widgets Qt6::Network Qt6::Svg Qt6::Test)
+		set_target_properties(ae_designer_test_qtest PROPERTIES AUTORCC ON)
+		add_test(NAME ae_designer_test_qtest COMMAND ae_designer_test_qtest)
+		set_tests_properties(ae_designer_test_qtest PROPERTIES
+			ENVIRONMENT "PATH=${_qt_prefix}/bin;$ENV{PATH}"
+			TIMEOUT 300)
+		foreach(_plat qoffscreen.dll qoffscreend.dll)
+			if(EXISTS "${_qt_prefix}/plugins/platforms/${_plat}")
+				add_custom_command(TARGET ae_designer_test_qtest POST_BUILD
+					COMMAND ${CMAKE_COMMAND} -E copy_if_different
+						"${_qt_prefix}/plugins/platforms/${_plat}"
+						"$<TARGET_FILE_DIR:ae_designer_test_qtest>/platforms/${_plat}")
 			endif()
 		endforeach()
 	endif()

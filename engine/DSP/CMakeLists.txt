@@ -56,6 +56,10 @@ if(AE_BUILD_TESTS)
 	target_link_libraries(ae_dsp_test_biquad PRIVATE ae::dsp)
 	add_test(NAME ae_dsp_test_biquad COMMAND ae_dsp_test_biquad)
 
+	add_executable(ae_dsp_test_spectrum tests/test_spectrum.cpp)
+	target_link_libraries(ae_dsp_test_spectrum PRIVATE ae::dsp)
+	add_test(NAME ae_dsp_test_spectrum COMMAND ae_dsp_test_spectrum)
+
 	add_executable(ae_dsp_test_adsr tests/test_adsr.cpp)
 	target_link_libraries(ae_dsp_test_adsr PRIVATE ae::dsp)
 	add_test(NAME ae_dsp_test_adsr COMMAND ae_dsp_test_adsr)

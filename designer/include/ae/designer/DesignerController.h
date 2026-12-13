@@ -61,6 +61,22 @@ public:
 	// Discards any built widget tree; call BuildWidgetTree to realize it.
 	void SetAeu(const AeuTree& aeu);
 
+	// Ensure the AEUIS contains at least one parameter widget (knob/slider)
+	// so a fresh or still-empty design can be exported: seeds a starter
+	// "Gain" knob under the root when none exists. Returns true if seeded.
+	bool EnsureStarterParameter();
+
+	// Import an ae_ui_slice manifest + slice-report into the AEUIS: each
+	// sliced control becomes a node (knob/slider/button/image) at its
+	// sliced box with imagePath + pivot; parameter-bound kinds receive
+	// sequential parameter indices (ranges from optional manifest
+	// min/max/default/unit/step fields). imageRelDir prefixes the report
+	// file names (e.g. "UI Generation/Custom Ui Elements"). Replaces the
+	// root's children. Returns the number of nodes imported.
+	[[nodiscard]] Result<u32> ImportSliceManifest(const Path& manifestPath,
+												  const Path& reportPath,
+												  const String& imageRelDir);
+
 	// Build (or rebuild) the live widget tree from the current AEUIS. The
 	// controller owns the returned tree's root; previous tree is destroyed.
 	// Returns the root widget (owned by the controller).

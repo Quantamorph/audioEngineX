@@ -36,6 +36,21 @@ struct Color {
 	}
 };
 
+struct Point {
+	f32 x = 0.0f;
+	f32 y = 0.0f;
+
+	constexpr Point() noexcept = default;
+	constexpr Point(f32 x_, f32 y_) noexcept : x(x_), y(y_) {}
+
+	[[nodiscard]] constexpr bool operator==(const Point& o) const noexcept {
+		return x == o.x && y == o.y;
+	}
+	[[nodiscard]] constexpr bool operator!=(const Point& o) const noexcept {
+		return !(*this == o);
+	}
+};
+
 struct Rect {
 	f32 x = 0.0f;
 	f32 y = 0.0f;

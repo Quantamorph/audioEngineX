@@ -80,8 +80,13 @@ void TestDescription() {
 }
 
 void TestVst3Gate() {
-	// Without the SDK configured, the gate is false.
+	// The gate tracks whether the SDK was configured for this build
+	// (CI provides one via AE_VST3_SDK_DIR; local builds may not).
+#if defined(AE_PLUGIN_HAS_VST3)
+	Check(plugin::CanBuildVst3(), "vst3 gate true with sdk");
+#else
 	Check(!plugin::CanBuildVst3(), "vst3 gate false without sdk");
+#endif
 }
 
 } // namespace

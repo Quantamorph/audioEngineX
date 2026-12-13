@@ -1,0 +1,436 @@
+name: Release
+
+# Builds the end-user Windows installer (Designer + deployed Qt runtime +
+# engine SDK) and the SDK archives, then publishes them as GitHub Release
+# assets. Triggered by pushing a version tag (v1.0.0) or manually.
+#
+# Windows installer (Phase 1), Linux AppImage (Phase 3) and macOS DMG
+# (Phase 2, unsigned until an Apple Developer ID is available for
+# signing/notarization) are built here.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-installer:
+    name: Windows installer + SDK
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $v = $env:GITHUB_REF_NAME -replace '^v', ''
+          } else {
+            $v = '0.0.0-dev'
+          }
+          "AE_VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "Version: $v"
+
+      # Real VST3 SDK so tests/examples build .vst3 bundles (same as CI).
+      - name: Fetch VST3 SDK
+        uses: actions/checkout@v4
+        with:
+          repository: steinbergmedia/vst3sdk
+          path: third_party/vst3sdk
+          submodules: recursive
+
+      - name: Setup Python 3.12 (for aqtinstall)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Qt
+        id: qt-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: qt-win64-qtsvg-v4
+
+      - name: Install Qt via aqtinstall
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip aqtinstall
+          for ver_arch in "6.8.1 win64_msvc2022_64" "6.8.0 win64_msvc2022_64" "6.7.3 win64_msvc2019_64" "6.5.3 win64_msvc2022_64"; do
+            set -- $ver_arch
+            echo "=== Trying Qt $1 $2 ==="
+            python -m aqt list-qt windows desktop --arch "$1" || true
+            python -m aqt list-qt windows desktop --modules "$1" "$2" || true
+            if python -m aqt install-qt windows desktop "$1" "$2" -m qtsvg --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 with qtsvg"
+              break
+            fi
+            if python -m aqt install-qt windows desktop "$1" "$2" --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 (no extra modules)"
+              break
+            fi
+          done
+          find "$RUNNER_TEMP/Qt" -name 'Qt6SvgConfig.cmake' || true
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure (Release, Designer + SDK install)
+        shell: bash
+        run: |
+          QT_DIR=$(find "$RUNNER_TEMP/Qt" -type d -path '*/lib/cmake/Qt6' | head -n1 | sed 's|/lib/cmake/Qt6$||')
+          echo "Using Qt from $QT_DIR"
+          echo "QT_DIR=$QT_DIR" >> "$GITHUB_ENV"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAE_BUILD_TESTS=ON \
+            -DAE_BUILD_DESIGNER=ON \
+            -DAE_INSTALL_SDK=ON \
+            -DCMAKE_PREFIX_PATH="$QT_DIR" \
+            -DAE_VST3_SDK_DIR="$GITHUB_WORKSPACE/third_party/vst3sdk"
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --parallel
+
+      - name: Test
+        shell: bash
+        run: ctest --test-dir build --output-on-failure
+
+      # Installs Designer + engine DLLs/SDK into the stage tree and runs
+      # the Qt deploy script (windeployqt) next to the executable.
+      - name: Stage install tree
+        shell: pwsh
+        # NOTE: absolute prefix - the Qt deploy script rejects relative ones.
+        run: cmake --install build --prefix "$PWD\packaging\windows\stage"
+
+      # The CMake deploy script copies the Qt DLLs but (with this Qt
+      # version) not the platform/imageformat plugins - windeployqt is
+      # the reliable way to complete the runtime next to the exe.
+      - name: Deploy Qt runtime (windeployqt)
+        shell: pwsh
+        run: |
+          & "$env:QT_DIR\bin\windeployqt.exe" --release --no-translations --dir "$PWD\packaging\windows\stage\bin" "$PWD\packaging\windows\stage\bin\ae_designer_app.exe"
+          if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
+          Get-ChildItem packaging\windows\stage\bin\platforms
+
+      # Bundle the Steinberg VST3 SDK (fetched above for the tests) into
+      # the installer stage at third_party/vst3sdk - the Designer probes
+      # <install>/third_party/vst3sdk on startup, so .vst3 builds work out
+      # of the box with no separate download. The SDK is GPLv3 (c) Steinberg;
+      # its LICENSE.txt ships inside the tree. Git metadata is stripped.
+      - name: Bundle VST3 SDK
+        shell: pwsh
+        run: |
+          Copy-Item -Recurse third_party\vst3sdk packaging\windows\stage\third_party\vst3sdk
+          Get-ChildItem packaging\windows\stage\third_party\vst3sdk -Recurse -Force -Directory -Filter .git | Remove-Item -Recurse -Force
+          Get-ChildItem packaging\windows\stage\third_party\vst3sdk -Recurse -Force -File -Filter ".git*" | Remove-Item -Force
+          Get-ChildItem packaging\windows\stage\third_party\vst3sdk | Select-Object Name
+
+      - name: Download VC++ redistributable
+        shell: bash
+        run: curl -L -o packaging/windows/vc_redist.x64.exe "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Compile installer
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = (Get-Command ISCC.exe).Source }
+          & $iscc "packaging\windows\audioEngineX.iss" "/DMyAppVersion=$env:AE_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Get-ChildItem packaging\windows\Output
+
+      # Developer channel: the CPack SDK archives (headers + libs +
+      # AEPlugin.cmake) for users who build plugin projects by hand.
+      - name: Package SDK archives (CPack)
+        shell: pwsh
+        working-directory: build
+        run: |
+          cpack -B "$env:GITHUB_WORKSPACE\sdk-out"
+          if ($LASTEXITCODE -ne 0) { throw "cpack failed with exit code $LASTEXITCODE" }
+          Get-ChildItem "$env:GITHUB_WORKSPACE\sdk-out" -File
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: audioEngineX-windows-${{ env.AE_VERSION }}
+          path: |
+            packaging/windows/Output/*.exe
+            sdk-out/**/*.zip
+            sdk-out/**/*.tgz
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            packaging/windows/Output/*.exe
+            sdk-out/**/*.zip
+            sdk-out/**/*.tgz
+
+  linux-appimage:
+    name: Linux AppImage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            v=$(echo "$GITHUB_REF_NAME" | sed 's/^v//')
+          else
+            v="0.0.0-dev"
+          fi
+          echo "AE_VERSION=$v" >> "$GITHUB_ENV"
+          echo "Version: $v"
+
+      # Real VST3 SDK: bundled into the AppImage (same as the Windows
+      # installer) so .vst3 builds work out of the box on Linux too.
+      - name: Fetch VST3 SDK
+        uses: actions/checkout@v4
+        with:
+          repository: steinbergmedia/vst3sdk
+          path: third_party/vst3sdk
+          submodules: recursive
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build libfontconfig1-dev libx11-dev libcairo2-dev libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev
+
+      - name: Setup Python 3.12 (for aqtinstall)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Qt
+        id: qt-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: qt-linux-qtsvg-v1
+
+      - name: Install Qt via aqtinstall
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip aqtinstall
+          for ver_arch in "6.8.1 linux_gcc_64" "6.8.0 linux_gcc_64" "6.7.3 linux_gcc_64"; do
+            set -- $ver_arch
+            echo "=== Trying Qt $1 $2 ==="
+            if python -m aqt install-qt linux desktop "$1" "$2" -m qtsvg --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 with qtsvg"
+              break
+            fi
+            if python -m aqt install-qt linux desktop "$1" "$2" --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 (no extra modules)"
+              break
+            fi
+          done
+          find "$RUNNER_TEMP/Qt" -name 'Qt6SvgConfig.cmake' 2>/dev/null || true
+
+      - name: Configure (Release, Designer + SDK install)
+        shell: bash
+        run: |
+          QT_DIR=$(find "$RUNNER_TEMP/Qt" -type d -path '*/lib/cmake/Qt6' | head -n1 | sed 's|/lib/cmake/Qt6$||')
+          echo "Using Qt from $QT_DIR"
+          echo "QT_DIR=$QT_DIR" >> "$GITHUB_ENV"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAE_BUILD_TESTS=ON \
+            -DAE_BUILD_DESIGNER=ON \
+            -DAE_INSTALL_SDK=ON \
+            -DCMAKE_PREFIX_PATH="$QT_DIR" \
+            -DAE_VST3_SDK_DIR="$GITHUB_WORKSPACE/third_party/vst3sdk"
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --parallel
+
+      - name: Test
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir build --output-on-failure
+
+      # AppDir layout: usr/{bin,lib,share} from the install tree, plus the
+      # .desktop file, icon and bundled VST3 SDK that linuxdeploy expects.
+      # The Designer probes <exeDir>/../third_party/vst3sdk, i.e.
+      # usr/third_party/vst3sdk inside the AppImage.
+      - name: Assemble AppDir
+        shell: bash
+        run: |
+          cmake --install build --prefix "$PWD/AppDir/usr"
+          mkdir -p AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps
+          cp packaging/linux/audioEngineX.desktop AppDir/usr/share/applications/
+          cp packaging/linux/audioEngineX.svg AppDir/usr/share/icons/hicolor/scalable/apps/
+          cp -r third_party/vst3sdk AppDir/usr/third_party/vst3sdk
+          find AppDir/usr/third_party/vst3sdk -name .git -prune -exec rm -rf {} +
+          find AppDir/usr/third_party/vst3sdk -name '.git*' -type f -delete
+          ls AppDir/usr/bin AppDir/usr/third_party/vst3sdk | head -20
+
+      - name: Download linuxdeploy + Qt plugin
+        shell: bash
+        run: |
+          mkdir -p tools
+          curl -L -o tools/linuxdeploy-x86_64.AppImage "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
+          curl -L -o tools/linuxdeploy-plugin-qt-x86_64.AppImage "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage"
+          chmod +x tools/*.AppImage
+
+      # APPIMAGE_EXTRACT_AND_RUN avoids FUSE (unavailable in the runner).
+      # linuxdeploy-plugin-qt deploys the Qt runtime + platform plugins
+      # into the AppDir; --output appimage packs the final .AppImage.
+      - name: Build AppImage
+        shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          export PATH="$PWD/tools:$PATH"
+          export QMAKE="$QT_DIR/bin/qmake"
+          ./tools/linuxdeploy-x86_64.AppImage --appdir AppDir --plugin qt --output appimage
+          ls -la *.AppImage
+          mv audioEngine*.AppImage "audioEngineX-$AE_VERSION-linux-x86_64.AppImage"
+          ls -la *.AppImage
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: audioEngineX-linux-${{ env.AE_VERSION }}
+          path: audioEngineX-*-linux-x86_64.AppImage
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: audioEngineX-*-linux-x86_64.AppImage
+
+  macos-dmg:
+    name: macOS DMG (unsigned)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            v=$(echo "$GITHUB_REF_NAME" | sed 's/^v//')
+          else
+            v="0.0.0-dev"
+          fi
+          echo "AE_VERSION=$v" >> "$GITHUB_ENV"
+          echo "Version: $v"
+
+      # Real VST3 SDK: bundled inside the .app (Contents/third_party) so
+      # .vst3 builds work out of the box - the Designer probes
+      # <exeDir>/../third_party/vst3sdk, i.e. Contents/third_party.
+      - name: Fetch VST3 SDK
+        uses: actions/checkout@v4
+        with:
+          repository: steinbergmedia/vst3sdk
+          path: third_party/vst3sdk
+          submodules: recursive
+
+      - name: Install Ninja
+        shell: bash
+        run: brew install ninja
+
+      - name: Setup Python 3.12 (for aqtinstall)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Qt
+        id: qt-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: qt-mac-qtsvg-v2
+
+      - name: Install Qt via aqtinstall
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip aqtinstall
+          for ver_arch in "6.10.1 clang_64" "6.10.0 clang_64" "6.9.3 clang_64" "6.9.2 clang_64" "6.9.1 clang_64" "6.9.0 clang_64" "6.8.1 clang_64"; do
+            set -- $ver_arch
+            echo "=== Trying Qt $1 $2 ==="
+            if python -m aqt install-qt mac desktop "$1" "$2" -m qtsvg --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 with qtsvg"
+              break
+            fi
+            if python -m aqt install-qt mac desktop "$1" "$2" --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 (no extra modules)"
+              break
+            fi
+          done
+          find "$RUNNER_TEMP/Qt" -name 'Qt6SvgConfig.cmake' 2>/dev/null || true
+
+      - name: Configure (Release, Designer + SDK install)
+        shell: bash
+        run: |
+          QT_DIR=$(find "$RUNNER_TEMP/Qt" -type d -path '*/lib/cmake/Qt6' | head -n1 | sed 's|/lib/cmake/Qt6$||')
+          echo "Using Qt from $QT_DIR"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAE_BUILD_TESTS=ON \
+            -DAE_BUILD_DESIGNER=ON \
+            -DAE_INSTALL_SDK=ON \
+            -DCMAKE_PREFIX_PATH="$QT_DIR" \
+            -DAE_VST3_SDK_DIR="$GITHUB_WORKSPACE/third_party/vst3sdk"
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --parallel
+
+      - name: Test
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir build --output-on-failure
+
+      # Installs the .app bundle (the Qt deploy script runs macdeployqt,
+      # embedding the Qt frameworks), then bundles the VST3 SDK inside
+      # Contents/third_party so it survives dragging the app to
+      # /Applications. NOTE: unsigned build - Gatekeeper requires
+      # right-click -> Open on first launch. Codesigning + notarytool
+      # steps join this job once an Apple Developer ID is available.
+      - name: Assemble bundle + DMG
+        shell: bash
+        run: |
+          cmake --install build --prefix "$PWD/stage"
+          APP=$(ls -d stage/*.app | head -n1)
+          echo "Bundle: $APP"
+          if [ -f stage/bin/ae_ui_slice ]; then cp stage/bin/ae_ui_slice "$APP/Contents/MacOS/"; fi
+          mkdir -p "$APP/Contents/third_party"
+          cp -r third_party/vst3sdk "$APP/Contents/third_party/vst3sdk"
+          find "$APP/Contents/third_party/vst3sdk" -name .git -prune -exec rm -rf {} +
+          find "$APP/Contents/third_party/vst3sdk" -name '.git*' -type f -delete
+          ln -s /Applications stage/Applications
+          hdiutil create -volname "audioEngine X" -srcfolder stage -ov -format UDZO "audioEngineX-$AE_VERSION-macos-arm64.dmg"
+          ls -la *.dmg
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: audioEngineX-macos-${{ env.AE_VERSION }}
+          path: audioEngineX-*-macos-arm64.dmg
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: audioEngineX-*-macos-arm64.dmg

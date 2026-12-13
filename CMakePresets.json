@@ -30,8 +30,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "AE_BUILD_TESTS": "ON",
-        "AE_BUILD_DESIGNER": "ON",
-        "Qt6_DIR": "D:/L.O.G/ui/6.8.3/msvc2022_64/lib/cmake/Qt6"
+        "AE_BUILD_DESIGNER": "ON"
       }
     },
     {
@@ -41,8 +40,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "AE_BUILD_TESTS": "ON",
-        "AE_BUILD_DESIGNER": "ON",
-        "Qt6_DIR": "D:/L.O.G/ui/6.8.3/msvc2022_64/lib/cmake/Qt6"
+        "AE_BUILD_DESIGNER": "ON"
       }
     }
   ],

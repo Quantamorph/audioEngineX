@@ -138,7 +138,7 @@ if(AE_SKIA_DIR)
 		target_compile_definitions(ae_gfx PUBLIC AE_GFX_HAS_SKIA)
 		# Skia headers include each other as <include/core/...>, so the SDK
 		# root (not <root>/include) goes on the include path.
-		target_include_directories(ae_gfx PUBLIC "${AE_SKIA_DIR}")
+		target_include_directories(ae_gfx PUBLIC $<BUILD_INTERFACE:${AE_SKIA_DIR}>)
 		set(_ae_skia_libs "")
 		foreach(_l IN LISTS _ae_skia_libnames)
 			set(_p "${_ae_skia_libdir}/${_ae_skia_prefix}${_l}${_ae_skia_ext}")
@@ -150,12 +150,15 @@ if(AE_SKIA_DIR)
 		if(_ae_skia_fetched)
 			# The fetched prebuilt bundles Chrome's Cr_z_-prefixed zlib while
 			# freetype inside libskia.a references unprefixed inflate symbols;
-			# the shim forwards the four symbols freetype needs.
-			target_sources(ae_gfx PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/SkiaZlibShim.cpp")
+			# the shim forwards the four symbols freetype needs. Link it as
+			# a separate archive AFTER libskia: as a member of libae_gfx.a
+			# (before libskia.a on the link line) GNU ld discards it.
+			add_library(ae_gfx_zlib_shim STATIC "${CMAKE_CURRENT_SOURCE_DIR}/src/SkiaZlibShim.cpp")
+			target_link_libraries(ae_gfx PUBLIC ae_gfx_zlib_shim)
 		endif()
 
 		if(APPLE)
-			foreach(_fw IN ITEMS Foundation CoreGraphics CoreText)
+			foreach(_fw IN ITEMS Foundation CoreGraphics CoreText CoreServices)
 				find_library(_ae_fw_${_fw} ${_fw})
 				if(_ae_fw_${_fw})
 					target_link_libraries(ae_gfx PUBLIC "${_ae_fw_${_fw}}")

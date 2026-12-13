@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=audioEngine X
+GenericName=Audio Plugin Designer
+Comment=Design audio plugins with visual UI tools and export VST3, CLAP, AAX and AU
+Exec=ae_designer_app
+Icon=audioEngineX
+Terminal=false
+Categories=AudioVideo;Audio;Development;
+StartupWMClass=ae_designer_app

@@ -69,6 +69,36 @@ void TestCanvasExtendedCommands() {
 	Check(cmds[2].text != nullptr && cmds[2].text[0] == 'G', "text pointer");
 }
 
+void TestCanvasPath() {
+	gfx::Canvas c;
+	c.Begin();
+	// Filled triangle (EQ-curve area fill shape) and stroked curve polyline.
+	c.FillPath({gfx::Point(0.0f, 10.0f), gfx::Point(10.0f, 0.0f),
+				gfx::Point(20.0f, 10.0f)},
+			   gfx::Color::Rgb(255, 0, 0));
+	c.StrokePath({gfx::Point(0.0f, 5.0f), gfx::Point(10.0f, 5.0f),
+				  gfx::Point(20.0f, 5.0f)},
+				 gfx::Color::Rgb(0, 0, 255), 2.0f);
+	Check(c.CommandCount() == 2, "two path commands");
+
+	const auto& cmds = c.Commands();
+	Check(cmds[0].kind == gfx::ShapeKind::Path, "fill path kind");
+	Check(cmds[0].filled && cmds[0].closed, "fill path is filled+closed");
+	Check(cmds[0].points.size() == 3u, "fill path point count");
+	Check(cmds[0].points[1] == gfx::Point(10.0f, 0.0f), "fill path apex point");
+	Check(cmds[0].color == gfx::Color(255, 0, 0, 255), "fill path color");
+	Check(cmds[1].kind == gfx::ShapeKind::Path, "stroke path kind");
+	Check(!cmds[1].filled && !cmds[1].closed, "stroke path is open stroke");
+	Check(cmds[1].strokeWidth == 2.0f, "stroke path width");
+	Check(cmds[1].points.size() == 3u, "stroke path point count");
+
+	// Degenerate paths record harmlessly (replay skips <2 points).
+	c.Begin();
+	c.FillPath({}, gfx::Color::Rgb(1, 1, 1));
+	c.StrokePath({gfx::Point(1.0f, 1.0f)}, gfx::Color::Rgb(2, 2, 2));
+	Check(c.CommandCount() == 2, "degenerate paths recorded");
+}
+
 void TestReplayStub() {
 	gfx::Canvas c;
 	c.Begin();
@@ -121,6 +151,18 @@ void TestSkiaReplayAndClear() {
 	const SkColor green = bm.getColor(12, 12);
 	Check(SkColorGetR(green) == 0 && SkColorGetG(green) == 255 && SkColorGetB(green) == 0, "skia circle pixel green");
 
+	// Filled path: inside the triangle is painted, outside stays clear.
+	gfx::Canvas pc;
+	pc.Begin();
+	pc.FillPath({gfx::Point(2.0f, 14.0f), gfx::Point(8.0f, 2.0f),
+				 gfx::Point(14.0f, 14.0f)},
+				gfx::Color::Rgb(0, 0, 255));
+	Check(gfx::ReplayToSkia(pc, &canvas), "skia path replay ok");
+	const SkColor blue = bm.getColor(8, 10);
+	Check(SkColorGetB(blue) == 255 && SkColorGetR(blue) == 0, "skia path fill pixel blue");
+	const SkColor outside = bm.getColor(1, 1);
+	Check(SkColorGetB(outside) == 0, "skia path outside pixel untouched");
+
 	// Surface::Clear goes through Skia and must round-trip via GetPixel.
 	gfx::Surface surf;
 	Check(surf.Resize(4, 4), "surface resize");
@@ -136,6 +178,7 @@ int main() {
 	TestCanvasRecords();
 	TestCanvasBeginClears();
 	TestCanvasExtendedCommands();
+	TestCanvasPath();
 	TestReplayStub();
 	TestImageContainer();
 #if defined(AE_GFX_HAS_SKIA)

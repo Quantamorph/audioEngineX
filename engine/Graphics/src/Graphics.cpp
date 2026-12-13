@@ -17,6 +17,7 @@
 #include <include/core/SkData.h>
 #include <include/core/SkFont.h>
 #include <include/core/SkPaint.h>
+#include <include/core/SkPath.h>
 #include <include/core/SkRRect.h>
 #include <include/effects/SkGradientShader.h>
 
@@ -101,6 +102,25 @@ bool ReplayToSkia(const Canvas& canvas, void* skCanvas) noexcept {
 				const SkRect r = SkRect::MakeLTRB(std::min(b.x, b.Right()), std::min(b.y, b.Bottom()),
 												  std::max(b.x, b.Right()), std::max(b.y, b.Bottom()));
 				target->drawRect(r, paint);
+				break;
+			}
+			case ShapeKind::Path: {
+				if (cmd.points.size() < 2) break;
+				SkPath path;
+				path.moveTo(cmd.points[0].x, cmd.points[0].y);
+				for (std::size_t i = 1; i < cmd.points.size(); ++i)
+					path.lineTo(cmd.points[i].x, cmd.points[i].y);
+				if (cmd.closed) path.close();
+				paint.setColor(toColor(cmd.color));
+				if (cmd.filled) {
+					paint.setStyle(SkPaint::kFill_Style);
+				} else {
+					paint.setStyle(SkPaint::kStroke_Style);
+					paint.setStrokeWidth(cmd.strokeWidth);
+					paint.setStrokeCap(SkPaint::kRound_Cap);
+					paint.setStrokeJoin(SkPaint::kRound_Join);
+				}
+				target->drawPath(path, paint);
 				break;
 			}
 			case ShapeKind::Text: {

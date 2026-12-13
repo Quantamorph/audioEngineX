@@ -1,10 +1,17 @@
 // audioEngine Designer - Qt main window implementation (M14, ChatGPT-style).
 
 #include "MainWindow.h"
+#include "AppMenuBar.h"
 #include "AssetThumbnail.h"
+#include "AssetsPage.h"
+#include "DesignerPage.h"
+#include "ExporterPage.h"
 #include "FlowLayout.h"
 #include "PreviewCanvas.h"
+#include "ProviderPage.h"
 #include "RatioBox.h"
+#include "SetupPage.h"
+#include "SidebarWidget.h"
 
 #include <ae/ai/AiPipeline.h>
 #include <ae/ai/FalImageProvider.h>
@@ -16,6 +23,11 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QDialog>
+#include <QDialogButtonBox>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QSignalBlocker>
+#include <QStandardPaths>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -25,6 +37,7 @@
 #include <QFile>
 #include <QCoreApplication>
 #include <QFileDialog>
+#include <QFileSystemWatcher>
 #include <QFileInfo>
 #include <QFrame>
 #include <QFormLayout>
@@ -74,11 +87,13 @@
 #include <QStackedWidget>
 #include <QTextEdit>
 #include <QTimer>
+#include <QDesktopServices>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
 
 #include <algorithm>
+#include <filesystem>
 
 namespace ae::designer {
 
@@ -124,6 +139,176 @@ public:
 
 QString Qs(const ae::String& s) { return QString::fromStdString(s.Std()); }
 
+// Where the first-run downloader installs the VST3 SDK: a per-user data
+// folder (writable even for a Program Files install), independent of the
+// executable location.
+QString DownloadedVst3SdkDir() {
+	return QStandardPaths::writableLocation(
+			   QStandardPaths::GenericDataLocation) +
+		   QStringLiteral("/audioEngineX/third_party/vst3sdk");
+}
+
+// Steinberg VST3 SDK first-run download: the SDK is a git repo with seven
+// submodules (base, cmake, doc, pluginterfaces, public.sdk, tutorials,
+// vstgui), and GitHub tag archives exclude submodule contents - so the
+// downloader fetches one tag zip per repo (all share the same tag) and
+// assembles the full tree. Pinned to the version the engine is tested with.
+constexpr const char* kVst3SdkTag = "v3.8.1_build_84";
+struct Vst3SdkPart {
+	const char* repo;
+	const char* dest; // submodule path inside the SDK root (empty = root)
+};
+constexpr Vst3SdkPart kVst3SdkParts[] = {
+	{"vst3sdk", ""},
+	{"vst3_base", "base"},
+	{"vst3_cmake", "cmake"},
+	{"vst3_doc", "doc"},
+	{"vst3_pluginterfaces", "pluginterfaces"},
+	{"vst3_public_sdk", "public.sdk"},
+	{"vst3_tutorials", "tutorials"},
+	{"vstgui", "vstgui4"},
+};
+constexpr int kNumVst3SdkParts =
+	static_cast<int>(sizeof(kVst3SdkParts) / sizeof(kVst3SdkParts[0]));
+
+// Extract a zip with the platform tool (PowerShell on Windows, ditto on
+// macOS, unzip on Linux). Synchronous; the caller pumps progress between
+// parts. Returns false with a message on failure.
+bool ExtractZipFile(const QString& zip, const QString& destDir, QString& error) {
+	QDir().mkpath(destDir);
+	QProcess proc;
+#if defined(Q_OS_WIN)
+	proc.setProgram(QStringLiteral("powershell"));
+	proc.setArguments(
+		{QStringLiteral("-NoProfile"), QStringLiteral("-ExecutionPolicy"),
+		 QStringLiteral("Bypass"), QStringLiteral("-Command"),
+		 QStringLiteral("Expand-Archive -LiteralPath '%1' "
+						"-DestinationPath '%2' -Force")
+			 .arg(zip, destDir)});
+#elif defined(Q_OS_MACOS)
+	proc.setProgram(QStringLiteral("ditto"));
+	proc.setArguments({QStringLiteral("-x"), QStringLiteral("-k"), zip, destDir});
+#else
+	proc.setProgram(QStringLiteral("unzip"));
+	proc.setArguments(
+		{QStringLiteral("-q"), QStringLiteral("-o"), zip,
+		 QStringLiteral("-d"), destDir});
+#endif
+	proc.start();
+	if (!proc.waitForStarted(10000)) {
+		error = QStringLiteral("Could not start the extraction tool (%1)")
+					.arg(proc.program());
+		return false;
+	}
+	proc.waitForFinished(-1);
+	if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+		error = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+		if (error.isEmpty())
+			error = QStringLiteral("Extraction failed for %1").arg(zip);
+		return false;
+	}
+	return true;
+}
+
+// First existing VST3 SDK location, probed in order: the first-run
+// download folder, the AE_VST3_SDK_DIR env var, then third_party/vst3sdk
+// walking up from the executable directory. The walk covers every layout:
+// Windows/Linux install (<install>/bin -> <install>/third_party, the SDK
+// bundled with audioEngine X), macOS bundle (<App>.app/Contents/MacOS ->
+// Contents/third_party inside the bundle, or <install>/third_party next
+// to the .app) and repo dev builds (<repo>/build/<preset>/bin ->
+// <repo>/third_party). Empty when no SDK is installed anywhere.
+QString FindVst3SdkDir() {
+	const QStringList fixed = {
+		DownloadedVst3SdkDir(),
+		qEnvironmentVariable("AE_VST3_SDK_DIR"),
+	};
+	for (const QString& cand : fixed) {
+		if (!cand.isEmpty() &&
+			QFileInfo::exists(cand + QStringLiteral("/CMakeLists.txt")) &&
+			QFileInfo::exists(cand + QStringLiteral("/public.sdk"))) {
+			return QDir::cleanPath(cand);
+		}
+	}
+	QDir dir(QCoreApplication::applicationDirPath());
+	for (int i = 0; i < 6; ++i) {
+		if (!dir.cdUp()) break;
+		const QString cand =
+			dir.absoluteFilePath(QStringLiteral("third_party/vst3sdk"));
+		if (QFileInfo::exists(cand + QStringLiteral("/CMakeLists.txt")) &&
+			QFileInfo::exists(cand + QStringLiteral("/public.sdk"))) {
+			return QDir::cleanPath(cand);
+		}
+	}
+	return QString();
+}
+
+// Default SDK locations (see FindVst3SdkDir). Fills empty build settings so
+// exported bundles build .vst3/.aaxplugin without manual path setup.
+void ApplyDefaultSdkDirs(designer::DesignerController& controller) {
+	auto& build = controller.GetProject().build;
+	if (build.vst3SdkDir.Empty()) {
+		const QString found = FindVst3SdkDir();
+		if (!found.isEmpty())
+			build.vst3SdkDir = String(found.toStdString());
+	}
+	if (build.aaxSdkDir.Empty()) {
+		// Same walk-up probe as the VST3 SDK (install layout, macOS bundle,
+		// repo dev builds), plus the AE_AAX_SDK_DIR env var.
+		const QString envCand = qEnvironmentVariable("AE_AAX_SDK_DIR");
+		if (!envCand.isEmpty() &&
+			QFileInfo::exists(envCand + QStringLiteral("/Interfaces/AAX.h"))) {
+			build.aaxSdkDir = String(QDir::cleanPath(envCand).toStdString());
+		} else {
+			QDir dir(QCoreApplication::applicationDirPath());
+			for (int i = 0; i < 6 && build.aaxSdkDir.Empty(); ++i) {
+				if (!dir.cdUp()) break;
+				const QString cand = dir.absoluteFilePath(
+					QStringLiteral("third_party/aaxsdk"));
+				if (QFileInfo::exists(
+						cand + QStringLiteral("/Interfaces/AAX.h"))) {
+					build.aaxSdkDir =
+						String(QDir::cleanPath(cand).toStdString());
+				}
+			}
+		}
+	}
+}
+
+// Recursively copy a directory tree (used to migrate a legacy beside-.aeproj
+// UI Generation library into the project folder). Overwrites same-name files.
+bool CopyTreeRecursive(const Path& from, const Path& to) {
+	std::error_code ec;
+	const std::filesystem::path src(from.ToString().Std());
+	const std::filesystem::path dst(to.ToString().Std());
+	std::filesystem::create_directories(dst, ec);
+	if (ec) return false;
+	for (auto it = std::filesystem::recursive_directory_iterator(src, ec);
+		 !ec && it != std::filesystem::recursive_directory_iterator();
+		 it.increment(ec)) {
+		const std::filesystem::path rel =
+			std::filesystem::relative(it->path(), src, ec);
+		if (ec) return false;
+		const std::filesystem::path target = dst / rel;
+		if (it->is_directory(ec)) {
+			std::filesystem::create_directories(target, ec);
+			if (ec) return false;
+		} else if (it->is_regular_file(ec)) {
+			std::filesystem::create_directories(target.parent_path(), ec);
+			std::filesystem::copy_file(
+				it->path(), target,
+				std::filesystem::copy_options::overwrite_existing, ec);
+			if (ec) return false;
+		}
+	}
+	return !ec;
+}
+
+bool DirectoryIsEmpty(const Path& dir) {
+	auto entries = File::ListDirectory(dir);
+	return !entries.HasValue() || entries.Value().empty();
+}
+
 // Remove every item from a layout, recursively deleting widgets held by
 // nested row layouts too (deleting a layout alone orphans its widgets,
 // leaving stale cards visible behind freshly built ones).
@@ -138,305 +323,7 @@ void ClearLayoutItems(QLayout* lay) {
 	}
 }
 
-// Painter-drawn "+" icon, geometrically centered in its pixmap (font glyph
-// centering in QPushButton text drifts off-center, so draw the plus instead).
-QIcon MakePlusIcon(int buttonSize, const QColor& normalColor,
-				   const QColor& activeColor) {
-	auto makePixmap = [&](const QColor& c) {
-		const int px = buttonSize * 2; // 2x for crispness
-		QPixmap pm(px, px);
-		pm.fill(Qt::transparent);
-		QPainter p(&pm);
-		p.setRenderHint(QPainter::Antialiasing);
-		p.setPen(Qt::NoPen);
-		p.setBrush(c);
-		const double len = px * 0.44;
-		const double thick = px * 0.08;
-		const double x = (px - len) / 2.0;
-		const double y = (px - thick) / 2.0;
-		const double r = thick / 2.0;
-		p.drawRoundedRect(QRectF(x, y, len, thick), r, r);
-		p.drawRoundedRect(QRectF(y, x, thick, len), r, r);
-		return pm;
-	};
-	QIcon icon;
-	icon.addPixmap(makePixmap(normalColor), QIcon::Normal);
-	icon.addPixmap(makePixmap(activeColor), QIcon::Active);
-	return icon;
-}
 
-// Painter-drawn triangle (up or down) with rounded corners, for spinbox
-// up/down arrows and combobox dropdown arrows. Drawn at 2x for crispness.
-QPixmap MakeTrianglePixmap(bool up, const QColor& color) {
-	const int w = 24, h = 16;
-	QPixmap pm(w, h);
-	pm.fill(Qt::transparent);
-	QPainter p(&pm);
-	p.setRenderHint(QPainter::Antialiasing);
-	QPolygonF poly;
-	if (up)
-		poly << QPointF(4, 11) << QPointF(20, 11) << QPointF(12, 5);
-	else
-		poly << QPointF(4, 5) << QPointF(20, 5) << QPointF(12, 11);
-	QPainterPath path;
-	path.addPolygon(poly);
-	path.closeSubpath();
-	p.setPen(QPen(color, 2.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-	p.setBrush(color);
-	p.drawPath(path);
-	return pm;
-}
-
-// IDE logo for the sidebar launcher button and the Exporter rows: the real
-// application icon extracted from the installed executable when available,
-// otherwise a simple brand-colored tile with the IDE's short mark.
-QIcon MakeIdeIcon(const QString& id, const QString& exePath,
-				  const QString& logoText) {
-	if (!exePath.isEmpty() && QFileInfo::exists(exePath)) {
-		QFileIconProvider provider;
-		QIcon icon = provider.icon(QFileInfo(exePath));
-		if (!icon.isNull()) return icon;
-		QIcon direct(exePath);
-		if (!direct.isNull()) return direct;
-	}
-	QColor brand = QColor("#5a5a5f");
-	if (id == QStringLiteral("vs2026")) brand = QColor("#5c2d91");
-	else if (id == QStringLiteral("vscode")) brand = QColor("#007acc");
-	else if (id == QStringLiteral("xcode")) brand = QColor("#147ce5");
-	QPixmap pm(64, 64);
-	pm.fill(Qt::transparent);
-	QPainter p(&pm);
-	p.setRenderHint(QPainter::Antialiasing);
-	p.setPen(Qt::NoPen);
-	p.setBrush(brand);
-	p.drawRoundedRect(QRectF(2, 2, 60, 60), 14, 14);
-	p.setPen(Qt::white);
-	QFont font(QStringLiteral("Segoe UI"));
-	font.setPixelSize(26);
-	font.setBold(true);
-	p.setFont(font);
-	p.drawText(pm.rect(), Qt::AlignCenter, logoText);
-	QIcon icon;
-	icon.addPixmap(pm);
-	return icon;
-}
-
-// A single-row strip of variation thumbnails with horizontal scrolling.
-// Tiles are laid out in a QHBoxLayout inside a QScrollArea so the strip never
-// grows wider than its max width — instead a horizontal scrollbar appears.
-// Vertical mouse wheel is translated to horizontal scroll for a ChatGPT-like feel.
-// Edge fade gradients hint that more tiles exist off-screen.
-class VariationStrip final : public QWidget {
-public:
-	explicit VariationStrip(QWidget* parent)
-		: QWidget(parent) {
-		// Hard cap: ~6 tiles visible (6 * 120 + 5 * 10 = 770). Beyond that the
-		// strip scrolls horizontally instead of pushing the dimension card.
-		kMaxWidth_ = 770;
-
-		auto* outer = new QVBoxLayout(this);
-		outer->setContentsMargins(0, 0, 0, 0);
-		outer->setSpacing(0);
-
-		scroll_ = new QScrollArea(this);
-		scroll_->setFrameShape(QFrame::NoFrame);
-		scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-		scroll_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-		// false: the content widget keeps its own explicit size (set in
-		// RebuildVariationList) so tall tiles are never cropped to the viewport.
-		scroll_->setWidgetResizable(false);
-		scroll_->setStyleSheet(
-			"QScrollArea { background:transparent; border:none; }"
-			"QScrollBar:horizontal { height:6px; background:transparent; }"
-			"QScrollBar::handle:horizontal { background:#c8c8ce; border-radius:3px;"
-			" min-width:30px; }"
-			"QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal"
-			" { width:0; }"
-			"QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal"
-			" { background:transparent; }");
-
-		content_ = new QWidget();
-		content_->setStyleSheet("QWidget { background:transparent; }");
-		layout_ = new QHBoxLayout(content_);
-		layout_->setContentsMargins(0, 0, 0, 0);
-		layout_->setSpacing(10);
-		layout_->setAlignment(Qt::AlignLeft);
-
-		scroll_->setWidget(content_);
-		outer->addWidget(scroll_);
-
-		setStyleSheet("QWidget { background:transparent; }");
-
-		// Install event filter for wheel-to-horizontal translation.
-		scroll_->viewport()->installEventFilter(this);
-	}
-
-	QLayout* rowLayout() const { return layout_; }
-	QWidget* content() const { return content_; }
-	QScrollArea* scrollArea() const { return scroll_; }
-
-	QSize sizeHint() const override {
-		int maxH = 0, totalW = 0;
-		for (int i = 0; i < layout_->count(); ++i) {
-			QWidget* w = layout_->itemAt(i)->widget();
-			if (!w) continue;
-			const QSize s = w->sizeHint();
-			maxH = qMax(maxH, s.height());
-			totalW += s.width() + layout_->spacing();
-		}
-		if (layout_->count() > 0) totalW -= layout_->spacing();
-		const QMargins m = contentsMargins();
-		// Clamp width to the max so the strip never pushes sibling widgets.
-		const int clampedW = qMin(totalW + m.left() + m.right(), kMaxWidth_);
-		return QSize(clampedW, qMax(maxH, 68) + m.top() + m.bottom());
-	}
-	QSize minimumSizeHint() const override {
-		// Never demand more than kMaxWidth_ — this is the key fix that prevents
-		// the strip from shifting the Plugin UI Dimension card.
-		QSize s = sizeHint();
-		s.setWidth(qMin(s.width(), kMaxWidth_));
-		return s;
-	}
-
-	bool eventFilter(QObject* obj, QEvent* ev) override {
-		// Translate vertical wheel into horizontal scroll on the viewport.
-		if (obj == scroll_->viewport() && ev->type() == QEvent::Wheel) {
-			auto* we = static_cast<QWheelEvent*>(ev);
-			if (we->angleDelta().y() != 0) {
-				// Scroll the horizontal scrollbar directly by the wheel delta.
-				const int delta = -we->angleDelta().y();
-				scroll_->horizontalScrollBar()->setValue(
-					scroll_->horizontalScrollBar()->value() + delta / 2);
-				// Tiles moved under a stationary cursor: hide all hover
-				// buttons until the next mouse move re-evaluates hover.
-				for (QPushButton* b : findChildren<QPushButton*>(
-						 QStringLiteral("extractBtn")))
-					b->hide();
-				for (QPushButton* b : findChildren<QPushButton*>(
-						 QStringLiteral("elementsBtn")))
-					b->hide();
-				update(); // repaint edge fades
-				return true;
-			}
-		}
-		return QWidget::eventFilter(obj, ev);
-	}
-
-protected:
-	void paintEvent(QPaintEvent*) override {
-		// Draw edge-fade gradients when content overflows horizontally,
-		// hinting to the user that more tiles exist off-screen.
-		const int scrollVal = scroll_->horizontalScrollBar()->value();
-		const int maxScroll = scroll_->horizontalScrollBar()->maximum();
-		const int viewW = scroll_->viewport()->width();
-		const int fadeW = 30; // width of the fade gradient
-
-		QPainter p(this);
-		p.setRenderHint(QPainter::Antialiasing, false);
-
-		// Left fade: visible when scrolled right of position 0.
-		if (scrollVal > 0) {
-			QLinearGradient lg(0, 0, fadeW, 0);
-			lg.setColorAt(0.0, QColor(255, 255, 255, 200));
-			lg.setColorAt(1.0, QColor(255, 255, 255, 0));
-			p.fillRect(0, 0, fadeW, height(), lg);
-		}
-		// Right fade: visible when not scrolled to the end.
-		if (scrollVal < maxScroll) {
-			const int rightEdge = viewW;
-			QLinearGradient rg(rightEdge - fadeW, 0, rightEdge, 0);
-			rg.setColorAt(0.0, QColor(255, 255, 255, 0));
-			rg.setColorAt(1.0, QColor(255, 255, 255, 200));
-			p.fillRect(rightEdge - fadeW, 0, fadeW, height(), rg);
-		}
-	}
-
-private:
-	QWidget* content_ = nullptr;
-	QHBoxLayout* layout_ = nullptr;
-	QScrollArea* scroll_ = nullptr;
-	int kMaxWidth_ = 770;
-};
-
-// Format a preset dimension for the W/H fields: integral values stay integral.
-QString RatioDimText(f32 v) { return QString::number(v, 'g', 6); }
-
-// The 9 Plugin Ratio presets shown in the Designer's right-side module:
-// exact label + exact pixel width/height. The last entry is the editable Custom
-// ratio, which keeps manual W x H entry available.
-struct RatioPreset {
-	QString label;
-	f32 w;
-	f32 h;
-};
-// Preset dimensions are the TRUE output sizes: they are already multiples of 16
-// and inside the [655360, 8294400] px budget, so FalImageProvider::BuildRequest
-// passes them through unchanged and the generated image matches the label.
-static const RatioPreset kRatios[] = {
-	{ QStringLiteral("816 \u00D7 816 (1:1)"), 816.0f, 816.0f },
-	{ QStringLiteral("1072 \u00D7 624 (1.72:1)"), 1072.0f, 624.0f },
-	{ QStringLiteral("608 \u00D7 1088 (0.56:1)"), 608.0f, 1088.0f },
-	{ QStringLiteral("720 \u00D7 928 (0.78:1)"), 720.0f, 928.0f },
-	{ QStringLiteral("928 \u00D7 720 (1.29:1)"), 928.0f, 720.0f },
-	{ QStringLiteral("1024 \u00D7 640 (1.60:1)"), 1024.0f, 640.0f },
-	{ QStringLiteral("1104 \u00D7 608 (1.82:1)"), 1104.0f, 608.0f },
-	{ QStringLiteral("1232 \u00D7 544 (2.26:1)"), 1232.0f, 544.0f },
-	{ QStringLiteral("1376 \u00D7 480 (2.87:1)"), 1376.0f, 480.0f },
-	{ QStringLiteral("1296 \u00D7 800 (1.62:1)"), 1296.0f, 800.0f },
-	{ QStringLiteral("928 \u00D7 720 (1.29:1)"), 928.0f, 720.0f },
-	{ QStringLiteral("1344 \u00D7 496 (2.71:1)"), 1344.0f, 496.0f },
-	{ QStringLiteral("1168 \u00D7 608 (1.92:1)"), 1168.0f, 608.0f },
-	{ QStringLiteral("1168 \u00D7 656 (1.78:1)"), 1168.0f, 656.0f },
-	{ QStringLiteral("1344 \u00D7 496 (2.71:1)"), 1344.0f, 496.0f },
-	{ QStringLiteral("1088 \u00D7 608 (1.79:1)"), 1088.0f, 608.0f },
-	{ QStringLiteral("992 \u00D7 720 (1.38:1)"), 992.0f, 720.0f },
-	{ QStringLiteral("992 \u00D7 1120 (0.89:1)"), 992.0f, 1120.0f },
-	{ QStringLiteral("1040 \u00D7 720 (1.44:1)"), 1040.0f, 720.0f },
-	{ QStringLiteral("1200 \u00D7 576 (2.08:1)"), 1200.0f, 576.0f },
-	{ QStringLiteral("Custom"), 0.0f, 0.0f }, // index 20: user-entered W x H
-};
-static constexpr int kCustomRatioIndex = 20;
-
-// nano-banana-3 accepts only fixed aspect ratios at a resolution tier (no exact
-// pixel sizes), so in nano mode the grid shows its allowed ratios at the locked
-// 1K tier: label + true 1K output dimensions per Google's table. The extreme
-// 4:1, 8:1 and 1:8 ratios are omitted (not useful for plugin UIs).
-static const RatioPreset kNanoRatios[] = {
-	{ QStringLiteral("1493 \u00D7 640 (21:9)"), 1493.0f, 640.0f },
-	{ QStringLiteral("1344 \u00D7 756 (16:9)"), 1344.0f, 756.0f },
-	{ QStringLiteral("1248 \u00D7 832 (3:2)"), 1248.0f, 832.0f },
-	{ QStringLiteral("1152 \u00D7 864 (4:3)"), 1152.0f, 864.0f },
-	{ QStringLiteral("1120 \u00D7 895 (5:4)"), 1120.0f, 895.0f },
-	{ QStringLiteral("1024 \u00D7 1024 (1:1)"), 1024.0f, 1024.0f },
-	{ QStringLiteral("895 \u00D7 1120 (4:5)"), 895.0f, 1120.0f },
-	{ QStringLiteral("864 \u00D7 1152 (3:4)"), 864.0f, 1152.0f },
-	{ QStringLiteral("832 \u00D7 1248 (2:3)"), 832.0f, 1248.0f },
-	{ QStringLiteral("756 \u00D7 1344 (9:16)"), 756.0f, 1344.0f },
-	{ QStringLiteral("512 \u00D7 2048 (1:4)"), 512.0f, 2048.0f },
-};
-static constexpr int kNanoRatioCount =
-	static_cast<int>(std::size(kNanoRatios));
-// Nano preset button ids are offset so a stored variation preset stays
-// unambiguous about which table it came from.
-static constexpr int kNanoIdOffset = 100;
-
-// Index of the preset whose aspect ratio is nearest (log scale) to w:h.
-int NearestPresetIndex(const RatioPreset* table, int count, float w, float h) {
-	if (count <= 0) return 0;
-	const double r = (w > 0.0f && h > 0.0f) ? static_cast<double>(w) / h : 1.0;
-	int best = 0;
-	double bestDiff = 1e100;
-	for (int i = 0; i < count; ++i) {
-		if (table[i].w <= 0.0f || table[i].h <= 0.0f) continue;
-		const double d = std::abs(
-			std::log(r) - std::log(static_cast<double>(table[i].w) / table[i].h));
-		if (d < bestDiff) {
-			bestDiff = d;
-			best = i;
-		}
-	}
-	return best;
-}
 
 // Build a decoder that produces a decoded image at the given aspect ratio, so the
 // decomposer's root panel (and the preview) take that shape. gpt-image-2 custom
@@ -549,28 +436,39 @@ public:
 	int config_timeoutMs = 30000;
 };
 
-// A ChatGPT-style left-sidebar nav button.
-QPushButton* NavButton(const QString& text, QWidget* parent) {
-	auto* b = new QPushButton(text, parent);
-	b->setCursor(Qt::PointingHandCursor);
-	b->setStyleSheet(
-		"QPushButton { text-align:left; border:none; padding:10px 12px;"
-		" border-radius:8px; font-size:14px; color:#202123; background:transparent; }"
-		"QPushButton:hover { background:#ececf1; }"
-		"QPushButton:checked { background:#e8e8ed; }");
-	b->setCheckable(true);
-	b->setFocusPolicy(Qt::NoFocus); // no focus rectangle around the label
-	return b;
-}
-
 } // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
+
+	// Window icon in the title bar (left of "<Project> - audioEngine"): the
+	// AEX core logo mark from the app resources (assets/AEX_CORE_FILL.svg).
+	{
+		QSvgRenderer renderer(QStringLiteral(":/assets/AEX_CORE_FILL.svg"));
+		if (renderer.isValid()) {
+			const QSizeF vb = renderer.viewBoxF().size();
+			QIcon icon;
+			for (int s : {16, 24, 32, 48, 64, 128, 256}) {
+				QPixmap pix(s, s);
+				pix.fill(Qt::transparent);
+				const qreal scale =
+					qMin(static_cast<qreal>(s) / vb.width(),
+						 static_cast<qreal>(s) / vb.height());
+				QRectF target(0, 0, vb.width() * scale, vb.height() * scale);
+				target.moveCenter(QPointF(s / 2.0, s / 2.0));
+				QPainter p(&pix);
+				renderer.render(&p, target);
+				p.end();
+				icon.addPixmap(pix);
+			}
+			setWindowIcon(icon);
+		}
+	}
 
 	// Open maximized: the Designer fills the whole screen on launch. The show() in
 	// main.cpp is what makes the window visible, so the maximized state is applied
 	// there through setWindowState() rather than by showing it from the ctor.
 	controller_.NewProject("Untitled");
+	ApplyDefaultSdkDirs(controller_);
 
 	decomposer_ = std::make_unique<ai::DefaultHeuristicDecomposer>();
 	pipeline_ = std::make_unique<ai::AiPipeline>(
@@ -614,55 +512,26 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 	RefreshDesigner();
 	RefreshSetup();
 	RefreshAssets();
-	RefreshProvider();
+	if (providerPage_) providerPage_->RefreshStatus();
 	SetStatus(projectDirty_ ? "Ready (unsaved changes)" : "Ready");
 }
 
 void MainWindow::BuildMenuBar() {
-	// A slim, audioEngine-tailored menu bar. Height is kept compact so it blends
-	// with the 48px sidebar and does not push the page into a scrollbar.
-	QMenuBar* bar = menuBar();
-	bar->setStyleSheet(
-		"QMenuBar { background:#f7f7f8; spacing:2px; padding:2px 8px; }"
-		"QMenuBar::item { background:transparent; padding:4px 12px; color:#333338;"
-		" border-radius:6px; }"
-		"QMenuBar::item:selected { background:#e6e6ea; }"
-		"QMenu { background:#ffffff; border:1px solid #d9d9e0; padding:4px; }"
-		"QMenu::item { padding:5px 24px; border-radius:4px; }"
-		"QMenu::item:selected { background:#eef0fe; }");
-
-	// ---- File ----
-	QMenu* file = bar->addMenu("File");
-	file->addAction("New Project", this, &MainWindow::OnNewProject);
-	file->addAction("Open Project", this, &MainWindow::OnOpenProject);
-	recentMenu_ = file->addMenu("Open Recent");
-	file->addSeparator();
-	file->addAction("Save", this, &MainWindow::OnSaveProject);
-	file->addAction("Save As", this, &MainWindow::OnSaveProjectAs);
-	file->addSeparator();
-	file->addAction("Close Project", this, &MainWindow::OnCloseProject);
-	RefreshRecentMenu();
-
-	// ---- View (workspace navigation) ----
-	QMenu* view = bar->addMenu("View");
-	view->addAction("Designer", this, [this] { ShowPage(0); });
-	view->addAction("Plugin Setup", this, [this] { ShowPage(1); });
-	view->addAction("Assets", this, [this] { ShowPage(2); });
-	view->addAction("AI Provider", this, [this] { ShowPage(3); });
-	view->addAction("Exporter", this, [this] { ShowPage(4); });
-
-	// ---- Project ----
-	QMenu* project = bar->addMenu("Project");
-	project->addAction("Export Build Bundle", this, &MainWindow::OnExport);
-
-	// ---- Help ----
-	QMenu* help = bar->addMenu("Help");
-	help->addAction("About audioEngine Designer", this, [this] {
-		QMessageBox::about(this, "About audioEngine Designer",
-						   "audioEngine Designer\n\n"
-						   "A reference host that drives the generation UI and "
-						   "persists a plugin project (.aeproj).");
+	appMenuBar_ = new AppMenuBar(menuBar(), this);
+	connect(appMenuBar_, &AppMenuBar::newProjectRequested, this, &MainWindow::OnNewProject);
+	connect(appMenuBar_, &AppMenuBar::openProjectRequested, this, &MainWindow::OnOpenProject);
+	connect(appMenuBar_, &AppMenuBar::saveProjectRequested, this, &MainWindow::OnSaveProject);
+	connect(appMenuBar_, &AppMenuBar::saveProjectAsRequested, this, &MainWindow::OnSaveProjectAs);
+	connect(appMenuBar_, &AppMenuBar::closeProjectRequested, this, &MainWindow::OnCloseProject);
+	connect(appMenuBar_, &AppMenuBar::exportRequested, this, &MainWindow::OnExport);
+	connect(appMenuBar_, &AppMenuBar::licensePluginRequested, this, [this] {
+		QDesktopServices::openUrl(
+			QUrl(QStringLiteral("https://www.audioenginex.com/license-your-plugin")));
 	});
+	connect(appMenuBar_, &AppMenuBar::pageSelected, this,
+			[this](int i) { ShowPage(i); });
+	connect(appMenuBar_, &AppMenuBar::recentProjectSelected, this,
+			[this](const QString& p) { LoadProjectPath(Path(p.toUtf8().toStdString())); });
 }
 
 void MainWindow::UpdateWindowTitle() {
@@ -672,52 +541,113 @@ void MainWindow::UpdateWindowTitle() {
 	setWindowTitle((projectDirty_ ? "* " : "") + qname + " - audioEngine");
 }
 
-void MainWindow::RefreshRecentMenu() {
-	if (!recentMenu_) return;
-	recentMenu_->clear();
-	if (recentProjects_.isEmpty()) {
-		QAction* none = recentMenu_->addAction("(no recent projects)");
-		none->setEnabled(false);
-		return;
-	}
-	for (const Path& p : recentProjects_) {
-		const QString label = QString::fromUtf8(p.ToString().CStr());
-		QAction* act = recentMenu_->addAction(label);
-		act->setData(label);
-		connect(act, &QAction::triggered, this, [this, label] {
-			const std::string utf8 = label.toUtf8().toStdString();
-			LoadProjectPath(Path(utf8));
-		});
-	}
-}
-
-void MainWindow::AddRecentProject(const Path& path) {
-	if (path.Empty()) return;
-	// De-dupe (most-recent-first), then cap.
-	recentProjects_.erase(
-		std::remove(recentProjects_.begin(), recentProjects_.end(), path),
-		recentProjects_.end());
-	recentProjects_.insert(recentProjects_.begin(), path);
-	if (recentProjects_.size() > 8) recentProjects_.resize(8);
-	RefreshRecentMenu();
-}
 
 void MainWindow::SetCurrentProject(const Path& path, const QString& name) {
 	Q_UNUSED(name);
 	projectPath_ = path;
+	UpdateProjectFileWatcher();
+	SyncAssetsContext();
 	projectDirty_ = false;
-	if (!projectPath_.Empty()) AddRecentProject(projectPath_);
+	if (!projectPath_.Empty()) if (appMenuBar_) appMenuBar_->AddRecentProject(projectPath_);
 	UpdateWindowTitle();
 }
 
 void MainWindow::OnNewProject() {
-	bool ok = false;
-	const QString name = QInputDialog::getText(
-		this, "New Project", "Project name:", QLineEdit::Normal, "Untitled", &ok);
-	if (!ok || name.trimmed().isEmpty()) return;
+	// Name + project folder up front: the folder is created and the
+	// .aeproj saved into it immediately, so Assets/UI Generation and
+	// IDE export have a real home from the start (previously this only
+	// renamed the in-memory project and set no folder).
+	QDialog dlg(this);
+	dlg.setWindowTitle(QStringLiteral("New Project"));
+	auto* form = new QFormLayout(&dlg);
+	auto* nameEdit = new QLineEdit(QStringLiteral("Untitled"), &dlg);
+	auto* folderEdit = new QLineEdit(&dlg);
+	auto* browseBtn = new QPushButton(QStringLiteral("Browse..."), &dlg);
+	auto* folderRow = new QHBoxLayout();
+	folderRow->addWidget(folderEdit, 1);
+	folderRow->addWidget(browseBtn);
+	form->addRow(QStringLiteral("Project name:"), nameEdit);
+	form->addRow(QStringLiteral("Project folder:"), folderRow);
+	auto* buttons = new QDialogButtonBox(
+		QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+	form->addRow(buttons);
+	dlg.setMinimumWidth(480);
+
+	const QString docsRoot =
+		QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) +
+		QStringLiteral("/audioEngine Projects");
+	auto sanitize = [](const QString& s) {
+		QString out = s.trimmed();
+		out.replace(QRegularExpression(R"([\\/:*?"<>|])"),
+					QStringLiteral("_"));
+		return out.isEmpty() ? QStringLiteral("Untitled") : out;
+	};
+	// The folder field is the PARENT folder; the project gets its own
+	// subfolder named after it (...\audio plugins\SOTA 32\SOTA 32.aeproj).
+	// A folder already ending in the project name is used as-is.
+	auto withProjectSubfolder = [](const QString& folder,
+								   const QString& projName) {
+		QString clean = folder.trimmed();
+		while (clean.endsWith(QLatin1Char('/')) ||
+			   clean.endsWith(QLatin1Char('\\')))
+			clean.chop(1);
+		const QString last = clean.section(QLatin1Char('/'), -1)
+							   .section(QLatin1Char('\\'), -1);
+		return last == projName ? clean
+								: clean + QLatin1Char('/') + projName;
+	};
+	bool folderEdited = false;
+	auto syncFolder = [&]() {
+		if (folderEdited) return;
+		const QSignalBlocker block(folderEdit);
+		folderEdit->setText(docsRoot + QLatin1Char('/') +
+							sanitize(nameEdit->text()));
+	};
+	syncFolder();
+	connect(nameEdit, &QLineEdit::textChanged, this,
+			[&](const QString&) { syncFolder(); });
+	connect(folderEdit, &QLineEdit::textChanged, this,
+			[&](const QString&) { folderEdited = true; });
+	connect(browseBtn, &QPushButton::clicked, this, [&]() {
+		const QString dir = QFileDialog::getExistingDirectory(
+			&dlg, QStringLiteral("Project Folder"), folderEdit->text());
+		if (!dir.isEmpty()) {
+			const QSignalBlocker block(folderEdit);
+			folderEdited = true;
+			folderEdit->setText(
+				withProjectSubfolder(dir, sanitize(nameEdit->text())));
+		}
+	});
+	connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+	connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+	if (dlg.exec() != QDialog::Accepted) return;
+
+	const QString name = nameEdit->text().trimmed();
+	const QString folder =
+		withProjectSubfolder(folderEdit->text(), sanitize(name));
+	if (name.isEmpty() || folder.isEmpty()) return;
+
+	const Path folderPath(folder.toUtf8().toStdString());
+	const Path projectFile = folderPath.Child(
+		String(sanitize(name).toUtf8().toStdString() + ".aeproj"));
+	if (File::Exists(projectFile) &&
+		QMessageBox::question(
+			this, QStringLiteral("New Project"),
+			QStringLiteral("%1 already exists. Overwrite it?")
+				.arg(QString::fromUtf8(projectFile.ToString().CStr())),
+			QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
+		return;
+	if (auto r = File::CreateDirectories(folderPath); !r) {
+		QMessageBox::warning(this, QStringLiteral("New Project"),
+							 QStringLiteral("Could not create the project folder."));
+		return;
+	}
 
 	controller_.NewProject(name.toUtf8().toStdString());
-	projectPath_ = Path();
+	ApplyDefaultSdkDirs(controller_);
+	controller_.GetProject().build.projectFolder =
+		String(folder.toUtf8().toStdString());
+	projectPath_ = projectFile;
 	projectDirty_ = false;
 	session_.reset();
 	UpdateSessionPath();
@@ -725,14 +655,23 @@ void MainWindow::OnNewProject() {
 	LoadSession();
 	RebuildVariationList(false);
 	hasGenerated_ = false;
-	OnRatioSelected(0); // fresh project: default preset (816x816), cleared preview
+	designerPage_->OnRatioSelected(DesignerPage::kDefaultRatioIndex); // fresh project: default preset card (1072x624), no image
 	RefreshDesigner();
 	RefreshSetup();
 	RefreshAssets();
-	RefreshProvider();
+	if (providerPage_) providerPage_->RefreshStatus();
 	ShowPage(0);
 	UpdateWindowTitle();
-	SetStatus("New project created");
+	// Persist immediately so the folder is a real project home (asset
+	// library root, external-edit watcher and IDE export attach to it).
+	if (controller_.SaveProject(projectPath_)) {
+		if (appMenuBar_) appMenuBar_->AddRecentProject(projectPath_);
+		SetStatus(QStringLiteral("New project created in %1").arg(folder));
+	} else {
+		projectDirty_ = true;
+		SetStatus(QStringLiteral("New project created (could not save to %1)")
+					  .arg(folder));
+	}
 }
 
 void MainWindow::OnOpenProject() {
@@ -746,33 +685,88 @@ void MainWindow::OnOpenProject() {
 }
 
 void MainWindow::OnOpenRecent() {
-	if (recentProjects_.isEmpty()) return;
-	LoadProjectPath(recentProjects_.front());
+	if (!appMenuBar_ || appMenuBar_->RecentProjects().isEmpty()) return;
+	LoadProjectPath(appMenuBar_->RecentProjects().front());
+}
+
+void MainWindow::BeginLoading(const QString& title) {
+	if (loadProgress_) return;
+	loadProgress_ = new QProgressDialog(title, QString(), 0, 100, this);
+	loadProgress_->setWindowTitle(QStringLiteral("audioEngine"));
+	loadProgress_->setWindowModality(Qt::ApplicationModal);
+	// Appear only for genuinely long loads; small projects never flash it.
+	loadProgress_->setMinimumDuration(250);
+	loadProgress_->setAutoClose(false);
+	loadProgress_->setAutoReset(false);
+	loadProgress_->setCancelButton(nullptr);
+	loadProgress_->setValue(0);
+	projectLoading_ = true;
+	if (assetsPage_) {
+		assetsPage_->SetLoading(true);
+		assetsPage_->SetProgressCallback(
+			[this](int value, int maximum, const QString& step) {
+				UpdateLoading(step, value, maximum);
+			});
+	}
+}
+
+void MainWindow::UpdateLoading(const QString& step, int value, int maximum) {
+	if (!loadProgress_) return;
+	const int max = qMax(1, maximum);
+	loadProgress_->setLabelText(step);
+	loadProgress_->setMaximum(max);
+	loadProgress_->setValue(qMin(value, max));
+	// Repaint the dialog and keep the UI thread pumping (without delivering
+	// user input, so clicks cannot re-enter the load) - the window stays
+	// responsive instead of hanging on big media loads.
+	QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+}
+
+void MainWindow::EndLoading() {
+	if (assetsPage_) {
+		assetsPage_->SetProgressCallback(nullptr);
+		assetsPage_->SetLoading(false);
+	}
+	projectLoading_ = false;
+	if (loadProgress_) {
+		loadProgress_->close();
+		delete loadProgress_;
+		loadProgress_ = nullptr;
+	}
 }
 
 void MainWindow::LoadProjectPath(const Path& path) {
+	BeginLoading(QStringLiteral("Loading project..."));
+	UpdateLoading(QStringLiteral("Loading project file..."), 0, 1);
 	if (!controller_.LoadProject(path)) {
+		EndLoading();
 		QMessageBox::warning(this, "Open Project",
 							 "Could not open the selected project file.");
 		return;
 	}
+	UpdateLoading(QStringLiteral("Loading project file..."), 1, 1);
+	ApplyDefaultSdkDirs(controller_);
 	projectPath_ = path;
 	projectDirty_ = false;
-	AddRecentProject(path);
+	if (appMenuBar_) appMenuBar_->AddRecentProject(path);
 
 	// Rebuild the session bound to this project's own .aigen library.
 	session_.reset();
 	UpdateSessionPath();
 	session_ = std::make_unique<ai::GenerationSession>(*pipeline_);
 	hasGenerated_ = false; // LoadSession re-derives it from this project's variations
+	UpdateLoading(QStringLiteral("Loading assets and generated images..."), 0, 1);
 	LoadSession();
+	UpdateLoading(QStringLiteral("Building variation thumbnails..."), 0, 1);
 	RebuildVariationList(false);
 	RefreshDesigner();
 	RefreshSetup();
+	UpdateLoading(QStringLiteral("Building asset gallery..."), 0, 1);
 	RefreshAssets();
-	RefreshProvider();
+	if (providerPage_) providerPage_->RefreshStatus();
 	ShowPage(0);
 	UpdateWindowTitle();
+	EndLoading();
 	SetStatus("Opened project");
 }
 
@@ -808,8 +802,10 @@ void MainWindow::SaveProjectTo(const Path& path, bool deriveName) {
 		return;
 	}
 	projectPath_ = path;
+	UpdateProjectFileWatcher();
+	SyncAssetsContext();
 	projectDirty_ = false;
-	AddRecentProject(path);
+	if (appMenuBar_) appMenuBar_->AddRecentProject(path);
 	UpdateSessionPath(); // keep the .aigen beside the saved project
 	SaveSession();
 	UpdateWindowTitle();
@@ -818,6 +814,7 @@ void MainWindow::SaveProjectTo(const Path& path, bool deriveName) {
 
 void MainWindow::OnCloseProject() {
 	controller_.NewProject("Untitled");
+	ApplyDefaultSdkDirs(controller_);
 	projectPath_ = Path();
 	projectDirty_ = false;
 	session_.reset();
@@ -826,419 +823,38 @@ void MainWindow::OnCloseProject() {
 	LoadSession();
 	RebuildVariationList(false);
 	hasGenerated_ = false;
-	OnRatioSelected(0); // fresh project: default preset (816x816), cleared preview
+	designerPage_->OnRatioSelected(DesignerPage::kDefaultRatioIndex); // fresh project: default preset card (1072x624), no image
 	RefreshDesigner();
 	RefreshSetup();
 	RefreshAssets();
-	RefreshProvider();
+	if (providerPage_) providerPage_->RefreshStatus();
 	ShowPage(0);
 	UpdateWindowTitle();
 	SetStatus("Project closed");
 }
 
 void MainWindow::BuildSidebar() {
-	sidebar_ = new QWidget(this);
-	sidebar_->setFixedWidth(248);
-	sidebar_->setStyleSheet("QWidget#sidebar { background:#f7f7f8; }");
-	sidebar_->setObjectName("sidebar");
-	auto* v = new QVBoxLayout(sidebar_);
-	v->setContentsMargins(12, 14, 12, 14);
-	v->setSpacing(6);
-
-	auto* navHeader = new QLabel(sidebar_);
-	navHeader->setToolTip(QStringLiteral("audioEngine X"));
-	{
-		QSvgRenderer renderer(QStringLiteral(":/assets/audioEngineX.svg"));
-		if (renderer.isValid()) {
-			const QSizeF vb = renderer.viewBoxF().size();
-			const qreal dpr = navHeader->devicePixelRatioF();
-			const int logicalH = 66;
-			const int logicalW =
-				static_cast<int>(logicalH * vb.width() / vb.height() + 0.5);
-			QPixmap pix(static_cast<int>(logicalW * dpr + 0.5),
-						static_cast<int>(logicalH * dpr + 0.5));
-			pix.setDevicePixelRatio(dpr);
-			pix.fill(Qt::transparent);
-			QPainter p(&pix);
-			renderer.render(&p, QRectF(0, 0, logicalW, logicalH));
-			p.end();
-			navHeader->setPixmap(pix);
-		} else {
-			navHeader->setText(QStringLiteral("audioEngine X"));
-		}
-	}
-	navHeader->setStyleSheet("padding:4px 0px 36px;");
-	v->addWidget(navHeader);
-
-	auto* designerBtn = NavButton("Designer", sidebar_);
-	auto* setupBtn = NavButton("Plugin Setup", sidebar_);
-	auto* assetsBtn = NavButton("Assets", sidebar_);
-	auto* providerBtn = NavButton("AI Provider", sidebar_);
-	auto* exporterBtn = NavButton("Exporter", sidebar_);
-	v->addWidget(designerBtn);
-	v->addWidget(setupBtn);
-	v->addWidget(assetsBtn);
-	v->addWidget(providerBtn);
-	v->addWidget(exporterBtn);
-
-	connect(designerBtn, &QPushButton::clicked, this, [this]() { ShowPage(0); });
-	connect(setupBtn, &QPushButton::clicked, this, [this]() { ShowPage(1); });
-	connect(assetsBtn, &QPushButton::clicked, this, [this]() { ShowPage(2); });
-	connect(providerBtn, &QPushButton::clicked, this, [this]() { ShowPage(3); });
-	connect(exporterBtn, &QPushButton::clicked, this, [this]() { ShowPage(4); });
-
-	// ShowPage() keeps the checked (highlighted) button in sync, whether
-	// the page was chosen here or from the View menu.
-	navButtons_ = { designerBtn, setupBtn, assetsBtn, providerBtn, exporterBtn };
-	designerBtn->setChecked(true);
-
-	v->addStretch();
-
-	// Bottom-of-sidebar IDE launcher: shows the chosen IDE's logo + name and
-	// launches it (with a freshly exported build bundle) when clicked.
-	ideLauncher_ = new QPushButton(sidebar_);
-	ideLauncher_->setCursor(Qt::PointingHandCursor);
-	ideLauncher_->setStyleSheet(
-		"QPushButton { text-align:left; border:1px solid #d9d9e0; border-radius:10px;"
-		" padding:10px 12px; font-size:13px; color:#202123; background:#ffffff; }"
-		"QPushButton:hover { background:#f0f0f3; }");
-	connect(ideLauncher_, &QPushButton::clicked, this, &MainWindow::OnLaunchIde);
-	v->addWidget(ideLauncher_);
-	RefreshIdeLauncher();
-
+	sidebar_ = new SidebarWidget(this);
+	connect(sidebar_, &SidebarWidget::pageSelected, this,
+			[this](int i) { ShowPage(i); });
+	connect(sidebar_, &SidebarWidget::launchIdeRequested, this, &MainWindow::OnLaunchIde);
 	statusBar()->setStyleSheet("QStatusBar { background:transparent; color:#8a8a8f; }");
 }
 
 void MainWindow::BuildDesignerPage() {
-	auto* page = new QWidget(stack_);
-	page->setStyleSheet("QWidget { background:#ffffff; }");
-	auto* v = new QVBoxLayout(page);
-	v->setContentsMargins(0, 0, 0, 0);
-	v->setSpacing(0);
-
-	// Scrollable conversation area (preview + chat log + variations).
-	auto* scroll = new QScrollArea(page);
-	scroll->setWidgetResizable(true);
-	scroll->setFrameShape(QFrame::NoFrame);
-	// Keep the area scrollable if the content ever overflows, but hide the
-	// vertical scrollbar so the page still looks fixed and clean.
-	scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-	scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-	scroll->setStyleSheet("QScrollArea { background:#ffffff; }");
-	auto* inner = new QWidget(scroll);
-	auto* col = new QVBoxLayout(inner);
-	col->setAlignment(Qt::AlignHCenter);
-	col->setContentsMargins(24, 0, 24, 0);
-	col->setSpacing(8);
-
-	// Center row: the plugin preview on the left, the Plugin Ratios module on the
-	// right. The preview reshapes to the chosen ratio before generation.
-	auto* centerRow = new QHBoxLayout();
-	centerRow->setAlignment(Qt::AlignCenter);
-	centerRow->setSpacing(20);
-	// Push the preview, variations strip and dimension card down as a group.
-	centerRow->setContentsMargins(0, 8, 0, 0);
-
-	preview_ = new PreviewCanvas(inner);
-
-	// Left column: the plugin preview with the variation strip directly beneath it.
-	// This sits to the LEFT of the Plugin UI Dimension module and above the chat,
-	// so the strip no longer adds height below the card (which pushed the page into
-	// scrolling). The variation list widget is retained only as a controller hook;
-	// the visible strip is a plain row of child widgets so no viewport background
-	// can appear.
-	variationList_ = new QListWidget(inner);
-	variationList_->setVisible(false);
-	auto* leftCol = new QWidget(inner);
-	auto* leftColLayout = new QVBoxLayout(leftCol);
-	leftColLayout->setContentsMargins(0, 0, 0, 0);
-	leftColLayout->setSpacing(8);
-	leftColLayout->addWidget(preview_, 1, Qt::AlignVCenter);
-
-	// A single-row horizontal strip of variation thumbnails with its own slim
-	// rounded scrollbar; tiles scroll horizontally when they exceed the max width.
-	auto* slotScroll = new VariationStrip(leftCol);
-	slotStrip_ = slotScroll->content();
-	slotRow_ = slotScroll->rowLayout();
-	slotScroll_ = slotScroll;
-	// Push the thumbnail strip down so it sits clearly below the preview.
-	slotScroll->setContentsMargins(0, 60, 0, 0);
-	// Cap the strip width so it never pushes the dimension card sideways.
-	slotScroll->setMaximumWidth(770);
-	leftColLayout->addWidget(slotScroll, 0, Qt::AlignHCenter);
-
-	centerRow->addWidget(leftCol, 1, Qt::AlignVCenter);
-
-	auto* ratioCard = new QFrame(inner);
-	// Pin the width directly: the FlowLayout content hint is small and the row's
-	// stretch goes to the preview, so size policies alone don't widen the card.
-	// Narrow on purpose so the preset grid stacks into a tall, vertical column.
-	ratioCard->setFixedWidth(314);
-	ratioCard->setStyleSheet(
-		"QFrame#ratioCard { background:#e6e2df; border:none; border-radius:14px; }");
-	ratioCard->setObjectName(QStringLiteral("ratioCard"));
-	auto* ratioCol = new QVBoxLayout(ratioCard);
-	ratioCol->setContentsMargins(2, 8, 2, 13);
-	ratioCol->setSpacing(6);
-	auto* ratioTitle = new QLabel("Plugin UI Dimension", ratioCard);
-	ratioTitle->setStyleSheet(
-		"color:#202123; font-size:15px; font-weight:600; border:none;"
-		" background:transparent; padding:0;");
-	ratioCol->addWidget(ratioTitle, 0, Qt::AlignHCenter);
-
-	// Visual preset boxes: each is a checkable button whose face is a rectangle
-	// drawn at the preset's real aspect ratio, with the preset name inside it.
-	// A flow widget reflows the boxes to the available width, so the card adapts
-	// when the window is resized.
-	ratioGroup_ = new QButtonGroup(this);
-	ratioGroup_->setExclusive(true);
-	// The white box the presets live in. A plain vertical box layout stacks every
-	// preset top-to-bottom and reports the correct height, so all 9 tiles show.
-	auto* presetHost = new QFrame(ratioCard);
-	presetHost->setStyleSheet("background:transparent;");
-	// Horizontal minimum only: the flow can still wrap, but its width tracks the
-	// narrow card, so every preset lands on its own row and the card grows tall.
-	auto* presetFlow = new FlowLayout(presetHost, 2, 6, 6);
-	presetFlow->setRowAlignment(Qt::AlignHCenter);
-	// Masonry (honeycomb-style) packing in 3 columns so the tall 5:9 preset
-	// doesn't inflate the card height. Set to 0 to fall back to the grid.
-	presetFlow->setMasonry(3);
-	// The preset boxes are registered with explicit ids (creation order is
-	// not a contract), and toggling a box is what selects it: setChecked() is
-	// how both the mouse and the tests drive the selection. The grid is built
-	// by RebuildPresetGrid() so it can swap exact <-> nano ratios on model change.
-	presetHost_ = presetHost;
-	presetFlow_ = presetFlow;
-	RebuildPresetGrid();
-	ratioCol->addWidget(presetHost);
-
-	// Custom is a title above the W/H fields; clicking it switches the card out
-	// of preset mode so the fields become editable. It is a plain checkable
-	// button (not a RatioBox) so the preset group stays the 9 visual boxes.
-	auto* customTitle = new QPushButton("Custom", ratioCard);
-	customTitle_ = customTitle;
-	customTitle->setCheckable(true);
-	customTitle->setCursor(Qt::PointingHandCursor);
-	customTitle->setStyleSheet(
-		"QPushButton { background:transparent; border:0; color:#6b6b70;"
-		" font-size:13px; font-weight:600; }");
-	ratioGroup_->addButton(customTitle, kCustomRatioIndex);
-
-	// Wrap the Custom title + W/H fields in their own container so the whole
-	// group can be nudged up 12px without disturbing the preset grid above.
-	auto* customBox = new QWidget(ratioCard);
-	customBox->setStyleSheet("QWidget { background:transparent; }");
-	auto* customCol = new QVBoxLayout(customBox);
-	customCol->setContentsMargins(0, 0, 0, 0);
-	customCol->setSpacing(6);
-	customCol->addWidget(customTitle, 0, Qt::AlignHCenter);
-
-	auto* customRow = new QHBoxLayout();
-	customRow->setSpacing(14);
-	customWEdit_ = new QLineEdit(customBox);
-	customWEdit_->setPlaceholderText("W");
-	customWEdit_->setFixedWidth(64);
-	customHEdit_ = new QLineEdit(customBox);
-	customHEdit_->setPlaceholderText("H");
-	customHEdit_->setFixedWidth(64);
-	for (QLineEdit* e : { customWEdit_, customHEdit_ })
-		e->setStyleSheet(
-			"QLineEdit { background:#ffffff; border:1px solid #d9d9e0; border-radius:8px;"
-			" padding:6px 8px; color:#202123; font-size:13px; }");
-	auto* xLabel = new QLabel("x", customBox);
-	xLabel->setStyleSheet(
-		"QLabel { background:transparent; color:#202123; font-size:13px;"
-		" font-weight:700; }");
-	customRow->addStretch();
-	customRow->addWidget(customWEdit_);
-	customRow->addWidget(xLabel);
-	customRow->addWidget(customHEdit_);
-	customRow->addStretch();
-	customCol->addLayout(customRow);
-	ratioCol->addWidget(customBox);
-
-	centerRow->addWidget(ratioCard, 0, Qt::AlignTop);
-	col->addLayout(centerRow);
-
-	// The tall preset card already fills the vertical space, so no extra
-	// stretch here: it would push the chat log and carousel below the fold.
-
-	chatLog_ = new QTextEdit(inner);
-	chatLog_->setReadOnly(true);
-	chatLog_->setMaximumWidth(1040);
-	// Keep the log short: an unbounded QTextEdit expands to fill the page and
-	// pushes the carousel below the fold, which raises the vertical scrollbar.
-	chatLog_->setMaximumHeight(40);
-	chatLog_->setStyleSheet(
-		"QTextEdit { background:transparent; border:none; color:#202123;"
-		" font-size:15px; padding:4px; }");
-	col->addWidget(chatLog_);
-
-	col->addStretch();
-
-	scroll->setWidget(inner);
-	v->addWidget(scroll, 1);
-
-	// Attached-image module: a fixed-height row that sits directly above the
-	// chat composer (outside the scroll area, so it never scrolls away or hides
-	// behind the chat). Left-aligned over the "+" button. Hidden until a
-	// reference image is attached; clicking the preview clears the attachment.
-	auto* attachModule = new QWidget(page);
-	attachModule->setStyleSheet("QWidget { background:#ffffff; }");
-	attachModule->setMaximumWidth(1160);
-	attachModule_ = attachModule;
-	auto* attachRow = new QHBoxLayout(attachModule);
-	attachRow->setContentsMargins(18, 0, 0, 4);
-	attachRow->setAlignment(Qt::AlignLeft | Qt::AlignBottom);
-	attachPreview_ = new QLabel(attachModule);
-	attachPreview_->setFixedSize(48, 48);
-	attachPreview_->setAlignment(Qt::AlignCenter);
-	attachPreview_->setCursor(Qt::PointingHandCursor);
-	attachPreview_->setStyleSheet(
-		"QLabel { background:#f0f0f3; border:1px solid #d9d9e0; border-radius:10px;"
-		" color:#8a8a8f; font-size:11px; }");
-	attachPreview_->setVisible(false);
-	attachPreview_->setProperty("attachPreview", true);
-	attachPreview_->installEventFilter(this);
-	attachRow->addWidget(attachPreview_);
-	attachHint_ = new QLabel(attachModule);
-	attachHint_->setStyleSheet(
-		"QLabel { color:#5a5a5f; font-size:12px; padding:2px 8px; }");
-	attachHint_->setVisible(false);
-	attachRow->addWidget(attachHint_);
-	attachRow->addStretch();
-	// The module keeps a fixed height so showing/hiding the preview never
-	// resizes the page or pushes the composer around.
-	attachModule->setFixedHeight(52);
-	// Narrower than the composer so its right edge stops before the Plugin UI
-	// Dimension card and never overlaps it.
-	attachModule->setFixedWidth(360);
-	// Overlay (not in any layout) so it reserves zero vertical space and can
-	// never make the page scroll. Positioned above the composer in
-	// PositionAttachPreview(); raised so it is never hidden behind the chat.
-	attachModule->hide();
-
-	// Docked composer (ChatGPT's bottom input pill), centered horizontally.
-	auto* composer = new QWidget(page);
-	composer->setStyleSheet("QWidget { background:#ffffff; }");
-	composer->setMaximumWidth(1160);
-	composerWidget_ = composer;
-	auto* composerRow = new QHBoxLayout();
-	composerRow->setAlignment(Qt::AlignCenter);
-	composerRow->setContentsMargins(0, 0, 0, 0);
-	composerRow->addWidget(composer);
-	v->addLayout(composerRow);
-	auto* ch = new QHBoxLayout(composer);
-	ch->setAlignment(Qt::AlignCenter);
-	ch->setContentsMargins(24, 10, 24, 18);
-
-	// "+" reference-upload button: a dark-gray plus in a light-gray circle.
-	// Lets the user attach their own Plugin UI image and send it to the edit
-	// model along with a description of the changes they want.
-	attachBtn_ = new QPushButton(composer);
-	attachBtn_->setFixedSize(40, 40);
-	attachBtn_->setIcon(MakePlusIcon(40, QColor("#5a5a5f"), QColor("#5a5a5f")));
-	attachBtn_->setIconSize(QSize(40, 40));
-	attachBtn_->setCursor(Qt::PointingHandCursor);
-	attachBtn_->setStyleSheet(
-		"QPushButton { background:#e6e6e9; border:none; padding:0px;"
-		" border-radius:20px; }"
-		"QPushButton:hover { background:#dcdce0; }");
-	ch->addWidget(attachBtn_);
-	connect(attachBtn_, &QPushButton::clicked, this,
+	designerPage_ = new DesignerPage(stack_);
+	stack_->addWidget(designerPage_);
+	connect(designerPage_, &DesignerPage::generateRequested, this,
+			&MainWindow::OnGenerate);
+	connect(designerPage_, &DesignerPage::attachReferenceRequested, this,
 			&MainWindow::OnAttachReference);
-
-	promptEdit_ = new QLineEdit(composer);
-	promptEdit_->setPlaceholderText("Ask anything to generate a plugin UI...");
-	promptEdit_->setStyleSheet(
-		"QLineEdit { background:#f7f7f8; border:1px solid #d9d9e0; border-radius:24px;"
-		" padding:12px 18px; color:#202123; font-size:15px; }");
-	ch->addWidget(promptEdit_, 1);
-
-	// Model + Quality pickers: compact, arrow-less, stacked one over the other.
-	// Clicking the field opens the popup; there is no drop-down indicator button.
-	const QString pickerStyle =
-		"QComboBox { background:#f7f7f8; border:1px solid #d9d9e0; border-radius:8px;"
-		" padding:3px 8px; color:#202123; font-size:12px; }"
-		"QComboBox::drop-down { border:none; width:0; }"
-		"QComboBox::down-arrow { image:none; width:0; }"
-		"QComboBox QAbstractItemView { selection-background-color:#eef0fe;"
-		" min-width:280px; }";
-	auto* pickers = new QWidget(composer);
-	pickers->setStyleSheet("QWidget { background:transparent; }");
-	auto* pickersCol = new QVBoxLayout(pickers);
-	pickersCol->setContentsMargins(0, 0, 0, 0);
-	pickersCol->setSpacing(4);
-
-	// Model picker: text-to-image for the first generation, edit for tweaking an
-	// existing Plugin UI (the edit model requires the current image as reference).
-	modelCombo_ = new QComboBox(pickers);
-	modelCombo_->addItem("gpt-image-2", "openai/gpt-image-2");
-	modelCombo_->addItem("gpt-image-2 (edit)", "openai/gpt-image-2/edit");
-	modelCombo_->addItem("flux-3.1",
-						 "blackforestlabs/flux-3.1/text-to-image");
-	modelCombo_->addItem("flux-3.1 (edit)",
-						 "blackforestlabs/flux-3.1/edit-image");
-	modelCombo_->addItem("gpt-image-2.6 flare",
-						 "openai/gpt-image-2.6/flare/text-to-image");
-	modelCombo_->addItem("gpt-image-2.6 flare (edit)",
-						 "openai/gpt-image-2.6/flare/edit");
-	modelCombo_->addItem("gpt-image-2.6 sunburst",
-						 "openai/gpt-image-2.6/sunburst/text-to-image");
-	modelCombo_->addItem("gpt-image-2.6 sunburst (edit)",
-						 "openai/gpt-image-2.6/sunburst/edit");
-	modelCombo_->addItem("gpt-image-2.5 sunburst",
-						 "openai/gpt-image-2.5/sunburst/text-to-image");
-	modelCombo_->addItem("gpt-image-2.5 sunburst (edit)",
-						 "openai/gpt-image-2.5/sunburst/edit");
-	modelCombo_->addItem("gpt-image-2.5 flare",
-						 "openai/gpt-image-2.5/flare/text-to-image");
-	modelCombo_->addItem("gpt-image-2.5 flare (edit)",
-						 "openai/gpt-image-2.5/flare/edit");
-	modelCombo_->addItem("nano-banana-3", "google/nano-banana-3");
-	modelCombo_->addItem("nano-banana-3 (edit)", "google/nano-banana-3/edit");
-	modelCombo_->setStyleSheet(pickerStyle);
-	// Set a fixed width so the popup is wide enough to show full model names.
-	modelCombo_->setMinimumWidth(140);
-	modelCombo_->setMaxVisibleItems(20);
-	pickersCol->addWidget(modelCombo_);
-	// Quality picker for gpt-image-2 tiers.
-	qualityCombo_ = new QComboBox(pickers);
-	qualityCombo_->addItem("Quality: Medium", "medium");
-	qualityCombo_->addItem("Quality: High", "high");
-	qualityCombo_->addItem("Quality: Low", "low");
-	qualityCombo_->setStyleSheet(pickerStyle);
-	qualityCombo_->setMinimumWidth(140);
-	pickersCol->addWidget(qualityCombo_);
-	ch->addWidget(pickers);
-
-	auto* genBtn = new QPushButton("Generate", composer);
-	genBtn->setStyleSheet(
-		"QPushButton { background:#10a37f; color:white; border:none; border-radius:20px;"
-		" padding:12px 22px; font-size:15px; font-weight:600; }"
-		"QPushButton:hover { background:#0e8e6d; }");
-	ch->addWidget(genBtn);
-
-	connect(genBtn, &QPushButton::clicked, this, &MainWindow::OnGenerate);
-	connect(promptEdit_, &QLineEdit::returnPressed, this, &MainWindow::OnGenerate);
-	connect(ratioGroup_, &QButtonGroup::idToggled, this, [this](int id, bool on) {
-		if (on) OnRatioSelected(id);
-	});
-	// Switching to/from a nano-banana model swaps the preset grid between the
-	// exact-size presets and nano's fixed ratios (and greys out Quality/Custom).
-	connect(modelCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-			[this](int) { OnModelChanged(); });
-	connect(customWEdit_, &QLineEdit::textChanged, this, &MainWindow::OnCustomRatioChanged);
-	connect(customHEdit_, &QLineEdit::textChanged, this, &MainWindow::OnCustomRatioChanged);
-
-	// Sync the initial state: the first preset box is checked but the signal is
-	// attached above, so apply it explicitly (loads 400 x 400 into W/H and leaves
-	// the fields read-only until Custom is chosen).
-	OnRatioSelected(0);
-	connect(variationList_, &QListWidget::currentRowChanged, this,
-			[this](int row) { SelectVariation(row); });
-
-	stack_->addWidget(page);
+	connect(designerPage_, &DesignerPage::variationSelected, this,
+			&MainWindow::SelectVariation);
+	connect(designerPage_, &DesignerPage::extractBackgroundRequested, this,
+			&MainWindow::OnExtractBackground);
+	connect(designerPage_, &DesignerPage::extractElementsRequested, this,
+			&MainWindow::OnExtractElements);
+	connect(designerPage_, &DesignerPage::statusMessage, this, &MainWindow::SetStatus);
 }
 
 void MainWindow::SelectVariation(int row) {
@@ -1250,612 +866,131 @@ void MainWindow::SelectVariation(int row) {
 	if (!var) return;
 	session_->Select(var->id);
 	controller_.SetAeu(var->tree);
+	if (setupPage_) setupPage_->SetParameters(controller_.GetAeu());
 	// Restore the size preset this variation was created with so the next
 	// generation defaults to the same preset/custom size (the user can still
 	// pick a different one).
-	if ((var->ratioPreset >= 0 && var->ratioPreset <= kCustomRatioIndex) ||
-		(var->ratioPreset >= kNanoIdOffset &&
-		 var->ratioPreset < kNanoIdOffset + kNanoRatioCount))
-		OnRatioSelected(var->ratioPreset); // maps across modes if needed
+	if (DesignerPage::IsValidRatioPreset(var->ratioPreset))
+		designerPage_->OnRatioSelected(var->ratioPreset); // maps across modes if needed
 	// Use this variation's image as the chat reference so the user can describe
 	// changes and Generate an edit directly from the thumbnail.
 	const std::vector<u8>& img = VariationImage(var->id);
 	if (!img.empty())
-		SetAttachment(img, QStringLiteral("Variation #%1").arg(var->id));
+		designerPage_->SetAttachment(img, QStringLiteral("Variation #%1").arg(var->id));
 	RefreshDesigner();
 	RefreshAssets();
 }
 
 void MainWindow::BuildSetupPage() {
-	auto* page = new QWidget(stack_);
-	page->setStyleSheet("QWidget { background:#ffffff; }");
-	auto* v = new QVBoxLayout(page);
-	v->setAlignment(Qt::AlignTop);
-	v->setContentsMargins(24, 40, 24, 24);
-	v->setSpacing(18);
+	setupPage_ = new SetupPage(stack_);
+	stack_->addWidget(setupPage_);
+	connect(setupPage_, &SetupPage::settingsChanged, this,
+			&MainWindow::OnSettingsChanged);
+	connect(setupPage_, &SetupPage::browseProjectFolderRequested, this,
+			&MainWindow::OnBrowseProjectFolder);
+	connect(setupPage_, &SetupPage::vst3SdkDownloadRequested, this,
+			&MainWindow::OnDownloadVst3Sdk);
+}
 
-	auto* title = new QLabel("Plugin Setup", page);
-	title->setAlignment(Qt::AlignHCenter);
-	title->setStyleSheet("color:#202123; font-size:22px; font-weight:600;");
-	v->addWidget(title);
-
-	// Page-filling scroll area: the sections stack vertically and the whole page
-	// scrolls (like a regular software settings page), not a small inner window.
-	auto* scroll = new QScrollArea(page);
-	scroll->setWidgetResizable(true);
-	scroll->setFrameShape(QFrame::NoFrame);
-	// Full-width scroll area so the scrollbar sits at the right edge of the
-	// window; the 840px settings column is centered inside the content.
-	scroll->setStyleSheet(
-		"QScrollArea { background:transparent; }"
-		"QScrollArea > QWidget > QWidget { background:transparent; }"
-		"QScrollBar:vertical { background:transparent; width:6px; }"
-		"QScrollBar::handle:vertical { background:#c8c8ce; border-radius:3px;"
-		" min-height:30px; }"
-		"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }"
-		"QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }");
-	auto* host = new QWidget(scroll);
-	auto* hostV = new QVBoxLayout(host);
-	hostV->setContentsMargins(0, 0, 0, 0);
-	hostV->setSpacing(16);
-	hostV->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
-	auto* content = new QWidget(host);
-	content->setMaximumWidth(840);
-	auto* contentV = new QVBoxLayout(content);
-	contentV->setContentsMargins(0, 0, 0, 0);
-	contentV->setSpacing(16);
-	contentV->setAlignment(Qt::AlignTop);
-	hostV->addWidget(content);
-	scroll->setWidget(host);
-	v->addWidget(scroll, 1);
-
-	// Triangle arrow icons (rounded corners) for spinbox up/down buttons and
-	// combobox dropdowns, drawn once and referenced from the stylesheets.
-	const QString arrowDir =
-		QDir::tempPath() + QStringLiteral("/ae_designer_icons");
-	QDir().mkpath(arrowDir);
-	const QString upArrowFile = arrowDir + QStringLiteral("/arrow_up.png");
-	const QString downArrowFile = arrowDir + QStringLiteral("/arrow_down.png");
-	MakeTrianglePixmap(true, QColor("#5a5a5f")).save(upArrowFile);
-	MakeTrianglePixmap(false, QColor("#5a5a5f")).save(downArrowFile);
-	QString upArrowPath = upArrowFile;
-	upArrowPath.replace('\\', '/');
-	QString downArrowPath = downArrowFile;
-	downArrowPath.replace('\\', '/');
-	const QString upArrowUrl =
-		QStringLiteral("url(") + upArrowPath + QStringLiteral(")");
-	const QString downArrowUrl =
-		QStringLiteral("url(") + downArrowPath + QStringLiteral(")");
-
-	auto mkEdit = [host](const QString& ph) {
-		auto* e = new QLineEdit(host);
-		e->setPlaceholderText(ph);
-		e->setStyleSheet(
-			"QLineEdit { background:#ffffff; border:1px solid #c2c2c8; border-radius:8px;"
-			" padding:8px 12px; color:#202123; font-size:14px; }"
-			"QLineEdit:focus { border:1px solid #10a37f; }");
-		return e;
-	};
-	auto mkCombo = [host, downArrowUrl](const QStringList& items) {
-		auto* c = new QComboBox(host);
-		c->addItems(items);
-		c->setStyleSheet(
-			QStringLiteral(
-				"QComboBox { background:#ffffff; border:1px solid #c2c2c8; border-radius:8px;"
-				" padding:8px 24px 8px 12px; color:#202123; font-size:14px; }"
-				"QComboBox:focus { border:1px solid #10a37f; }"
-				"QComboBox::drop-down { subcontrol-origin:padding;"
-				" subcontrol-position:top right; width:20px; border:none;"
-				" background:transparent; }"
-				"QComboBox::drop-down:hover { background:#eef0f2;"
-				" border-top-right-radius:7px; border-bottom-right-radius:7px; }"
-				"QComboBox::down-arrow { image:%1; width:12px; height:8px; }")
-				.arg(downArrowUrl));
-		return c;
-	};
-	auto mkSpin = [host, upArrowUrl, downArrowUrl](int maxv) {
-		auto* s = new QSpinBox(host);
-		s->setRange(0, maxv);
-		s->setStyleSheet(
-			QStringLiteral(
-				"QSpinBox { background:#ffffff; border:1px solid #c2c2c8; border-radius:8px;"
-				" padding:6px 20px 6px 8px; color:#202123; font-size:14px; }"
-				"QSpinBox:focus { border:1px solid #10a37f; }"
-				"QSpinBox::up-button { subcontrol-origin:padding;"
-				" subcontrol-position:top right; width:18px; border:none;"
-				" background:transparent; }"
-				"QSpinBox::down-button { subcontrol-origin:padding;"
-				" subcontrol-position:bottom right; width:18px; border:none;"
-				" background:transparent; }"
-				"QSpinBox::up-button:hover { background:#eef0f2;"
-				" border-top-right-radius:7px; }"
-				"QSpinBox::down-button:hover { background:#eef0f2;"
-				" border-bottom-right-radius:7px; }"
-				"QSpinBox::up-arrow { image:%1; width:12px; height:8px; }"
-				"QSpinBox::down-arrow { image:%2; width:12px; height:8px; }")
-				.arg(upArrowUrl)
-				.arg(downArrowUrl));
-		return s;
-	};
-	auto mkCheck = [host](const QString& text) {
-		auto* c = new QCheckBox(text, host);
-		c->setStyleSheet("QCheckBox { color:#202123; font-size:14px; }");
-		return c;
-	};
-
-	// Grouped card factory: a titled section with a form inside.
-	auto makeSection = [host](const QString& heading,
-		std::initializer_list<std::pair<QString, QWidget*>> rows) {
-		auto* card = new QFrame(host);
-		card->setStyleSheet(
-			"QFrame { background:#f7f7f8; border:1px solid #d9d9e0; border-radius:14px; }"
-			"QLabel { border:none; background:transparent; }");
-		auto* cv = new QVBoxLayout(card);
-		cv->setContentsMargins(24, 18, 24, 22);
-		cv->setSpacing(12);
-		auto* h = new QLabel(heading, card);
-		h->setStyleSheet("color:#10a37f; font-size:15px; font-weight:700;");
-		cv->addWidget(h);
-		auto* form = new QFormLayout();
-		form->setContentsMargins(0, 0, 0, 0);
-		form->setSpacing(12);
-		form->setLabelAlignment(Qt::AlignRight);
-		for (const auto& kv : rows) form->addRow(kv.first, kv.second);
-		cv->addLayout(form);
-		cv->addStretch();
-		return card;
-	};
-
-	// --- Identity ---
-	nameEdit_ = mkEdit("Plugin name");
-	vendorEdit_ = mkEdit("Vendor");
-	versionEdit_ = mkEdit("1.0.0");
-	bundleEdit_ = mkEdit("com.vendor.plugin");
-	uniqueEdit_ = mkEdit("4-char id");
-	descEdit_ = mkEdit("Short plugin description");
-	copyrightEdit_ = mkEdit("Vendor All Rights Reserved");
-	websiteEdit_ = mkEdit("vendor.com");
-	emailEdit_ = mkEdit("dev@vendor.com");
-	formatsLabel_ = new QLabel(host);
-	formatsLabel_->setStyleSheet("color:#10a37f; font-size:14px; font-weight:600;");
-
-	contentV->addWidget(makeSection("Identity", {
-		{"Name", nameEdit_},
-		{"Vendor", vendorEdit_},
-		{"Version", versionEdit_},
-		{"Bundle Id", bundleEdit_},
-		{"Unique Id", uniqueEdit_},
-		{"Description", descEdit_},
-		{"Copyright", copyrightEdit_},
-		{"Website", websiteEdit_},
-		{"Email", emailEdit_},
-		{"Formats", formatsLabel_},
-	}));
-
-	// --- Project Folder ---
-	// The on-machine development folder: plugin sources, the .code-workspace
-	// file and build outputs all live here. Empty = asked on first IDE launch.
-	{
-		auto* card = makeSection("Project Folder", {});
-		auto* cv = qobject_cast<QVBoxLayout*>(card->layout());
-		auto* rowHost = new QWidget(card);
-		auto* rh = new QHBoxLayout(rowHost);
-		rh->setContentsMargins(0, 0, 0, 0);
-		rh->setSpacing(8);
-		projectFolderEdit_ = new QLineEdit(rowHost);
-		projectFolderEdit_->setPlaceholderText(
-			"Not set - chosen on first IDE launch");
-		auto* browseBtn = new QPushButton("Browse...", rowHost);
-		browseBtn->setCursor(Qt::PointingHandCursor);
-		connect(browseBtn, &QPushButton::clicked, this,
-				[this]() { OnBrowseProjectFolder(); });
-		rh->addWidget(projectFolderEdit_);
-		rh->addWidget(browseBtn);
-		cv->addWidget(rowHost);
-		projectIdeLabel_ = new QLabel(card);
-		projectIdeLabel_->setWordWrap(true);
-		projectIdeLabel_->setStyleSheet(
-			"QLabel { color:#6e6e6e; font-size:12px; border:none; background:transparent; }");
-		cv->addWidget(projectIdeLabel_);
-		auto* cfgHost = new QWidget(card);
-		auto* cfgLayout = new QHBoxLayout(cfgHost);
-		cfgLayout->setContentsMargins(0, 0, 0, 0);
-		cfgLayout->setSpacing(8);
-		auto* cfgLabel = new QLabel("Build configuration", cfgHost);
-		buildTypeCombo_ = mkCombo({"Release", "Debug"});
-		buildTypeCombo_->setToolTip(
-			"Default configuration for IDE builds (CMake presets). "
-			"Visual Studio multi-config builds can still switch Debug/Release in the IDE.");
-		cfgLayout->addWidget(cfgLabel);
-		cfgLayout->addWidget(buildTypeCombo_);
-		cfgLayout->addStretch();
-		cv->addWidget(cfgHost);
-		auto* clapSdkHost = new QWidget(card);
-		auto* clapSdkLayout = new QHBoxLayout(clapSdkHost);
-		clapSdkLayout->setContentsMargins(0, 0, 0, 0);
-		clapSdkLayout->setSpacing(8);
-		auto* clapSdkLabel = new QLabel("CLAP SDK dir", clapSdkHost);
-		clapSdkEdit_ = new QLineEdit(clapSdkHost);
-		clapSdkEdit_->setPlaceholderText(
-			"Optional - CLAP headers dir (e.g. E:/sdk/clap/include); empty = vendored");
-		clapSdkLayout->addWidget(clapSdkLabel);
-		clapSdkLayout->addWidget(clapSdkEdit_);
-		cv->addWidget(clapSdkHost);
-		auto* sdkHost = new QWidget(card);
-		auto* sdkLayout = new QHBoxLayout(sdkHost);
-		sdkLayout->setContentsMargins(0, 0, 0, 0);
-		sdkLayout->setSpacing(8);
-		auto* sdkLabel = new QLabel("VST3 SDK dir", sdkHost);
-		vst3SdkEdit_ = new QLineEdit(sdkHost);
-		vst3SdkEdit_->setPlaceholderText(
-			"Optional - enables .vst3 builds (e.g. E:/sdk/vst3sdk)");
-		sdkLayout->addWidget(sdkLabel);
-		sdkLayout->addWidget(vst3SdkEdit_);
-		cv->addWidget(sdkHost);
-		auto* aaxSdkHost = new QWidget(card);
-		auto* aaxSdkLayout = new QHBoxLayout(aaxSdkHost);
-		aaxSdkLayout->setContentsMargins(0, 0, 0, 0);
-		aaxSdkLayout->setSpacing(8);
-		auto* aaxSdkLabel = new QLabel("AAX SDK dir", aaxSdkHost);
-		aaxSdkEdit_ = new QLineEdit(aaxSdkHost);
-		aaxSdkEdit_->setPlaceholderText(
-			"Optional - enables .aaxplugin builds (e.g. E:/sdk/aaxsdk)");
-		aaxSdkLayout->addWidget(aaxSdkLabel);
-		aaxSdkLayout->addWidget(aaxSdkEdit_);
-		cv->addWidget(aaxSdkHost);
-		auto* auSdkHost = new QWidget(card);
-		auto* auSdkLayout = new QHBoxLayout(auSdkHost);
-		auSdkLayout->setContentsMargins(0, 0, 0, 0);
-		auSdkLayout->setSpacing(8);
-		auto* auSdkLabel = new QLabel("AU SDK dir", auSdkHost);
-		auSdkEdit_ = new QLineEdit(auSdkHost);
-		auSdkEdit_->setPlaceholderText(
-			"Optional - enables .component builds on macOS (AudioUnitSDK path)");
-		auSdkLayout->addWidget(auSdkLabel);
-		auSdkLayout->addWidget(auSdkEdit_);
-		cv->addWidget(auSdkHost);
-		contentV->addWidget(card);
-	}
-
-	// --- Formats & Characteristics ---
-	fmtVst3_ = mkCheck("VST3");
-	fmtAu_ = mkCheck("AU");
-	fmtAax_ = mkCheck("AAX");
-	fmtClap_ = mkCheck("CLAP");
-	fmtStandalone_ = mkCheck("Standalone");
-	fmtStandalone_->setToolTip(
-		"Standalone console app: renders/processes WAV files without a DAW "
-		"(no audio device needed). Run it with no arguments to render a demo "
-		"signal through the plugin.");
-	synthCheck_ = mkCheck("Plugin is a Synth");
-	midiInCheck_ = mkCheck("MIDI Input");
-	midiOutCheck_ = mkCheck("MIDI Output");
-	{
-		auto* card = makeSection("Formats & Characteristics", {});
-		auto* cv = qobject_cast<QVBoxLayout*>(card->layout());
-		// Replace the empty form with checkbox rows.
-		auto* gridHost = new QWidget(card);
-		auto* gh = new QHBoxLayout(gridHost);
-		gh->setContentsMargins(0, 0, 0, 0);
-		gh->setSpacing(10);
-		for (QCheckBox* c : {fmtVst3_, fmtAu_, fmtAax_, fmtClap_, fmtStandalone_})
-			gh->addWidget(c);
-		gh->addStretch();
-		cv->addWidget(gridHost);
-		auto* gh2Host = new QWidget(card);
-		auto* gh2 = new QHBoxLayout(gh2Host);
-		gh2->setContentsMargins(0, 0, 0, 0);
-		gh2->setSpacing(10);
-		for (QCheckBox* c : {synthCheck_, midiInCheck_, midiOutCheck_})
-			gh2->addWidget(c);
-		gh2->addStretch();
-		cv->addWidget(gh2Host);
-		contentV->addWidget(card);
-	}
-
-	// --- Plugin Codes & IDs ---
-	manufCodeEdit_ = mkEdit("4-char manufacturer code");
-	auPrefixEdit_ = mkEdit("AU export prefix");
-	auSubtypeEdit_ = mkEdit("4-char AU subtype");
-	aaxManufSpin_ = mkSpin(2147483647);
-	aaxProdSpin_ = mkSpin(2147483647);
-	lv2UriEdit_ = mkEdit("https://vendor.com/plugins/myplugin");
-	lv2UriEdit_->setEnabled(false);
-	lv2UriEdit_->setToolTip(
-		"LV2 export is coming soon. This field is reserved for the LV2 "
-		"plugin URI and is not used yet.");
-	contentV->addWidget(makeSection("Codes & IDs", {
-		{"Manufacturer Code", manufCodeEdit_},
-		{"AU Export Prefix", auPrefixEdit_},
-		{"AU Subtype", auSubtypeEdit_},
-		{"AAX Manufacturer ID", aaxManufSpin_},
-		{"AAX Product ID", aaxProdSpin_},
-		{"LV2 URI (coming soon)", lv2UriEdit_},
-	}));
-
-	// --- Categories & AU ---
-	auMainTypeCombo_ = mkCombo({
-		"kAudioUnitType_Effect", "kAudioUnitType_FormatConverter",
-		"kAudioUnitType_Generator", "kAudioUnitType_MIDIProcessor"});
-
-	// VST3 / AAX categories are multi-select checkbox grids.
-	auto mkCatGrid = [host, &mkCheck](const QStringList& cats) {
-		auto* gridHost = new QWidget(host);
-		auto* g = new QGridLayout(gridHost);
-		g->setContentsMargins(0, 0, 0, 0);
-		g->setSpacing(8);
-		QList<QCheckBox*> checks;
-		const int cols = 3;
-		for (int i = 0; i < cats.size(); ++i) {
-			auto* c = mkCheck(cats[i]);
-			g->addWidget(c, i / cols, i % cols);
-			checks.push_back(c);
+void MainWindow::SyncAssetsContext() {
+	if (!assetsPage_) return;
+	const Path folderBase(controller_.GetProject().build.projectFolder);
+	// One-time migration: the asset libraries used to live beside the
+	// .aeproj. When a project folder is set they belong inside it, so an
+	// IDE (and its AI assistant) opened on that folder can see them. Copy
+	// the legacy tree over when the new location has no library yet; the
+	// legacy copy is left in place (never deleted).
+	if (!folderBase.Empty() && !projectPath_.Empty()) {
+		const Path legacyBase(projectPath_.Parent());
+		if (!legacyBase.EqualsIgnoringCase(folderBase)) {
+			const Path legacy = legacyBase.Child(String("UI Generation"));
+			const Path dest = folderBase.Child(String("UI Generation"));
+			if (File::Exists(legacy) && File::IsDirectory(legacy) &&
+				(!File::Exists(dest) || DirectoryIsEmpty(dest)))
+				CopyTreeRecursive(legacy, dest);
 		}
-		return std::make_pair(gridHost, checks);
-	};
-	{
-		auto vst3 = mkCatGrid({
-			"Fx", "Instrument", "Analyzer", "Delay", "Distortion", "Drum",
-			"Dynamics", "EQ", "External", "Filter", "Generator", "Mastering",
-			"Modulation", "Mono", "Network", "Pitch Shift", "Reverb", "Sampler",
-			"Spatial", "Stereo", "Surround", "Synth", "Tools"});
-		vst3CatChecks_ = vst3.second;
-		auto aax = mkCatGrid({
-			"Effect", "Delay", "Dither", "Dynamics", "EQ", "HW", "Generators",
-			"Harmonic", "MIDI", "Modulation", "NoiseReduction", "None",
-			"PitchShift", "Reverb", "SWGenerators", "SoundField",
-			"WrappedPlugin"});
-		aaxCatChecks_ = aax.second;
-
-		auto* card = makeSection("Categories & AU", {});
-		auto* cv = qobject_cast<QVBoxLayout*>(card->layout());
-		auto* auRowHost = new QWidget(card);
-		auto* auRow = new QHBoxLayout(auRowHost);
-		auRow->setContentsMargins(0, 0, 0, 0);
-		auRow->addWidget(new QLabel("AU Main Type", card));
-		auRow->addWidget(auMainTypeCombo_);
-		auRow->addStretch();
-		cv->addWidget(auRowHost);
-		auto* vst3Lbl = new QLabel("VST3 Category", card);
-		vst3Lbl->setStyleSheet("color:#202123; font-size:14px;");
-		cv->addWidget(vst3Lbl);
-		cv->addWidget(vst3.first);
-		auto* aaxLbl = new QLabel("AAX Category", card);
-		aaxLbl->setStyleSheet("color:#202123; font-size:14px;");
-		cv->addWidget(aaxLbl);
-		cv->addWidget(aax.first);
-		contentV->addWidget(card);
 	}
+	assetsPage_->SetProjectContext(
+		projectPath_, Qs(controller_.GetProject().description.name), folderBase);
+}
 
-	// --- Channels & MIDI ---
-	numInputsSpin_ = mkSpin(256);
-	numOutputsSpin_ = mkSpin(256);
-	midiInSpin_ = mkSpin(256);
-	midiOutSpin_ = mkSpin(256);
-	layoutCombo_ = mkCombo({"Mono", "Stereo", "2.1", "5.0", "5.1", "7.1", "7.1.4"});
-	contentV->addWidget(makeSection("Channels & MIDI", {
-		{"Audio Inputs", numInputsSpin_},
-		{"Audio Outputs", numOutputsSpin_},
-		{"MIDI Inputs", midiInSpin_},
-		{"MIDI Outputs", midiOutSpin_},
-		{"Layout", layoutCombo_},
-	}));
+Path MainWindow::AssetsBaseDir() {
+	const String pf = controller_.GetProject().build.projectFolder;
+	if (!pf.Empty()) return Path(pf);
+	if (!projectPath_.Empty()) return Path(projectPath_.Parent());
+	return File::CurrentWorkingDirectory().Value();
+}
 
-	// --- Framework ---
-	latencySpin_ = mkSpin(2147483647);
-	tailSpin_ = mkSpin(2147483647);
-	clapFeaturesEdit_ = mkEdit("e.g. audio-effect, synth");
-	teamIdEdit_ = mkEdit("Apple Team ID (10 chars)");
-	minMacOsEdit_ = mkEdit("10.15");
-	minWindowsEdit_ = mkEdit("10");
-	presetsCheck_ = mkCheck("Supports Presets");
-	contentV->addWidget(makeSection("Framework", {
-		{"Latency (samples)", latencySpin_},
-		{"Tail (samples)", tailSpin_},
-		{"CLAP Features", clapFeaturesEdit_},
-		{"Team ID", teamIdEdit_},
-		{"Min macOS", minMacOsEdit_},
-		{"Min Windows", minWindowsEdit_},
-		{"Presets", presetsCheck_},
-	}));
+Path MainWindow::UiGenerationRoot() {
+	return AssetsBaseDir().Child(String("UI Generation"));
+}
 
-	validationLabel_ = new QLabel(host);
-	validationLabel_->setMaximumWidth(560);
-	validationLabel_->setWordWrap(true);
-	validationLabel_->setStyleSheet(
-		"QLabel { font-size:13px; padding:8px 10px; border-radius:8px; }");
-	contentV->addWidget(validationLabel_);
-
-	// Auto-save: persist the project whenever any setup field changes.
-	auto wire = [this](QWidget* w) {
-		if (auto* le = qobject_cast<QLineEdit*>(w))
-			connect(le, &QLineEdit::textChanged, this,
-					[this] { OnSettingsChanged(); });
-		else if (auto* cb = qobject_cast<QCheckBox*>(w))
-			connect(cb, &QCheckBox::toggled, this,
-					[this] { OnSettingsChanged(); });
-		else if (auto* sp = qobject_cast<QSpinBox*>(w))
-			connect(sp, QOverload<int>::of(&QSpinBox::valueChanged), this,
-					[this] { OnSettingsChanged(); });
-		else if (auto* cbo = qobject_cast<QComboBox*>(w))
-			connect(cbo, QOverload<int>::of(&QComboBox::currentIndexChanged),
-					this, [this] { OnSettingsChanged(); });
-	};
-	for (QLineEdit* e : {nameEdit_, vendorEdit_, versionEdit_, bundleEdit_,
-						 uniqueEdit_, descEdit_, copyrightEdit_, websiteEdit_,
-						 emailEdit_, manufCodeEdit_, auPrefixEdit_, lv2UriEdit_,
-						 auSubtypeEdit_, clapFeaturesEdit_, teamIdEdit_,
-						 minMacOsEdit_, minWindowsEdit_, projectFolderEdit_,
-						 vst3SdkEdit_, aaxSdkEdit_, clapSdkEdit_, auSdkEdit_})
-		wire(e);
-	for (QCheckBox* c : {fmtVst3_, fmtAu_, fmtAax_, fmtClap_, fmtStandalone_,
-						 synthCheck_, midiInCheck_, midiOutCheck_, presetsCheck_})
-		wire(c);
-	for (QCheckBox* c : vst3CatChecks_) wire(c);
-	for (QCheckBox* c : aaxCatChecks_) wire(c);
-	for (QSpinBox* s : {numInputsSpin_, numOutputsSpin_, midiInSpin_, midiOutSpin_,
-						aaxManufSpin_, aaxProdSpin_, latencySpin_, tailSpin_})
-		wire(s);
-	wire(auMainTypeCombo_);
-	wire(layoutCombo_);
-	wire(buildTypeCombo_);
-
-	contentV->addStretch();
-	stack_->addWidget(page);
+void MainWindow::ReloadAssetsFromDisk() {
+	if (projectLoading_) return; // a load is running; it sees current disk state
+	BeginLoading(QStringLiteral("Loading assets..."));
+	SyncAssetsContext();
+	if (assetsPage_) {
+		assetsPage_->LoadBackgrounds();
+		assetsPage_->LoadElements();
+		assetsPage_->LoadCustomElements();
+	}
+	ReloadVariationImages();
+	EndLoading();
 }
 
 void MainWindow::BuildAssetsPage() {
-	auto* page = new QWidget(stack_);
-	page->setStyleSheet("QWidget { background:#ffffff; }");
-	auto* v = new QVBoxLayout(page);
-	v->setAlignment(Qt::AlignHCenter);
-	v->setContentsMargins(24, 151, 24, 24);
-	v->setSpacing(18);
-
-	auto* title = new QLabel("MASTER PLUGIN UI", page);
-	title->setAlignment(Qt::AlignLeft);
-	title->setStyleSheet("color:#6e6e6e; font-size:11px; font-weight:700;");
-	v->addWidget(title);
-
-	// Card-style gallery (ChatGPT grid), rebuilt in RefreshAssets.
-	assetGallery_ = new QWidget(page);
-	assetGrid_ = new QVBoxLayout(assetGallery_);
-	assetGrid_->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
-	assetGrid_->setSpacing(14);
-	v->addWidget(assetGallery_, 1);
-
-	auto* bgTitle = new QLabel("UI BACKGROUNDS", page);
-	bgTitle->setAlignment(Qt::AlignLeft);
-	bgTitle->setStyleSheet("color:#6e6e6e; font-size:11px; font-weight:700;");
-	v->addWidget(bgTitle);
-
-	auto* bgGallery = new QWidget(page);
-	auto* bgGrid = new QVBoxLayout(bgGallery);
-	bgGrid->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
-	bgGrid->setSpacing(14);
-	v->addWidget(bgGallery, 1);
-	bgGallery_ = bgGallery;
-	bgGrid_ = bgGrid;
-
-	auto* elTitle = new QLabel("UI ELEMENTS", page);
-	elTitle->setAlignment(Qt::AlignLeft);
-	elTitle->setStyleSheet("color:#6e6e6e; font-size:11px; font-weight:700;");
-	v->addWidget(elTitle);
-
-	auto* elGallery = new QWidget(page);
-	auto* elGrid = new QVBoxLayout(elGallery);
-	elGrid->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
-	elGrid->setSpacing(14);
-	v->addWidget(elGallery, 1);
-	elGallery_ = elGallery;
-	elGrid_ = elGrid;
-
-	auto* cuTitle = new QLabel("CUSTOM UI ELEMENTS", page);
-	cuTitle->setStyleSheet("color:#6e6e6e; font-size:11px; font-weight:700;");
-	v->addWidget(cuTitle);
-
-	auto* cuGallery = new QWidget(page);
-	auto* cuGrid = new QVBoxLayout(cuGallery);
-	cuGrid->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
-	cuGrid->setSpacing(14);
-	v->addWidget(cuGallery, 1);
-	cuGallery_ = cuGallery;
-	cuGrid_ = cuGrid;
-
-	// Wrap the whole page in a scroll area so long galleries (many backgrounds)
-	// can be scrolled instead of clipped.
+	assetsPage_ = new AssetsPage(stack_);
 	auto* scroll = new QScrollArea(stack_);
 	scroll->setWidgetResizable(true);
 	scroll->setFrameShape(QFrame::NoFrame);
-	scroll->setWidget(page);
+	scroll->setWidget(assetsPage_);
 	stack_->addWidget(scroll);
+	connect(assetsPage_, &AssetsPage::statusMessage, this, &MainWindow::SetStatus);
+	connect(assetsPage_, &AssetsPage::slicesImported, this,
+			[this](const QString& manifest, const QString& report) {
+				auto r = controller_.ImportSliceManifest(
+					Path(manifest.toStdString()),
+					Path(report.toStdString()),
+					String("UI Generation/Custom Ui Elements"));
+				if (!r) {
+					SetStatus(QStringLiteral("Slice import failed: ") +
+							  Qs(r.Error().Message()));
+					return;
+				}
+				if (setupPage_) setupPage_->SetParameters(controller_.GetAeu());
+				// Auto-save so the imported layout survives without a
+				// manual Save step (only possible once the project has
+				// a file path; unsaved projects stay dirty).
+				if (!projectPath_.Empty() &&
+					controller_.SaveProject(projectPath_)) {
+					projectDirty_ = false;
+					if (appMenuBar_)
+						appMenuBar_->AddRecentProject(projectPath_);
+					UpdateWindowTitle();
+					SetStatus(QStringLiteral("Imported %1 sliced controls into the design (project saved)")
+								  .arg(r.Value()));
+				} else {
+					projectDirty_ = true;
+					SetStatus(QStringLiteral("Imported %1 sliced controls into the design (save the project to keep them)")
+								  .arg(r.Value()));
+				}
+			});
+	SyncAssetsContext();
 }
 
 void MainWindow::BuildProviderPage() {
-	auto* page = new QWidget(stack_);
-	page->setStyleSheet("QWidget { background:#ffffff; }");
-	auto* v = new QVBoxLayout(page);
-	v->setAlignment(Qt::AlignHCenter);
-	v->setContentsMargins(24, 40, 24, 24);
-	v->setSpacing(18);
-
-	auto* title = new QLabel("AI Provider", page);
-	title->setStyleSheet("color:#202123; font-size:22px; font-weight:600;");
-	v->addWidget(title);
-
-	auto* sub = new QLabel("Connect your own Fal.ai account (BYOK) to generate plugin UIs",
-						  page);
-	sub->setStyleSheet("color:#8a8a8f; font-size:14px;");
-	v->addWidget(sub);
-
-	auto* card = new QFrame(page);
-	card->setMaximumWidth(560);
-	card->setStyleSheet(
-		"QFrame { background:transparent; border:none; }");
-	auto* form = new QFormLayout(card);
-	form->setContentsMargins(28, 28, 28, 28);
-	form->setSpacing(14);
-	form->setLabelAlignment(Qt::AlignRight);
-
-	auto mk = [page](const QString& ph) {
-		auto* e = new QLineEdit(page);
-		e->setPlaceholderText(ph);
-		e->setStyleSheet(
-			"QLineEdit { background:#ffffff; border:1px solid #d9d9e0; border-radius:8px;"
-			" padding:8px 12px; color:#202123; font-size:14px; }");
-		return e;
-	};
-	apiKeyEdit_ = mk("Fal.ai API key (kebab-...)"); // never persisted
-	apiKeyEdit_->setEchoMode(QLineEdit::Password);
-	baseUrlEdit_ = mk("https://queue.fal.run");
-	baseUrlEdit_->setText("https://queue.fal.run");
-
-	providerStatus_ = new QLabel(card);
-	providerStatus_->setStyleSheet("color:#8a8a8f; font-size:13px;");
-
-	form->addRow("API Key", apiKeyEdit_);
-	form->addRow("Base URL", baseUrlEdit_);
-	form->addRow("Status", providerStatus_);
-	v->addWidget(card);
-
-	auto* connectBtn = new QPushButton("Connect", page);
-	connectBtn->setMaximumWidth(560);
-	connectBtn->setStyleSheet(
-		"QPushButton { background:#10a37f; color:white; border:none; border-radius:10px;"
-		" padding:11px; font-size:15px; font-weight:600; }"
-		"QPushButton:hover { background:#0e8e6d; }");
-	v->addWidget(connectBtn);
-	connect(connectBtn, &QPushButton::clicked, this, &MainWindow::OnConnectProvider);
-
-	auto* testBtn = new QPushButton("Test Key", page);
-	testBtn->setMaximumWidth(560);
-	testBtn->setStyleSheet(
-		"QPushButton { background:#ffffff; color:#202123; border:1px solid #d9d9e0;"
-		" border-radius:10px; padding:11px; font-size:15px; }"
-		"QPushButton:hover { background:#f0f0f3; }");
-	v->addWidget(testBtn);
-	connect(testBtn, &QPushButton::clicked, this, &MainWindow::OnTestProvider);
-
-	v->addStretch();
-	stack_->addWidget(page);
-}
-
-void MainWindow::RefreshProvider() {
-	if (!providerStatus_) return;
-	if (providerConnected_)
-		providerStatus_->setText("Connected - the Designer chat now uses Fal.ai");
-	else
-		providerStatus_->setText("Not connected - using the offline demo provider");
+	providerPage_ = new ProviderPage(stack_);
+	connect(providerPage_, &ProviderPage::connectRequested, this, &MainWindow::OnConnectProvider);
+	connect(providerPage_, &ProviderPage::testRequested, this, &MainWindow::OnTestProvider);
+	stack_->addWidget(providerPage_);
 }
 
 void MainWindow::OnConnectProvider() {
-	const String key(apiKeyEdit_->text().toStdString());
+	const String key(providerPage_->ApiKey().toStdString());
 	// The model id comes from the Designer chat picker so it stays switchable;
 	// fall back to a sensible default only if nothing is selected.
-	String model(modelCombo_ && !modelCombo_->currentData().isNull()
-					 ? modelCombo_->currentData().toString().toStdString()
-					 : String("openai/gpt-image-2"));
-	String base(baseUrlEdit_->text().toStdString());
+	String model = designerPage_ && !designerPage_->ModelId().isEmpty() ? String(designerPage_->ModelId().toStdString()) : String("openai/gpt-image-2");
+	String base(providerPage_->BaseUrl().toStdString());
 	if (base.Empty()) base = "https://queue.fal.run";
 
 	ai::FalProviderConfig cfg;
@@ -1863,10 +998,8 @@ void MainWindow::OnConnectProvider() {
 	cfg.modelId = model;
 	cfg.baseUrl = base;
 	if (auto v = cfg.Validate(); !v) {
-		providerConnected_ = false;
-		RefreshProvider();
-		providerStatus_->setStyleSheet("color:#c0392b; font-size:13px;");
-		providerStatus_->setText(QString::fromStdString(v.Error().Message().Std()));
+		providerPage_->SetConnected(false);
+		providerPage_->ShowError(QString::fromStdString(v.Error().Message().Std()));
 		SetStatus("AI Provider: " + QString::fromStdString(v.Error().Message().Std()));
 		return;
 	}
@@ -1887,35 +1020,31 @@ void MainWindow::OnConnectProvider() {
 	falProvider_ = std::make_unique<ai::FalImageProvider>(cfg, *http_);
 	pipeline_ = std::make_unique<ai::AiPipeline>(*falProvider_, *decomposer_,
 									 ai::DecomposeHint{});
-	pipeline_->SetDecoder(RatioDecoder(selectedRatioW(), selectedRatioH()));
+	pipeline_->SetDecoder(RatioDecoder(designerPage_->SelectedRatioW(), designerPage_->SelectedRatioH()));
 	session_ = std::make_unique<ai::GenerationSession>(*pipeline_);
 	// Reconnecting rebuilds the session, which resets the id counter to 1 and
 	// drops the in-memory variations. Reload the saved library so new
 	// generations continue from the right id (no overwriting GOTOR-1.png) and
 	// the existing variations reappear in the strip.
 	LoadSession();
-	if (variationList_) RebuildVariationList(false);
+	if (designerPage_) RebuildVariationList(false);
 	RefreshDesigner();
 
-	providerConnected_ = true;
-	providerStatus_->setStyleSheet("color:#10a37f; font-size:13px;");
-	RefreshProvider();
+	providerPage_->SetConnected(true);
+	providerPage_->ShowOk("Connected - the Designer chat now uses Fal.ai");
 	SetStatus("AI Provider connected (Fal.ai)");
 }
 
 void MainWindow::OnTestProvider() {
 	ai::FalProviderConfig cfg;
-	cfg.apiKey = String(apiKeyEdit_->text().toStdString());
+	cfg.apiKey = String(providerPage_->ApiKey().toStdString());
 	// Validate against the currently selected chat model (switchable).
-	cfg.modelId = modelCombo_ && !modelCombo_->currentData().isNull()
-					  ? String(modelCombo_->currentData().toString().toStdString())
-					  : String("openai/gpt-image-2");
-	cfg.baseUrl = baseUrlEdit_->text().isEmpty()
+	cfg.modelId = designerPage_ && !designerPage_->ModelId().isEmpty() ? String(designerPage_->ModelId().toStdString()) : String("openai/gpt-image-2");
+	cfg.baseUrl = providerPage_->BaseUrl().isEmpty()
 					  ? String("https://queue.fal.run")
-					  : String(baseUrlEdit_->text().toStdString());
+					  : String(providerPage_->BaseUrl().toStdString());
 	if (auto v = cfg.Validate(); !v) {
-		providerStatus_->setStyleSheet("color:#c0392b; font-size:13px;");
-		providerStatus_->setText(QString::fromStdString(v.Error().Message().Std()));
+		providerPage_->ShowError(QString::fromStdString(v.Error().Message().Std()));
 		return;
 	}
 	QtHttpClient client;
@@ -1932,228 +1061,32 @@ void MainWindow::OnTestProvider() {
 					 cfg.modelId.Std().c_str());
 	}
 	if (r) {
-		providerStatus_->setStyleSheet("color:#10a37f; font-size:13px;");
-		providerStatus_->setText("Key valid - Fal.ai accepted the credentials");
+		providerPage_->ShowOk("Key valid - Fal.ai accepted the credentials");
 	} else {
-		providerStatus_->setStyleSheet("color:#c0392b; font-size:13px;");
-		providerStatus_->setText(
-			QString::fromStdString(r.Error().Message().Std()));
+		providerPage_->ShowError(QString::fromStdString(r.Error().Message().Std()));
 	}
 }
 
 void MainWindow::ShowPage(int index) {
 	stack_->setCurrentIndex(index);
-	for (int i = 0; i < static_cast<int>(navButtons_.size()); ++i)
-		navButtons_[i]->setChecked(i == index);
+	if (sidebar_) sidebar_->SetCurrentPage(index);
 }
 
 void MainWindow::BuildExporterPage() {
-	auto* page = new QWidget(stack_);
-	page->setStyleSheet("QWidget { background:#ffffff; }");
-	auto* v = new QVBoxLayout(page);
-	v->setAlignment(Qt::AlignHCenter);
-	v->setContentsMargins(24, 40, 24, 24);
-	v->setSpacing(18);
-
-	auto* title = new QLabel("Exporter", page);
-	title->setStyleSheet("color:#202123; font-size:22px; font-weight:600;");
-	v->addWidget(title);
-
-	auto* sub = new QLabel(
-		"Pick an installed IDE. Clicking its logo in the sidebar exports the "
-		"plugin into its project folder (Plugin Setup) and opens the IDE on it.",
-		page);
-	sub->setStyleSheet("color:#8a8a8f; font-size:14px;");
-	v->addWidget(sub);
-
-	auto* card = new QFrame(page);
-	card->setMaximumWidth(560);
-	card->setStyleSheet(
-		"QFrame { background:#f7f7f8; border:1px solid #d9d9e0; border-radius:14px; }"
-		"QLabel { border:none; background:transparent; }");
-	auto* cardLay = new QVBoxLayout(card);
-	cardLay->setContentsMargins(20, 20, 20, 20);
-	cardLay->setSpacing(10);
-
-	auto* scanHeader = new QLabel("INSTALLED IDEs", card);
-	scanHeader->setStyleSheet(
-		"color:#6e6e6e; font-size:11px; font-weight:700;");
-	cardLay->addWidget(scanHeader);
-
-	ideListHost_ = new QWidget(card);
-	ideListLayout_ = new QVBoxLayout(ideListHost_);
-	ideListLayout_->setContentsMargins(0, 0, 0, 0);
-	ideListLayout_->setSpacing(8);
-	cardLay->addWidget(ideListHost_);
-
-	auto* rescanBtn = new QPushButton("Rescan", card);
-	rescanBtn->setCursor(Qt::PointingHandCursor);
-	rescanBtn->setStyleSheet(
-		"QPushButton { background:#ffffff; color:#202123; border:1px solid #d9d9e0;"
-		" border-radius:8px; padding:8px; font-size:13px; }"
-		"QPushButton:hover { background:#f0f0f3; }");
-	connect(rescanBtn, &QPushButton::clicked, this, [this]() {
-		ScanForIdes();
-		RefreshIdeLauncher();
-	});
-	cardLay->addWidget(rescanBtn);
-
-	v->addWidget(card);
-	v->addStretch();
-	stack_->addWidget(page);
-
-	// Populate the IDE list for the first time.
-	ScanForIdes();
-}
-
-void MainWindow::ScanForIdes() {
-	ides_.clear();
-
-	// Visual Studio: ask vswhere (the official locator) for the latest install's
-	// devenv.exe. This tracks whatever version/edition is actually present (the
-	// folder is the toolset version, e.g. "18", not the marketing year "2026").
-	QString vsPath;
-	const QString vswhere =
-		QStringLiteral("C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe");
-	if (QFileInfo::exists(vswhere)) {
-		QProcess p;
-		p.start(vswhere, QStringList() << QStringLiteral("-latest")
-									   << QStringLiteral("-requires")
-									   << QStringLiteral("-property")
-									   << QStringLiteral("installationPath"));
-		if (p.waitForFinished(5000)) {
-			const QString inst = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
-			if (!inst.isEmpty()) {
-				const QString devenv = inst + QStringLiteral("/Common7/IDE/devenv.exe");
-				if (QFileInfo::exists(devenv)) vsPath = devenv;
-			}
-		}
-	}
-	// Fallback: scan the version-numbered folders under Program Files.
-	if (vsPath.isEmpty()) {
-		const QString base = QStringLiteral("C:/Program Files/Microsoft Visual Studio");
-		const QDir root(base);
-		for (const QString& ver : root.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
-			for (const QString& ed : { QStringLiteral("Community"),
-									   QStringLiteral("Professional"),
-									   QStringLiteral("Enterprise"),
-									   QStringLiteral("BuildTools") }) {
-				const QString devenv = base + "/" + ver + "/" + ed +
-									   QStringLiteral("/Common7/IDE/devenv.exe");
-				if (QFileInfo::exists(devenv)) { vsPath = devenv; break; }
-			}
-			if (!vsPath.isEmpty()) break;
-		}
-	}
-	ides_.push_back({ QStringLiteral("Visual Studio"), QStringLiteral("vs2026"),
-					  vsPath, QStringLiteral("VS"), !vsPath.isEmpty() });
-
-	// VS Code: prefer `code` on PATH (resolves to .../Microsoft VS Code/bin/code.cmd),
-	// then fall back to the standard per-user install location for Code.exe.
-	QString codePath;
-	const QString codeCmd = QStandardPaths::findExecutable(QStringLiteral("code"));
-	if (!codeCmd.isEmpty()) {
-		// bin/code.cmd -> ../Code.exe
-		const QFileInfo fi(codeCmd);
-		const QString sibling = fi.absolutePath() + QStringLiteral("/../Code.exe");
-		if (QFileInfo::exists(sibling))
-			codePath = QFileInfo(sibling).canonicalFilePath();
-		else if (fi.suffix().compare("exe", Qt::CaseInsensitive) == 0)
-			codePath = codeCmd;
-	}
-	if (codePath.isEmpty()) {
-		const QString perUser =
-			QStandardPaths::writableLocation(QStandardPaths::HomeLocation) +
-			QStringLiteral("/AppData/Local/Programs/Microsoft VS Code/Code.exe");
-		if (QFileInfo::exists(perUser)) codePath = perUser;
-	}
-	const QString macApp =
-		QStandardPaths::writableLocation(QStandardPaths::ApplicationsLocation) +
-		QStringLiteral("/Visual Studio Code.app");
-	if (codePath.isEmpty() && QFileInfo::exists(macApp)) codePath = macApp;
-	ides_.push_back({ QStringLiteral("Visual Studio Code"), QStringLiteral("vscode"),
-					  codePath, QStringLiteral("<>"), !codePath.isEmpty() });
-
-	// Xcode (macOS only).
-	const QString xcodePath = QStringLiteral("/Applications/Xcode.app");
-	const bool hasXcode = QFileInfo::exists(xcodePath);
-	ides_.push_back({ QStringLiteral("Xcode"), QStringLiteral("xcode"),
-					  hasXcode ? xcodePath : QString(), QStringLiteral("XC"), hasXcode });
-
-	// If a previously-chosen IDE is still present, keep it selected.
-	if (selectedIde_ >= 0 && selectedIde_ < ides_.size() &&
-		ides_[selectedIde_].found)
-		selectedIde_ = selectedIde_;
-	else
-		selectedIde_ = -1;
-
-	RefreshIdeLauncher();
-}
-
-void MainWindow::RefreshIdeLauncher() {
-	// Rebuild the Exporter page IDE rows.
-	if (ideListLayout_) {
-		QLayoutItem* item = nullptr;
-		while ((item = ideListLayout_->takeAt(0)) != nullptr) {
-			if (QWidget* w = item->widget()) w->deleteLater();
-			delete item;
-		}
-		for (int i = 0; i < ides_.size(); ++i) {
-			const IdeChoice& ide = ides_[i];
-			auto* row = new QPushButton(ideListHost_);
-			row->setCursor(Qt::PointingHandCursor);
-			row->setCheckable(true);
-			row->setChecked(i == selectedIde_);
-			row->setStyleSheet(
-				"QPushButton { text-align:left; border:1px solid #d9d9e0; border-radius:8px;"
-				" padding:10px 12px; font-size:14px; color:#202123; background:#ffffff; }"
-				"QPushButton:hover { background:#f0f0f3; }"
-				"QPushButton:checked { background:#e8f7f1; border:1px solid #10a37f; }");
-			row->setIcon(MakeIdeIcon(ide.id, ide.exePath, ide.logo));
-			row->setIconSize(QSize(22, 22));
-			const QString status = ide.found
-				? QStringLiteral("  \u2713 found")
-				: QStringLiteral("  (not installed)");
-			row->setText(QStringLiteral("%1   %2")
-							 .arg(ide.name, status));
-			row->setEnabled(ide.found);
-			connect(row, &QPushButton::clicked, this, [this, i]() { SelectIde(i); });
-			ideListLayout_->addWidget(row);
-		}
-	}
-
-	// Update the bottom-of-sidebar launcher button.
-	if (ideLauncher_) {
-		if (selectedIde_ >= 0 && selectedIde_ < ides_.size() &&
-			ides_[selectedIde_].found) {
-			const IdeChoice& ide = ides_[selectedIde_];
-			ideLauncher_->setIcon(MakeIdeIcon(ide.id, ide.exePath, ide.logo));
-			ideLauncher_->setIconSize(QSize(20, 20));
-			ideLauncher_->setText(QStringLiteral("Launch %1")
-									.arg(ide.name));
-			const String pf = controller_.GetProject().build.projectFolder;
-			ideLauncher_->setToolTip(
-				pf.Empty()
-					? QStringLiteral("Export and open %1").arg(ide.name)
-					: QStringLiteral("Export to %1 and open %2")
-						  .arg(Qs(pf), ide.name));
-			ideLauncher_->setEnabled(true);
-		} else {
-			ideLauncher_->setIcon(QIcon());
-			ideLauncher_->setText(QStringLiteral("No IDE selected"));
-			ideLauncher_->setToolTip(QStringLiteral(
-				"Open the Exporter page and pick an installed IDE"));
-			ideLauncher_->setEnabled(false);
-		}
-	}
+	exporterPage_ = new ExporterPage(stack_);
+	exporterPage_->SetLauncherButton(sidebar_->LauncherButton());
+	connect(exporterPage_, &ExporterPage::ideSelected, this, &MainWindow::SelectIde);
+	stack_->addWidget(exporterPage_);
+	exporterPage_->ScanForIdes();
 }
 
 void MainWindow::SelectIde(int index) {
-	if (index < 0 || index >= ides_.size() || !ides_[index].found) return;
-	selectedIde_ = index;
+	if (index < 0 || index >= exporterPage_->Ides().size() ||
+		!exporterPage_->Ides()[index].found)
+		return;
 	// Reflect the chosen IDE in the project's build config so the exported
 	// bundle targets it.
-	const QString id = ides_[index].id;
+	const QString id = exporterPage_->Ides()[index].id;
 	String target = "none";
 	if (id == QStringLiteral("vs2026")) target = "vs2026";
 	else if (id == QStringLiteral("xcode")) target = "xcode";
@@ -2161,8 +1094,7 @@ void MainWindow::SelectIde(int index) {
 	controller_.GetProject().build.ideTarget = target;
 	projectDirty_ = true;
 	UpdateWindowTitle();
-	RefreshIdeLauncher();
-	SetStatus("Selected IDE: " + ides_[index].name);
+	SetStatus("Selected IDE: " + exporterPage_->Ides()[index].name);
 }
 
 // Locate the vendored CLAP headers (+ SDK layout) so exports can copy them
@@ -2184,18 +1116,40 @@ static Path FindClapIncludeDir() {
 	return Path();
 }
 
-Path MainWindow::ExportForIde(const Path& folder) {
+// Locate ae_ui_slice next to the Designer app so exports can copy it
+// into the bundle (tools/) for AI assistants in the IDE workspace.
+// Empty when not found (the tool is Windows-only for now).
+static Path FindSliceToolPath() {
+	QString candidate = QCoreApplication::applicationDirPath() +
+						QStringLiteral("/ae_ui_slice");
+#if defined(Q_OS_WIN)
+	candidate += QStringLiteral(".exe");
+#endif
+	if (QFileInfo::exists(candidate)) return Path(candidate.toStdString());
+	return Path();
+}
+
+Path MainWindow::ExportForIde(const Path& folder, QString* errorOut) {
 	// Export into the project folder without wiping it: generated files are
 	// overwritten, but user edits, extra sources and build dirs (out/) stay.
 	File::CreateDirectories(folder);
+
+	// Fresh/empty designs get a starter Gain knob so export (and IDE
+	// launch) works before any UI generation/import happened.
+	if (controller_.EnsureStarterParameter()) projectDirty_ = true;
 
 	ExportRequest req;
 	req.project = controller_.GetProject();
 	req.aeu = controller_.GetAeu();
 	req.outputDir = folder;
 	req.clapIncludeDir = FindClapIncludeDir();
+	req.uiGenerationDir = UiGenerationRoot();
+	req.sliceToolPath = FindSliceToolPath();
 	auto manifest = ExportBundle::Export(req);
-	if (!manifest) return Path();
+	if (!manifest) {
+		if (errorOut) *errorOut = Qs(manifest.Error().Message());
+		return Path();
+	}
 	return folder;
 }
 
@@ -2218,11 +1172,14 @@ Path MainWindow::ResolveProjectFolder() {
 
 	build.projectFolder = String(chosen.toStdString());
 	build.activeIde = String(); // fresh folder: no IDE attached yet
-	setupLoading_ = true;
-	if (projectFolderEdit_) projectFolderEdit_->setText(chosen);
-	setupLoading_ = false;
+	if (setupPage_) {
+		setupPage_->SetLoading(true);
+		setupPage_->SetProjectFolderText(chosen);
+		setupPage_->SetLoading(false);
+	}
 	RefreshProjectIdeLabel();
 	PersistBuildSettings();
+	ReloadAssetsFromDisk(); // libraries now live under the project folder
 	SetStatus("Project folder: " + chosen);
 	return Path(build.projectFolder);
 }
@@ -2231,7 +1188,7 @@ void MainWindow::PersistBuildSettings() {
 	if (!projectPath_.Empty()) {
 		if (controller_.SaveProject(projectPath_)) {
 			projectDirty_ = false;
-			AddRecentProject(projectPath_);
+			if (appMenuBar_) appMenuBar_->AddRecentProject(projectPath_);
 		} else {
 			projectDirty_ = true;
 		}
@@ -2241,45 +1198,28 @@ void MainWindow::PersistBuildSettings() {
 	UpdateWindowTitle();
 }
 
-QString MainWindow::IdeDisplayName(const QString& id) const {
-	for (const IdeChoice& c : ides_)
-		if (c.id == id) return c.name;
-	if (id == QStringLiteral("vscode"))
-		return QStringLiteral("Visual Studio Code");
-	if (id == QStringLiteral("vs2026"))
-		return QStringLiteral("Visual Studio 2026");
-	if (id == QStringLiteral("xcode")) return QStringLiteral("Xcode");
-	return id;
-}
-
-int MainWindow::IndexOfIde(const QString& id) const {
-	for (int i = 0; i < ides_.size(); ++i)
-		if (ides_[i].id == id) return i;
-	return -1;
-}
-
 void MainWindow::RefreshProjectIdeLabel() {
-	if (!projectIdeLabel_) return;
+	if (!setupPage_) return;
 	const auto& build = controller_.GetProject().build;
 	if (build.projectFolder.Empty()) {
-		projectIdeLabel_->setText(QStringLiteral(
+		setupPage_->SetIdeStatusText(QStringLiteral(
 			"No project folder yet - you'll be asked to choose one on first "
 			"IDE launch. Plugin sources, workspace file and builds live there."));
 	} else if (build.activeIde.Empty()) {
-		projectIdeLabel_->setText(
+		setupPage_->SetIdeStatusText(
 			QStringLiteral("Folder: %1 - no IDE attached yet.")
 				.arg(Qs(build.projectFolder)));
 	} else {
-		projectIdeLabel_->setText(
+		setupPage_->SetIdeStatusText(
 			QStringLiteral("Folder: %1 - set up for %2.")
 				.arg(Qs(build.projectFolder),
-					 IdeDisplayName(Qs(build.activeIde))));
+					 exporterPage_->DisplayName(Qs(build.activeIde))));
 	}
 }
 
 void MainWindow::OnBrowseProjectFolder() {
 	const QString cur =
-		projectFolderEdit_ ? projectFolderEdit_->text() : QString();
+		setupPage_ ? setupPage_->ProjectFolder() : QString();
 	const QString def = !cur.isEmpty()
 							? cur
 							: (!projectPath_.Empty()
@@ -2290,7 +1230,232 @@ void MainWindow::OnBrowseProjectFolder() {
 		this, QStringLiteral("Choose Project Folder"), def);
 	if (chosen.isEmpty()) return;
 	// Fires textChanged -> OnSettingsChanged stores it (and clears the IDE lock).
-	if (projectFolderEdit_) projectFolderEdit_->setText(chosen);
+	if (setupPage_) setupPage_->SetProjectFolderText(chosen);
+}
+
+void MainWindow::OnDownloadVst3Sdk() {
+	if (sdkDlActive_) return;
+	const QString target = DownloadedVst3SdkDir();
+	// Bundled with the installer (or downloaded earlier, or a repo checkout
+	// in dev builds): nothing to download - just point the project at it.
+	const QString existing = FindVst3SdkDir();
+	if (!existing.isEmpty()) {
+		if (setupPage_) setupPage_->SetVst3SdkDirText(existing);
+		QMessageBox::information(
+			this, QStringLiteral("VST3 SDK"),
+			QStringLiteral("The VST3 SDK is already installed at:\n%1\n\n"
+						   "It has been set as this project's VST3 SDK dir.")
+				.arg(existing));
+		return;
+	}
+	const auto answer = QMessageBox::question(
+		this, QStringLiteral("Download VST3 SDK"),
+		QStringLiteral("Download the Steinberg VST3 SDK (%1) from GitHub?\n\n"
+					   "%2 archives (about 80 MB) will be downloaded and "
+					   "assembled into:\n%3\n\n"
+					   "The VST3 SDK is (c) Steinberg Media Technologies "
+					   "GmbH, licensed under GPLv3 (see LICENSE.txt in the "
+					   "SDK).")
+			.arg(QString::fromLatin1(kVst3SdkTag))
+			.arg(kNumVst3SdkParts)
+			.arg(target));
+	if (answer != QMessageBox::Yes) return;
+
+	if (!sdkNet_) {
+		sdkNet_ = new QNetworkAccessManager(this);
+		connect(sdkNet_, &QNetworkAccessManager::finished, this,
+				[this](QNetworkReply* reply) {
+					HandleVst3SdkPartFinished(reply);
+				});
+	}
+	sdkDlTempDir_ = QStandardPaths::writableLocation(
+						QStandardPaths::TempLocation) +
+					QStringLiteral("/audioEngineX-vst3sdk");
+	QDir(sdkDlTempDir_).removeRecursively();
+	QDir().mkpath(sdkDlTempDir_);
+	sdkDlIndex_ = 0;
+	sdkDlActive_ = true;
+	sdkDlProgress_ = new QProgressDialog(
+		QStringLiteral("Downloading VST3 SDK..."), QStringLiteral("Cancel"),
+		0, kNumVst3SdkParts, this);
+	sdkDlProgress_->setWindowTitle(QStringLiteral("audioEngine X"));
+	sdkDlProgress_->setWindowModality(Qt::ApplicationModal);
+	sdkDlProgress_->setMinimumDuration(0);
+	sdkDlProgress_->setAutoClose(false);
+	sdkDlProgress_->setAutoReset(false);
+	connect(sdkDlProgress_, &QProgressDialog::canceled, this, [this] {
+		if (sdkDlReply_) sdkDlReply_->abort();
+	});
+	StartNextVst3SdkPart();
+}
+
+void MainWindow::StartNextVst3SdkPart() {
+	if (!sdkDlActive_) return;
+	if (sdkDlIndex_ >= kNumVst3SdkParts) {
+		FinishVst3SdkDownload(true, QString());
+		return;
+	}
+	const Vst3SdkPart& part = kVst3SdkParts[sdkDlIndex_];
+	if (sdkDlProgress_) {
+		sdkDlProgress_->setLabelText(
+			QStringLiteral("Downloading %1 (%2 of %3)...")
+				.arg(QString::fromLatin1(part.repo))
+				.arg(sdkDlIndex_ + 1)
+				.arg(kNumVst3SdkParts));
+		sdkDlProgress_->setValue(sdkDlIndex_);
+	}
+	const QUrl url(QStringLiteral(
+					   "https://github.com/steinbergmedia/%1/archive/refs/"
+					   "tags/%2.zip")
+					   .arg(QString::fromLatin1(part.repo),
+							QString::fromLatin1(kVst3SdkTag)));
+	QNetworkRequest request(url);
+	request.setHeader(QNetworkRequest::UserAgentHeader,
+					  QStringLiteral("audioEngineX-Designer"));
+	sdkDlReply_ = sdkNet_->get(request);
+}
+
+void MainWindow::HandleVst3SdkPartFinished(QNetworkReply* reply) {
+	if (!sdkDlActive_) {
+		reply->deleteLater();
+		return;
+	}
+	sdkDlReply_ = nullptr;
+	const bool cancelled = sdkDlProgress_ && sdkDlProgress_->wasCanceled();
+	if (reply->error() != QNetworkReply::NoError) {
+		const QString err = reply->errorString();
+		reply->deleteLater();
+		FinishVst3SdkDownload(
+			false, cancelled ? QStringLiteral("cancelled") : err);
+		return;
+	}
+	const Vst3SdkPart& part = kVst3SdkParts[sdkDlIndex_];
+	const QString zipPath =
+		sdkDlTempDir_ + QStringLiteral("/") +
+		QString::fromLatin1(part.repo) + QStringLiteral(".zip");
+	QFile file(zipPath);
+	if (!file.open(QIODevice::WriteOnly) ||
+		file.write(reply->readAll()) < 0) {
+		reply->deleteLater();
+		FinishVst3SdkDownload(
+			false, QStringLiteral("Could not write %1").arg(zipPath));
+		return;
+	}
+	file.close();
+	reply->deleteLater();
+	++sdkDlIndex_;
+	if (sdkDlProgress_) sdkDlProgress_->setValue(sdkDlIndex_);
+	StartNextVst3SdkPart();
+}
+
+void MainWindow::FinishVst3SdkDownload(bool success, const QString& error) {
+	const bool cancelled = error == QStringLiteral("cancelled");
+	sdkDlActive_ = false;
+	sdkDlReply_ = nullptr;
+	if (sdkDlProgress_) {
+		sdkDlProgress_->close();
+		delete sdkDlProgress_;
+		sdkDlProgress_ = nullptr;
+	}
+	const QString tempDir = sdkDlTempDir_;
+	if (!success) {
+		QDir(tempDir).removeRecursively();
+		if (cancelled) {
+			SetStatus(QStringLiteral("VST3 SDK download cancelled"));
+		} else {
+			QMessageBox::warning(
+				this, QStringLiteral("VST3 SDK download failed"),
+				QStringLiteral("The download did not complete:\n%1\n\n"
+							   "Check your internet connection and try "
+							   "again.")
+					.arg(error));
+		}
+		return;
+	}
+
+	// Extract every archive and assemble the SDK tree: the root archive
+	// becomes the SDK root, each submodule archive replaces the matching
+	// (empty) submodule directory inside it.
+	const QString target = DownloadedVst3SdkDir();
+	auto* progress = new QProgressDialog(
+		QStringLiteral("Extracting VST3 SDK..."), QString(), 0,
+		kNumVst3SdkParts, this);
+	progress->setWindowTitle(QStringLiteral("audioEngine X"));
+	progress->setWindowModality(Qt::ApplicationModal);
+	progress->setMinimumDuration(0);
+	progress->setAutoClose(false);
+	progress->setAutoReset(false);
+	progress->setCancelButton(nullptr);
+
+	QString failError;
+	QDir(target).removeRecursively();
+	QDir().mkpath(QFileInfo(target).absolutePath());
+	for (int i = 0; i < kNumVst3SdkParts && failError.isEmpty(); ++i) {
+		const Vst3SdkPart& part = kVst3SdkParts[i];
+		progress->setLabelText(
+			QStringLiteral("Extracting %1 (%2 of %3)...")
+				.arg(QString::fromLatin1(part.repo))
+				.arg(i + 1)
+				.arg(kNumVst3SdkParts));
+		progress->setValue(i);
+		QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+		const QString extractDir = tempDir + QStringLiteral("/extract/") +
+								   QString::fromLatin1(part.repo);
+		const QString zipPath = tempDir + QStringLiteral("/") +
+								QString::fromLatin1(part.repo) +
+								QStringLiteral(".zip");
+		QString err;
+		if (!ExtractZipFile(zipPath, extractDir, err)) {
+			failError = err;
+			break;
+		}
+		// GitHub archives wrap contents in one top-level folder.
+		const QStringList subdirs = QDir(extractDir)
+										.entryList(QDir::Dirs |
+													QDir::NoDotAndDotDot);
+		const QString top = subdirs.size() == 1
+								? extractDir + QStringLiteral("/") +
+									  subdirs.first()
+								: extractDir;
+		const QString dest = part.dest[0] == '\0'
+								 ? target
+								 : target + QStringLiteral("/") +
+									   QString::fromLatin1(part.dest);
+		if (part.dest[0] != '\0') QDir(dest).removeRecursively();
+		if (!CopyTreeRecursive(Path(top.toStdString()),
+							   Path(dest.toStdString()))) {
+			failError = QStringLiteral("Could not assemble %1")
+							.arg(QString::fromLatin1(part.repo));
+		}
+	}
+	progress->close();
+	delete progress;
+	QDir(tempDir).removeRecursively();
+
+	const bool assembled =
+		QFileInfo::exists(target + QStringLiteral("/CMakeLists.txt")) &&
+		QFileInfo::exists(target + QStringLiteral("/public.sdk"));
+	if (!failError.isEmpty() || !assembled) {
+		QDir(target).removeRecursively();
+		QMessageBox::warning(
+			this, QStringLiteral("VST3 SDK download failed"),
+			QStringLiteral("The SDK could not be assembled:\n%1\n\n"
+						   "Try again, or download the SDK manually from "
+						   "https://github.com/steinbergmedia/vst3sdk and "
+						   "set its folder above.")
+				.arg(failError.isEmpty()
+						 ? QStringLiteral("Incomplete SDK tree")
+						 : failError));
+		return;
+	}
+	if (setupPage_)
+		setupPage_->SetVst3SdkDirText(QDir::cleanPath(target));
+	SetStatus(QStringLiteral("VST3 SDK installed to %1").arg(target));
+	QMessageBox::information(
+		this, QStringLiteral("VST3 SDK ready"),
+		QStringLiteral("The VST3 SDK has been installed to:\n%1\n\n"
+					   ".vst3 builds are now enabled for this project.")
+			.arg(target));
 }
 
 void MainWindow::EnsureVsCodeExtensions(const QString& codeExe) {
@@ -2436,12 +1601,12 @@ void MainWindow::EnsureVsCodeExtensions(const QString& codeExe) {
 }
 
 void MainWindow::OnLaunchIde() {
-	if (selectedIde_ < 0 || selectedIde_ >= ides_.size() ||
-		!ides_[selectedIde_].found) {
+	const ExporterPage::IdeChoice* selected = exporterPage_->SelectedIde();
+	if (!selected) {
 		SetStatus("Choose an installed IDE in the Exporter first");
 		return;
 	}
-	const QString chosenId = ides_[selectedIde_].id;
+	const QString chosenId = selected->id;
 
 	// 1) The project folder on this machine (prompted on first use).
 	Path folder = ResolveProjectFolder();
@@ -2454,8 +1619,8 @@ void MainWindow::OnLaunchIde() {
 	QString launchId = chosenId;
 	const String activeIde = controller_.GetProject().build.activeIde;
 	if (!activeIde.Empty() && Qs(activeIde) != chosenId) {
-		const QString otherName = IdeDisplayName(Qs(activeIde));
-		const QString chosenName = IdeDisplayName(chosenId);
+		const QString otherName = exporterPage_->DisplayName(Qs(activeIde));
+		const QString chosenName = exporterPage_->DisplayName(chosenId);
 		QMessageBox msg(this);
 		msg.setIcon(QMessageBox::Warning);
 		msg.setWindowTitle(
@@ -2478,12 +1643,13 @@ void MainWindow::OnLaunchIde() {
 		msg.addButton(QMessageBox::Cancel);
 		msg.exec();
 		if (msg.clickedButton() == continueBtn) {
-			const int otherIdx = IndexOfIde(Qs(activeIde));
-			if (otherIdx < 0 || !ides_[otherIdx].found) {
+			const int otherIdx = exporterPage_->IndexOfIde(Qs(activeIde));
+			if (otherIdx < 0 || !exporterPage_->Ides()[otherIdx].found) {
 				SetStatus(otherName + " is not installed - cannot continue there");
 				return;
 			}
 			launchId = Qs(activeIde);
+			exporterPage_->SetSelectedIndex(otherIdx);
 			SelectIde(otherIdx); // keep the launcher selection in sync
 		} else if (msg.clickedButton() == switchBtn) {
 			launchId = chosenId;
@@ -2499,10 +1665,13 @@ void MainWindow::OnLaunchIde() {
 			build.projectFolder = String(chosen.toStdString());
 			build.activeIde = String(); // fresh folder: no IDE lock
 			folder = Path(build.projectFolder);
-			setupLoading_ = true;
-			if (projectFolderEdit_) projectFolderEdit_->setText(chosen);
-			setupLoading_ = false;
+			if (setupPage_) {
+				setupPage_->SetLoading(true);
+				setupPage_->SetProjectFolderText(chosen);
+				setupPage_->SetLoading(false);
+			}
 			RefreshProjectIdeLabel();
+			ReloadAssetsFromDisk();
 			launchId = chosenId;
 		} else {
 			SetStatus("IDE launch cancelled");
@@ -2512,9 +1681,13 @@ void MainWindow::OnLaunchIde() {
 
 	// 3) Export the bundle into the project folder (no wipe: IDE edits and
 	// build outputs in the folder survive re-launches).
-	const Path outDir = ExportForIde(folder);
+	QString exportError;
+	const Path outDir = ExportForIde(folder, &exportError);
 	if (outDir.Empty()) {
-		SetStatus("Export failed - cannot launch IDE");
+		SetStatus("Export failed - cannot launch IDE: " + exportError);
+		// Show the offending fields on the Plugin Setup page (same as OnExport).
+		if (setupPage_)
+			setupPage_->RefreshValidation(controller_.GetProject().description);
 		return;
 	}
 
@@ -2529,12 +1702,12 @@ void MainWindow::OnLaunchIde() {
 	}
 
 	// 5) Launch the IDE on exactly this project.
-	const int launchIdx = IndexOfIde(launchId);
+	const int launchIdx = exporterPage_->IndexOfIde(launchId);
 	if (launchIdx < 0) {
 		SetStatus("Exported to " + Qs(outDir.ToString()) + " but IDE not found");
 		return;
 	}
-	const IdeChoice& ide = ides_[launchIdx];
+	const ExporterPage::IdeChoice& ide = exporterPage_->Ides()[launchIdx];
 	const QString dir = Qs(outDir.ToString());
 	const QString exe = ide.exePath;
 
@@ -2568,10 +1741,11 @@ void MainWindow::OnLaunchIde() {
 }
 
 void MainWindow::RefreshDesigner() {
+	if (!designerPage_) return;
 	// Before the first generation, show a ratio-shaped concept frame instead of
 	// the default placeholder items (the "black boxes").
 	if (!hasGenerated_) {
-		ApplyConceptPreview();
+		designerPage_->ApplyConceptPreview();
 		return;
 	}
 	// Show the actual generated image (the real AI result) in the center, in
@@ -2581,399 +1755,110 @@ void MainWindow::RefreshDesigner() {
 	// with nothing usable to show, keep the concept frame rather than falling
 	// through to the placeholder view-model's black boxes.
 	const ai::Variation* sel = session_->Selected();
-	if (sel && preview_->SetImage(VariationImage(sel->id))) return;
+	if (sel && designerPage_->Preview()->SetImage(VariationImage(sel->id))) return;
 	for (usize i = session_->NumVariations(); i-- > 0;) {
 		const ai::Variation* var = session_->VariationAt(i);
-		if (var && preview_->SetImage(VariationImage(var->id))) return;
+		if (var && designerPage_->Preview()->SetImage(VariationImage(var->id))) return;
 	}
-	ApplyConceptPreview();
-}
-
-f32 MainWindow::selectedRatioW() const {
-	if (nanoMode_) {
-		const int idx = selectedRatio_ - kNanoIdOffset;
-		if (idx >= 0 && idx < kNanoRatioCount) return kNanoRatios[idx].w;
-		return 1024.0f;
-	}
-	if (customRatio_) {
-		const bool okW = customWEdit_ && !customWEdit_->text().isEmpty();
-		if (okW) return customWEdit_->text().toFloat();
-		return 3.0f;
-	}
-	if (selectedRatio_ >= 0 && selectedRatio_ <= kCustomRatioIndex)
-		return kRatios[selectedRatio_].w;
-	return 3.0f;
-}
-
-f32 MainWindow::selectedRatioH() const {
-	if (nanoMode_) {
-		const int idx = selectedRatio_ - kNanoIdOffset;
-		if (idx >= 0 && idx < kNanoRatioCount) return kNanoRatios[idx].h;
-		return 1024.0f;
-	}
-	if (customRatio_) {
-		const bool okH = customHEdit_ && !customHEdit_->text().isEmpty();
-		if (okH) return customHEdit_->text().toFloat();
-		return 2.0f;
-	}
-	if (selectedRatio_ >= 0 && selectedRatio_ <= kCustomRatioIndex)
-		return kRatios[selectedRatio_].h;
-	return 2.0f;
-}
-
-void MainWindow::ApplyConceptPreview() {
-	f32 w = selectedRatioW();
-	f32 h = selectedRatioH();
-	if (w <= 0.0f) w = 1.0f;
-	if (h <= 0.0f) h = 1.0f;
-	// The ratio frame is only the pre-generation placeholder; once a design is
-	// generated the preview shows the real view-model instead.
-	preview_->SetAspectConcept(w, h);
-}
-
-void MainWindow::OnRatioSelected(int index) {
-	// Track the active preset so the center preview and the AI generation use
-	// the dimensions the user actually clicked (previously selectedRatio_ was
-	// never updated, so the center always showed preset 0).
-	// Ids from the other mode's table (e.g. restoring a variation created under
-	// a different model family) map to the nearest preset of the active mode.
-	const bool nanoId = index >= kNanoIdOffset;
-	if (nanoMode_ && !nanoId) {
-		float w = 1024.0f, h = 1024.0f;
-		if (index == kCustomRatioIndex) {
-			if (customWEdit_ && !customWEdit_->text().isEmpty())
-				w = customWEdit_->text().toFloat();
-			if (customHEdit_ && !customHEdit_->text().isEmpty())
-				h = customHEdit_->text().toFloat();
-		} else if (index >= 0 && index < kCustomRatioIndex) {
-			w = kRatios[index].w;
-			h = kRatios[index].h;
-		}
-		index = kNanoIdOffset +
-				NearestPresetIndex(kNanoRatios, kNanoRatioCount, w, h);
-	} else if (!nanoMode_ && nanoId) {
-		const int nidx = index - kNanoIdOffset;
-		float w = 1024.0f, h = 1024.0f;
-		if (nidx >= 0 && nidx < kNanoRatioCount) {
-			w = kNanoRatios[nidx].w;
-			h = kNanoRatios[nidx].h;
-		}
-		index = NearestPresetIndex(kRatios, kCustomRatioIndex, w, h);
-	}
-	selectedRatio_ = index;
-	customRatio_ = (!nanoMode_ && index == kCustomRatioIndex);
-	if (nanoMode_) {
-		lastNanoRatio_ = index - kNanoIdOffset;
-	} else {
-		lastExactRatio_ = index;
-	}
-	// Selecting a preset shows its exact dimensions in the fields so they
-	// mirror the active ratio. Selecting Custom keeps whatever is in the
-	// fields and selects the width so the user can type their own W x H.
-	// Programmatic field updates are signal-blocked so they cannot flip the
-	// card into Custom mode (and are inert in nano mode, where fields are off).
-	if (customRatio_) {
-		if (customWEdit_) customWEdit_->selectAll();
-		if (customWEdit_) customWEdit_->setFocus();
-	} else {
-		float w = 0.0f, h = 0.0f;
-		if (nanoMode_) {
-			const int nidx = index - kNanoIdOffset;
-			if (nidx >= 0 && nidx < kNanoRatioCount) {
-				w = kNanoRatios[nidx].w;
-				h = kNanoRatios[nidx].h;
-			}
-		} else if (index >= 0 && index < kCustomRatioIndex) {
-			w = kRatios[index].w;
-			h = kRatios[index].h;
-		}
-		if (w > 0.0f && h > 0.0f) {
-			const QSignalBlocker blockW(customWEdit_);
-			const QSignalBlocker blockH(customHEdit_);
-			if (customWEdit_) customWEdit_->setText(RatioDimText(w));
-			if (customHEdit_) customHEdit_->setText(RatioDimText(h));
-		}
-	}
-	// The W/H fields stay editable in exact mode: typing in them switches the
-	// card into Custom mode (see OnCustomRatioChanged). In nano mode exact
-	// custom sizes are impossible, so Custom and the fields are greyed out.
-	if (customWEdit_) customWEdit_->setEnabled(!nanoMode_);
-	if (customHEdit_) customHEdit_->setEnabled(!nanoMode_);
-	if (customTitle_) customTitle_->setEnabled(!nanoMode_);
-	// Keep the visual checked state in sync (programmatic selection path).
-	if (ratioGroup_) {
-		QAbstractButton* btn = ratioGroup_->button(index);
-		if (btn && !btn->isChecked()) btn->setChecked(true);
-	}
-	ApplyConceptPreview();
-}
-
-void MainWindow::OnCustomRatioChanged() {
-	if (nanoMode_) return; // fields are disabled; ignore programmatic updates
-	// Editing either dimension field means the user wants a custom size: switch
-	// the card out of preset mode so the typed W x H is what gets generated.
-	// Sync the Custom toggle without recursing back through OnRatioSelected.
-	if (!customRatio_) {
-		customRatio_ = true;
-		selectedRatio_ = kCustomRatioIndex;
-		lastExactRatio_ = kCustomRatioIndex;
-		if (ratioGroup_) {
-			QAbstractButton* customBtn = ratioGroup_->button(kCustomRatioIndex);
-			if (customBtn) customBtn->setChecked(true);
-		}
-	}
-	ApplyConceptPreview();
-}
-
-bool MainWindow::IsNanoModel() const {
-	if (!modelCombo_) return false;
-	return modelCombo_->currentData().toString().startsWith(
-		QStringLiteral("google/nano-banana-3"));
-}
-
-void MainWindow::RebuildPresetGrid() {
-	if (!presetHost_ || !presetFlow_ || !ratioGroup_) return;
-	const auto boxes = presetHost_->findChildren<RatioBox*>();
-	for (RatioBox* box : boxes) {
-		ratioGroup_->removeButton(box);
-		delete box;
-	}
-	const int count = nanoMode_ ? kNanoRatioCount : kCustomRatioIndex;
-	for (int i = 0; i < count; ++i) {
-		const RatioPreset& p = nanoMode_ ? kNanoRatios[i] : kRatios[i];
-		auto* box = new RatioBox(p.label, p.w, p.h, presetHost_);
-		ratioGroup_->addButton(box, nanoMode_ ? kNanoIdOffset + i : i);
-		presetFlow_->addWidget(box);
-	}
-	presetFlow_->invalidate();
-	presetHost_->updateGeometry();
-}
-
-void MainWindow::OnModelChanged() {
-	const bool nano = IsNanoModel();
-	if (nano == nanoMode_) return; // e.g. nano <-> nano-edit: grid unchanged
-	if (nano) {
-		// Leaving exact mode: remember its selection (and custom W/H text),
-		// then map the current size to the nearest nano ratio.
-		const float w = selectedRatioW();
-		const float h = selectedRatioH();
-		lastExactRatio_ = selectedRatio_;
-		if (customRatio_) {
-			if (customWEdit_) savedCustomW_ = customWEdit_->text();
-			if (customHEdit_) savedCustomH_ = customHEdit_->text();
-		}
-		nanoMode_ = true;
-		RebuildPresetGrid();
-		OnRatioSelected(kNanoIdOffset +
-						NearestPresetIndex(kNanoRatios, kNanoRatioCount, w, h));
-	} else {
-		// Leaving nano mode: restore the remembered exact selection.
-		nanoMode_ = false;
-		RebuildPresetGrid();
-		if (lastExactRatio_ == kCustomRatioIndex && !savedCustomW_.isEmpty()) {
-			const QSignalBlocker blockW(customWEdit_);
-			const QSignalBlocker blockH(customHEdit_);
-			if (customWEdit_) customWEdit_->setText(savedCustomW_);
-			if (customHEdit_) customHEdit_->setText(savedCustomH_);
-		}
-		OnRatioSelected(lastExactRatio_);
-	}
-	// Nano size is locked to the 1K tier, so the Quality picker does not apply.
-	if (qualityCombo_) qualityCombo_->setEnabled(!nanoMode_);
+	designerPage_->ApplyConceptPreview();
 }
 
 void MainWindow::RefreshSetup() {
-	setupLoading_ = true;
-	const auto& desc = controller_.GetProject().description;
-	nameEdit_->setText(Qs(desc.name));
-	vendorEdit_->setText(Qs(desc.vendor));
-	versionEdit_->setText(Qs(desc.version));
-	bundleEdit_->setText(Qs(desc.bundleId));
-	uniqueEdit_->setText(Qs(desc.uniqueId));
-	descEdit_->setText(Qs(desc.pluginDescription));
-	copyrightEdit_->setText(Qs(desc.copyright));
-	websiteEdit_->setText(Qs(desc.website));
-	emailEdit_->setText(Qs(desc.email));
-	manufCodeEdit_->setText(Qs(desc.manufacturerCode));
-	auPrefixEdit_->setText(Qs(desc.auExportPrefix));
-	lv2UriEdit_->setText(Qs(desc.lv2Uri));
-	auSubtypeEdit_->setText(Qs(desc.auSubtype));
-	clapFeaturesEdit_->setText(Qs(desc.clapFeatures));
-	teamIdEdit_->setText(Qs(desc.teamId));
-	minMacOsEdit_->setText(Qs(desc.minMacOs));
-	minWindowsEdit_->setText(Qs(desc.minWindows));
-	if (aaxManufSpin_) aaxManufSpin_->setValue(static_cast<int>(desc.aaxManufacturerId));
-	if (aaxProdSpin_) aaxProdSpin_->setValue(static_cast<int>(desc.aaxProductId));
-	if (latencySpin_) latencySpin_->setValue(static_cast<int>(desc.latencySamples));
-	if (tailSpin_) tailSpin_->setValue(static_cast<int>(desc.tailSamples));
-	if (presetsCheck_) presetsCheck_->setChecked(desc.supportsPresets);
-	if (layoutCombo_)
-		layoutCombo_->setCurrentText(desc.channelLayout.Empty()
-										? QStringLiteral("Stereo")
-										: Qs(desc.channelLayout));
-	if (auMainTypeCombo_) auMainTypeCombo_->setCurrentText(Qs(desc.auMainType));
-	{
-		const QStringList vst3Sel = Qs(desc.vst3Category).split(",",
-			Qt::SkipEmptyParts);
-		for (QCheckBox* c : vst3CatChecks_) {
-			c->setChecked(vst3Sel.contains(c->text(), Qt::CaseInsensitive));
-		}
-		const QStringList aaxSel = Qs(desc.aaxCategory).split(",",
-			Qt::SkipEmptyParts);
-		for (QCheckBox* c : aaxCatChecks_) {
-			c->setChecked(aaxSel.contains(c->text(), Qt::CaseInsensitive));
-		}
-	}
-	if (numInputsSpin_) numInputsSpin_->setValue(static_cast<int>(desc.numInputs));
-	if (numOutputsSpin_) numOutputsSpin_->setValue(static_cast<int>(desc.numOutputs));
-	if (midiInSpin_) midiInSpin_->setValue(desc.midiInputs > 0 ? static_cast<int>(desc.midiInputs) : (desc.midiInput ? 16 : 0));
-	if (midiOutSpin_) midiOutSpin_->setValue(desc.midiOutputs > 0 ? static_cast<int>(desc.midiOutputs) : (desc.midiOutput ? 16 : 0));
-	if (synthCheck_) synthCheck_->setChecked(desc.isSynth);
-	if (midiInCheck_) midiInCheck_->setChecked(desc.midiInput);
-	if (midiOutCheck_) midiOutCheck_->setChecked(desc.midiOutput);
-	if (fmtVst3_) fmtVst3_->setChecked(desc.HasFormat(plugin::PluginFormat::Vst3));
-	if (fmtAu_) fmtAu_->setChecked(desc.HasFormat(plugin::PluginFormat::AudioUnit));
-	if (fmtAax_) fmtAax_->setChecked(desc.HasFormat(plugin::PluginFormat::Aax));
-	if (fmtClap_) fmtClap_->setChecked(desc.HasFormat(plugin::PluginFormat::Clap));
-	if (fmtStandalone_)
-		fmtStandalone_->setChecked(desc.HasFormat(plugin::PluginFormat::Standalone));
-	QString fmts;
-	if (desc.HasFormat(plugin::PluginFormat::Vst3)) fmts += "VST3 ";
-	if (desc.HasFormat(plugin::PluginFormat::Clap)) fmts += "CLAP ";
-	if (desc.HasFormat(plugin::PluginFormat::AudioUnit)) fmts += "AU ";
-	if (desc.HasFormat(plugin::PluginFormat::Aax)) fmts += "AAX ";
-	if (desc.HasFormat(plugin::PluginFormat::Standalone)) fmts += "Standalone ";
-	formatsLabel_->setText(fmts.trimmed());
-	if (projectFolderEdit_)
-		projectFolderEdit_->setText(
-			Qs(controller_.GetProject().build.projectFolder));
-	if (buildTypeCombo_) {
-		const String bt = controller_.GetProject().build.buildType;
-		buildTypeCombo_->setCurrentText(
-			bt.Std() == "Debug" ? QStringLiteral("Debug")
-								: QStringLiteral("Release"));
-	}
-	if (vst3SdkEdit_)
-		vst3SdkEdit_->setText(
-			Qs(controller_.GetProject().build.vst3SdkDir));
-	if (aaxSdkEdit_)
-		aaxSdkEdit_->setText(
-			Qs(controller_.GetProject().build.aaxSdkDir));
-	if (clapSdkEdit_)
-		clapSdkEdit_->setText(
-			Qs(controller_.GetProject().build.clapSdkDir));
-	if (auSdkEdit_)
-		auSdkEdit_->setText(
-			Qs(controller_.GetProject().build.auSdkDir));
+	UpdateProjectFileWatcher();
+	if (!setupPage_) return;
+	setupPage_->LoadFromProject(controller_.GetProject());
+	setupPage_->SetParameters(controller_.GetAeu());
+
 	// Restore the launcher selection from the project's saved IDE so a
 	// project set up for VS Code shows "Launch Visual Studio Code" on open
 	// instead of "No IDE selected" (selection itself is session state).
 	if (!controller_.GetProject().build.activeIde.Empty()) {
-		const int idx = IndexOfIde(
+		const int idx = exporterPage_->IndexOfIde(
 			Qs(controller_.GetProject().build.activeIde));
-		if (idx >= 0 && ides_[idx].found)
-			selectedIde_ = idx;
+		if (idx >= 0 && exporterPage_->Ides()[idx].found)
+			exporterPage_->SetSelectedIndex(idx);
 	}
-	RefreshIdeLauncher();
+	exporterPage_->RefreshIdeLauncher(
+		Qs(controller_.GetProject().build.projectFolder));
 	RefreshProjectIdeLabel();
-	RefreshSetupValidation();
-	setupLoading_ = false;
+	setupPage_->RefreshValidation(controller_.GetProject().description);
 }
 
-void MainWindow::RefreshSetupValidation() {
-	if (!validationLabel_) return;
-	const plugin::ExportReport report =
-		plugin::ValidateExport(controller_.GetProject().description);
-	if (report.IsOk()) {
-		validationLabel_->setText(
-			QStringLiteral("\u2714 Ready to export - all required fields are valid"));
-		validationLabel_->setStyleSheet(
-			"QLabel { font-size:13px; padding:8px 10px; border-radius:8px;"
-			" background:#e7f6ef; color:#0e6b45; }");
+void MainWindow::UpdateProjectFileWatcher() {
+	if (!projectWatcher_) {
+		projectWatcher_ = new QFileSystemWatcher(this);
+		connect(projectWatcher_, &QFileSystemWatcher::fileChanged, this,
+				&MainWindow::OnProjectFileChangedExternally);
+	}
+	const QStringList watchedFiles = projectWatcher_->files();
+	if (!watchedFiles.isEmpty()) projectWatcher_->removePaths(watchedFiles);
+	if (!projectPath_.Empty())
+		projectWatcher_->addPath(
+			QString::fromUtf8(projectPath_.ToString().CStr()));
+}
+
+// The .aeproj was edited outside the Designer (e.g. an AI assistant in
+// VS Code changing Plugin Setup settings): reload description/build into
+// the form. Our own autosave writes are ignored by comparing the incoming
+// sections against the in-memory project, so this never loops.
+void MainWindow::OnProjectFileChangedExternally(const QString& path) {
+	// Editors that save via rename drop the watch; re-arm it.
+	if (projectWatcher_ && !projectWatcher_->files().contains(path) &&
+		!projectPath_.Empty())
+		projectWatcher_->addPath(path);
+	if (projectPath_.Empty()) return;
+	if (path != QString::fromUtf8(projectPath_.ToString().CStr())) return;
+	auto loaded = Project::Load(projectPath_);
+	if (!loaded) return;
+	auto subDump = [](const Project& p, const char* key) {
+		const Json j = p.ToJson();
+		const Json* sub = j.Find(key);
+		return sub ? sub->Dump().Std() : std::string();
+	};
+	Project& cur = controller_.GetProject();
+	if (subDump(loaded.Value(), "description") ==
+			subDump(cur, "description") &&
+		subDump(loaded.Value(), "build") == subDump(cur, "build"))
 		return;
-	}
-	QStringList lines;
-	for (plugin::ExportIssue issue : report.issues) {
-		lines << QString::fromUtf8(plugin::ToString(issue));
-	}
-	validationLabel_->setText(
-		QStringLiteral("\u26A0 Fix before export:\n\u2022 ") + lines.join("\n\u2022 "));
-	validationLabel_->setStyleSheet(
-		"QLabel { font-size:13px; padding:8px 10px; border-radius:8px;"
-		" background:#fdecea; color:#a4262c; }");
+	const String oldFolder = cur.build.projectFolder;
+	cur.description = loaded.Value().description;
+	cur.build = loaded.Value().build;
+	RefreshSetup();
+	if (cur.build.projectFolder != oldFolder) ReloadAssetsFromDisk();
+	SetStatus("Plugin Setup reloaded from disk (external edit)");
 }
 
 void MainWindow::RefreshAssets() {
-	// Clear the existing cards.
-	ClearLayoutItems(assetGrid_);
-
+	if (!assetsPage_) return;
 	// Show every generated Plugin UI (session variation) at its original
 	// dimensions. The newest (first) one is the Master and gets a ribbon.
+	std::vector<AssetsPage::VariationCard> cards;
 	const usize n = session_->NumVariations();
-	if (n == 0) {
-		auto* empty = new QLabel("No Plugin UIs yet - generate one in the Designer",
-								 assetGallery_);
-		empty->setStyleSheet("color:#8a8a8f; font-size:14px;");
-		empty->setAlignment(Qt::AlignHCenter);
-		assetGrid_->addWidget(empty);
-		assetGrid_->addStretch();
-		return;
-	}
-
-	auto* row = new QHBoxLayout();
-	row->setSpacing(14);
-	int colCount = 0;
+	QString proj = Qs(controller_.GetProject().description.name).trimmed();
+	if (proj.isEmpty()) proj = QStringLiteral("Untitled");
 	for (usize i = 0; i < n; ++i) {
+		if (loadProgress_)
+			UpdateLoading(QStringLiteral("Building asset gallery..."),
+						  static_cast<int>(i + 1), static_cast<int>(n));
 		const ai::Variation* var = session_->VariationAt(i);
 		if (!var) continue;
+		// Skip blank variations (no decodable image, e.g. a leftover stub
+		// write): a blank project must not show a phantom "no preview"
+		// card - same rule as the Designer variation strip.
 		const std::vector<u8>& img = VariationImage(var->id);
-
-		auto* card = new QFrame(assetGallery_);
-		card->setStyleSheet("QFrame { border:none; }");
-		auto* cv = new QVBoxLayout(card);
-		cv->setContentsMargins(10, 10, 10, 10);
-		cv->setSpacing(6);
-
-		// Thumbnail at the variation's original pixel size (scaled down only if
-		// it is larger than the gallery cell).
-		auto* thumb = new QLabel(card);
-		QPixmap pm = QPixmap::fromImage(
-			QImage::fromData(img.data(), static_cast<int>(img.size())));
-		if (!pm.isNull()) {
-			const int maxW = 260, maxH = 200;
-			if (pm.width() > maxW || pm.height() > maxH)
-				pm = pm.scaled(maxW, maxH, Qt::KeepAspectRatio,
-							   Qt::SmoothTransformation);
-			thumb->setPixmap(pm);
-		} else {
-			thumb->setText("no preview");
-			thumb->setStyleSheet("color:#8a8a8f; font-size:12px;");
-		}
-		thumb->setAlignment(Qt::AlignCenter);
-		cv->addWidget(thumb, 0, Qt::AlignHCenter);
-
-		QString proj = Qs(controller_.GetProject().description.name).trimmed();
-		if (proj.isEmpty()) proj = QStringLiteral("Untitled");
-		QString cap = QStringLiteral("%1-%2").arg(proj).arg(var->id);
+		if (img.empty() ||
+			QImage::fromData(img.data(), static_cast<int>(img.size())).isNull())
+			continue;
+		AssetsPage::VariationCard card;
+		card.image = img;
+		card.caption = QStringLiteral("%1-%2").arg(proj).arg(var->id);
 		if (var->width > 0 && var->height > 0)
-			cap += QStringLiteral("  (%1 x %2)")
-					   .arg(var->width)
-					   .arg(var->height);
-		auto* caption = new QLabel(cap, card);
-		caption->setStyleSheet("color:#202123; font-size:12px;");
-		caption->setAlignment(Qt::AlignHCenter);
-		cv->addWidget(caption);
-
-		row->addWidget(card);
-		if (++colCount >= 4) {
-			assetGrid_->addLayout(row);
-			row = new QHBoxLayout();
-			row->setSpacing(14);
-			colCount = 0;
-		}
+			card.caption += QStringLiteral("  (%1 x %2)")
+						.arg(var->width)
+						.arg(var->height);
+		cards.push_back(std::move(card));
 	}
-	if (colCount > 0) assetGrid_->addLayout(row);
-	assetGrid_->addStretch();
+	assetsPage_->RefreshAssets(cards);
 }
 
 void MainWindow::OnAttachReference() {
@@ -2993,94 +1878,12 @@ void MainWindow::OnAttachReference() {
 		SetStatus("The selected image is empty");
 		return;
 	}
-	SetAttachment(std::vector<u8>(bytes.begin(), bytes.end()),
+	designerPage_->SetAttachment(std::vector<u8>(bytes.begin(), bytes.end()),
 				  QFileInfo(file).fileName());
 }
 
-void MainWindow::SetAttachment(const std::vector<u8>& pngBytes,
-							   const QString& label) {
-	// Guard against empty / undecodable data: an invalid reference makes the
-	// edit request fail locally (status 0) instead of reaching Fal.
-	QImage img = pngBytes.empty()
-					 ? QImage()
-					 : QImage::fromData(pngBytes.data(),
-										static_cast<int>(pngBytes.size()));
-	if (img.isNull()) {
-		SetStatus("Could not use that image as a reference");
-		return;
-	}
-	// Downscale very large references before sending: a full-resolution
-	// generated PNG becomes a multi-MB base64 body that the HTTP upload can
-	// abort (status 0). A reference only needs to convey layout/colors, so cap
-	// the longest edge and re-encode as PNG.
-	const int kMaxRefEdge = 1280;
-	const int longest = std::max(img.width(), img.height());
-	std::vector<u8> sendBytes = pngBytes;
-	if (longest > kMaxRefEdge) {
-		img = img.scaledToWidth(
-				  img.width() >= img.height() ? kMaxRefEdge
-											  : std::max(1, kMaxRefEdge * img.width() / img.height()),
-				  Qt::SmoothTransformation);
-		if (img.height() > kMaxRefEdge)
-			img = img.scaledToHeight(kMaxRefEdge, Qt::SmoothTransformation);
-		QByteArray ba;
-		QBuffer buf(&ba);
-		buf.open(QIODevice::WriteOnly);
-		img.save(&buf, "PNG");
-		sendBytes.assign(ba.begin(), ba.end());
-	}
-	uploadedReferencePng_ = sendBytes;
-
-	// Attaching a reference implies an edit: switch the model picker to the
-	// matching edit variant of the current family when one is available.
-	if (modelCombo_) {
-		const QString cur = modelCombo_->currentData().toString();
-		if (!cur.contains("/edit") && !cur.endsWith("/edit-image")) {
-			const QString editId = cur + "/edit";
-			for (int i = 0; i < modelCombo_->count(); ++i) {
-				if (modelCombo_->itemData(i).toString() == editId) {
-					modelCombo_->setCurrentIndex(i);
-					break;
-				}
-			}
-		}
-	}
-	if (attachHint_) {
-		attachHint_->setText(QStringLiteral("\u2713 ") + label);
-		attachHint_->setVisible(true);
-	}
-	if (attachPreview_) {
-		QPixmap pm = QPixmap::fromImage(img);
-		if (!pm.isNull())
-			pm = pm.scaled(attachPreview_->size(), Qt::KeepAspectRatio,
-						   Qt::SmoothTransformation);
-		if (!pm.isNull()) {
-			attachPreview_->setPixmap(pm);
-			attachPreview_->setVisible(true);
-			if (attachModule_)
-				attachModule_->show();
-			PositionAttachPreview();
-		}
-	}
-	SetStatus("Reference attached - describe the changes and Generate");
-}
-
-void MainWindow::ClearAttachment() {
-	uploadedReferencePng_.clear();
-	if (attachHint_) {
-		attachHint_->clear();
-		attachHint_->setVisible(false);
-	}
-	if (attachPreview_) {
-		attachPreview_->clear();
-		attachPreview_->setVisible(false);
-	}
-	if (attachModule_)
-		attachModule_->hide();
-}
-
 void MainWindow::OnGenerate() {
-	const QString promptText = promptEdit_->text();
+	const QString promptText = designerPage_->PromptText();
 	if (promptText.isEmpty()) {
 		SetStatus("Enter a prompt first");
 		return;
@@ -3088,25 +1891,23 @@ void MainWindow::OnGenerate() {
 	// Not connected: the offline stub provider serves generation (demo mode).
 	// Show the fractal-noise loading animation in the center while the (blocking)
 	// generation runs, so the user sees the process has started.
-	preview_->StartLoading(selectedRatioW(), selectedRatioH());
+	designerPage_->Preview()->StartLoading(designerPage_->SelectedRatioW(), designerPage_->SelectedRatioH());
 	SetStatus("Generating...");
 	QApplication::processEvents();
 	// Honor the chosen Plugin Ratio: the decoded image (and thus the decomposed
 	// root panel + preview) takes the selected aspect ratio. For real
 	// gpt-image-2 custom sizes the provider returns a PNG at this ratio too.
-	pipeline_->SetDecoder(RatioDecoder(selectedRatioW(), selectedRatioH()));
+	pipeline_->SetDecoder(RatioDecoder(designerPage_->SelectedRatioW(), designerPage_->SelectedRatioH()));
 	// Send the chosen preset/custom size to the model so the generated PNG is
 	// produced at exactly these dimensions (not just resized locally).
 	// The selected model decides text-to-image vs edit: the edit model needs the
 	// current (selected) variation's PNG as a reference image.
-	const String model = modelCombo_
-							   ? modelCombo_->currentData().toString().toStdString()
-							   : String("openai/gpt-image-2");
+	const String model = designerPage_ ? String(designerPage_->ModelId().toStdString()) : String("openai/gpt-image-2");
 	const bool isEdit = model.Std().find("/edit") != std::string::npos;
 	std::vector<u8> referencePng;
-	if (!uploadedReferencePng_.empty()) {
+	if (!designerPage_->UploadedReferencePng().empty()) {
 		// A user-attached reference always wins: send it to the edit model.
-		referencePng = uploadedReferencePng_;
+		referencePng = designerPage_->UploadedReferencePng();
 	} else if (isEdit) {
 		const ai::Variation* sel = session_->Selected();
 		if (!sel) sel = session_->NumVariations() > 0
@@ -3121,12 +1922,11 @@ void MainWindow::OnGenerate() {
 	// Capture the generation inputs by value so the worker never touches UI
 	// members after we re-enter the event loop below.
 	const String genPrompt = String(promptText.toStdString());
-	const int genW = static_cast<int>(selectedRatioW());
-	const int genH = static_cast<int>(selectedRatioH());
-	const int genPreset = selectedRatio_;
+	const int genW = static_cast<int>(designerPage_->SelectedRatioW());
+	const int genH = static_cast<int>(designerPage_->SelectedRatioH());
+	const int genPreset = designerPage_->SelectedRatio();
 	const String genQuality =
-		qualityCombo_ ? qualityCombo_->currentData().toString().toStdString()
-					  : String();
+		designerPage_ ? String(designerPage_->QualityId().toStdString()) : String();
 	auto genFuture = std::async(
 		std::launch::async, [this, genPrompt, model, genW, genH, genQuality,
 							 referencePng, genPreset]() {
@@ -3144,14 +1944,14 @@ void MainWindow::OnGenerate() {
 	if (!id) {
 		// Surface the real reason in the chat (not just the status bar) so a
 		// failed generation never looks like "nothing happened".
-		preview_->StopLoading();
+		designerPage_->Preview()->StopLoading();
 		const QString err = QString::fromStdString(id.Error().Message().Std());
-		chatLog_->append("? Generation failed: " + err);
+		designerPage_->AppendChat("? Generation failed: " + err);
 		SetStatus("Generation failed: " + err);
 		return;
 	}
 	hasGenerated_ = true;
-	preview_->StopLoading();
+	designerPage_->Preview()->StopLoading();
 
 	// Persist the library + PNGs first, then reload the on-disk images into the
 	// side map so the freshly written "<Project>-<id>.png" is available to the
@@ -3160,11 +1960,13 @@ void MainWindow::OnGenerate() {
 	ReloadVariationImages();
 	// Rebuild the carousel with the newest variation at the left.
 	RebuildVariationList(true);
+	// Refresh the MASTER PLUGIN UI gallery so the new variation shows there too.
+	RefreshAssets();
 	// Show the freshly generated image in the center preview.
 	RefreshDesigner();
-	promptEdit_->clear();
+	designerPage_->ClearPrompt();
 	// The attached reference is consumed by this edit; reset the composer.
-	ClearAttachment();
+	designerPage_->ClearAttachment();
 }
 
 void MainWindow::UpdateSessionPath() {
@@ -3195,9 +1997,12 @@ void MainWindow::UpdateSessionPath() {
 void MainWindow::LoadSession() {
 	// Backgrounds live on disk beside the project (independent of the .aigen
 	// manifest), so always reload them for the current project.
-	LoadBackgrounds();
-	LoadElements();
-	LoadCustomElements();
+	SyncAssetsContext();
+	if (assetsPage_) {
+		assetsPage_->LoadBackgrounds();
+		assetsPage_->LoadElements();
+		assetsPage_->LoadCustomElements();
+	}
 	if (sessionPath_.Empty() || !File::Exists(sessionPath_)) return;
 	auto res = session_->Load(sessionPath_);
 	if (res) {
@@ -3206,13 +2011,26 @@ void MainWindow::LoadSession() {
 		// variation's full bytes from disk so the strip thumbnails and center
 		// preview work after reopening a project.
 		ReloadVariationImages();
-		// A restored library means we have real variations to show: switch the
-		// center out of the pre-generation concept placeholder and onto the
-		// newest variation's image.
-		if (session_->NumVariations() > 0) hasGenerated_ = true;
+		// A restored library with at least one usable image means we have
+		// real variations to show: switch the center out of the
+		// pre-generation concept placeholder and onto the newest
+		// variation's image. Blank/undecodable variations alone keep the
+		// default preset card (no image in the preview).
+		for (usize i = 0; i < session_->NumVariations(); ++i) {
+			const ai::Variation* var = session_->VariationAt(i);
+			if (!var) continue;
+			const std::vector<u8>& img = VariationImage(var->id);
+			if (!img.empty() &&
+				!QImage::fromData(img.data(),
+								  static_cast<int>(img.size()))
+					 .isNull()) {
+				hasGenerated_ = true;
+				break;
+			}
+		}
 		// The carousel may not exist yet during construction; the caller
 		// rebuilds it after the page is built.
-		if (variationList_) RebuildVariationList(false);
+		if (designerPage_) RebuildVariationList(false);
 	} else {
 		SetStatus("Could not load variation history");
 	}
@@ -3233,6 +2051,10 @@ void MainWindow::ReloadVariationImages() {
 				 QStringLiteral("_"));
 	const std::string stem = name.toStdString();
 	for (usize i = 0; i < session_->NumVariations(); ++i) {
+		if (loadProgress_)
+			UpdateLoading(QStringLiteral("Loading generated images..."),
+						  static_cast<int>(i + 1),
+						  static_cast<int>(session_->NumVariations()));
 		const ai::Variation* var = session_->VariationAt(i);
 		if (!var) continue;
 		for (const char* ext : { "png", "jpg" }) {
@@ -3298,11 +2120,9 @@ void MainWindow::SaveSession() {
 }
 
 Path MainWindow::UiGenDir() {
-	// Base directory: beside the saved .aeproj when one exists, else the working
-	// directory (mirrors UpdateSessionPath).
-	Path base = !projectPath_.Empty()
-					? projectPath_.Parent()
-					: File::CurrentWorkingDirectory().Value();
+	// Base directory: the project folder when set, else beside the saved
+	// .aeproj, else the working directory (see AssetsBaseDir).
+	const Path base = AssetsBaseDir();
 	// Project name for the inner folder.
 	auto& desc = controller_.GetProject().description;
 	QString name = Qs(desc.name).trimmed();
@@ -3315,697 +2135,13 @@ Path MainWindow::UiGenDir() {
 	return inner;
 }
 
-Path MainWindow::UiBackgroundsDir() {
-	// Sibling of "<Project>DesigneUi": "UI Generation/Ui Backgrounds".
-	Path base = !projectPath_.Empty()
-					? projectPath_.Parent()
-					: File::CurrentWorkingDirectory().Value();
-	const Path genRoot = base.Child(String("UI Generation"));
-	const Path dir = genRoot.Child(String("Ui Backgrounds"));
-	if (!File::CreateDirectories(dir)) return Path();
-	return dir;
-}
-
-void MainWindow::LoadBackgrounds() {
-	backgrounds_.clear();
-	const Path dir = UiBackgroundsDir();
-	if (dir.Empty()) return;
-	auto& desc = controller_.GetProject().description;
-	QString name = Qs(desc.name).trimmed();
-	if (name.isEmpty()) name = QStringLiteral("Untitled");
-	name.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+")),
-				 QStringLiteral("_"));
-	const std::string stem = name.toStdString();
-	// Discover "<Project>-bg-<n>.<ext>" files, ordered by n ascending.
-	std::vector<std::pair<int, Path>> found;
-	int lastFoundN = 0;
-	for (int n = 1; n < 100000; ++n) {
-		bool any = false;
-		for (const char* ext : { "png", "jpg" }) {
-			const std::string file = stem + "-bg-" + std::to_string(n) + "." + ext;
-			const Path p = dir.Child(String(file));
-			if (!File::Exists(p)) continue;
-			found.emplace_back(n, p);
-			any = true;
-			break;
-		}
-		if (any) {
-			lastFoundN = n;
-		} else if (n > lastFoundN + 4) {
-			// Allow sparse ids but stop a little past the last known file.
-			break;
-		}
-	}
-	for (auto& kv : found) {
-		auto bytes = File::ReadAllBytes(kv.second);
-		if (bytes.HasValue() && !bytes.Value().empty())
-			backgrounds_.push_back(std::move(bytes.Value()));
-	}
-	RefreshBackgrounds();
-}
-
-void MainWindow::LoadElements() {
-	elements_.clear();
-	const Path dir = UiElementsDir();
-	if (dir.Empty()) return;
-	auto& desc = controller_.GetProject().description;
-	QString name = Qs(desc.name).trimmed();
-	if (name.isEmpty()) name = QStringLiteral("Untitled");
-	name.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+"))
-				 , QStringLiteral("_"));
-	const std::string stem = name.toStdString();
-	// Discover "<Project>-el-<n>.<ext>" files, ordered by n ascending.
-	std::vector<std::pair<int, Path>> found;
-	int lastFoundN = 0;
-	for (int n = 1; n < 100000; ++n) {
-		bool any = false;
-		for (const char* ext : { "png", "jpg" }) {
-			const std::string file = stem + "-el-" + std::to_string(n) + "." + ext;
-			const Path p = dir.Child(String(file));
-			if (!File::Exists(p)) continue;
-			found.emplace_back(n, p);
-			any = true;
-			break;
-		}
-		if (any) {
-			lastFoundN = n;
-		} else if (n > lastFoundN + 4) {
-			// Allow sparse ids but stop a little past the last known file.
-			break;
-		}
-	}
-	for (auto& kv : found) {
-		auto bytes = File::ReadAllBytes(kv.second);
-		if (bytes.HasValue() && !bytes.Value().empty())
-			elements_.push_back(std::move(bytes.Value()));
-	}
-	RefreshElements();
-}
-
-void MainWindow::SaveBackground(const std::vector<u8>& png) {
-	const Path dir = UiBackgroundsDir();
-	if (dir.Empty()) return;
-	auto& desc = controller_.GetProject().description;
-	QString name = Qs(desc.name).trimmed();
-	if (name.isEmpty()) name = QStringLiteral("Untitled");
-	name.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+")),
-				 QStringLiteral("_"));
-	std::string ext = "png";
-	const auto& b = png;
-	if (b.size() >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF)
-		ext = "jpg";
-	// Pick the next number from the files actually on disk (highest existing
-	// number + 1), never from the in-memory count: numbering can have gaps
-	// (e.g. no bg-1/bg-3), which made count-based numbering overwrite an
-	// existing background. Never overwrite an existing file.
-	const std::string stem = name.toStdString();
-	auto bgPath = [&dir, &stem](int num, const char* e) {
-		return dir.Child(String(stem + "-bg-" + std::to_string(num) + "." + e));
-	};
-	int maxN = 0;
-	for (int num = 1; num < 100000; ++num) {
-		if (File::Exists(bgPath(num, "png")) || File::Exists(bgPath(num, "jpg")))
-			maxN = num;
-		else if (num > maxN + 4)
-			break;
-	}
-	int n = maxN + 1;
-	while (File::Exists(bgPath(n, "png")) || File::Exists(bgPath(n, "jpg")))
-		++n;
-	const std::string file = stem + "-bg-" + std::to_string(n) + "." + ext;
-	File::WriteAllBytes(dir.Child(String(file)), png);
-}
-
-Path MainWindow::UiElementsDir() {
-	// Sibling of "<Project>DesigneUi": "UI Generation/Ui Elements".
-	Path base = !projectPath_.Empty()
-					? projectPath_.Parent()
-					: File::CurrentWorkingDirectory().Value();
-	const Path genRoot = base.Child(String("UI Generation"));
-	const Path dir = genRoot.Child(String("Ui Elements"));
-	if (!File::CreateDirectories(dir)) return Path();
-	return dir;
-}
-
-void MainWindow::SaveElements(const std::vector<u8>& png) {
-	const Path dir = UiElementsDir();
-	if (dir.Empty()) return;
-	auto& desc = controller_.GetProject().description;
-	QString name = Qs(desc.name).trimmed();
-	if (name.isEmpty()) name = QStringLiteral("Untitled");
-	name.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+"))
-				 , QStringLiteral("_"));
-	std::string ext = "png";
-	const auto& b = png;
-	if (b.size() >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF)
-		ext = "jpg";
-	// Same never-overwrite disk numbering as SaveBackground (see there).
-	const std::string stem = name.toStdString();
-	auto elPath = [&dir, &stem](int num, const char* e) {
-		return dir.Child(String(stem + "-el-" + std::to_string(num) + "." + e));
-	};
-	int maxN = 0;
-	for (int num = 1; num < 100000; ++num) {
-		if (File::Exists(elPath(num, "png")) || File::Exists(elPath(num, "jpg")))
-			maxN = num;
-		else if (num > maxN + 4)
-			break;
-	}
-	int n = maxN + 1;
-	while (File::Exists(elPath(n, "png")) || File::Exists(elPath(n, "jpg")))
-		++n;
-	const std::string file = stem + "-el-" + std::to_string(n) + "." + ext;
-	File::WriteAllBytes(dir.Child(String(file)), png);
-}
-
-void MainWindow::RefreshBackgrounds() {
-	if (!bgGrid_) return;
-	ClearLayoutItems(bgGrid_);
-	if (backgrounds_.empty()) {
-		auto* empty = new QLabel("No backgrounds yet - hover a variation and "
-								 "click Extract Background",
-								 bgGallery_);
-		empty->setStyleSheet("color:#8a8a8f; font-size:14px;");
-		bgGrid_->addWidget(empty);
-		bgGrid_->addStretch();
-		return;
-	}
-	auto* row = new QHBoxLayout();
-	row->setSpacing(14);
-	int colCount = 0;
-	for (const auto& img : backgrounds_) {
-		auto* card = new QFrame(bgGallery_);
-		card->setStyleSheet("QFrame { border:none; }");
-		auto* cv = new QVBoxLayout(card);
-		cv->setContentsMargins(10, 10, 10, 10);
-		cv->setSpacing(6);
-
-		auto* thumb = new QLabel(card);
-		QPixmap pm = QPixmap::fromImage(
-			QImage::fromData(img.data(), static_cast<int>(img.size())));
-		if (!pm.isNull()) {
-			const int maxW = 260, maxH = 200;
-			if (pm.width() > maxW || pm.height() > maxH)
-				pm = pm.scaled(maxW, maxH, Qt::KeepAspectRatio,
-							   Qt::SmoothTransformation);
-			thumb->setPixmap(pm);
-		} else {
-			thumb->setText("no preview");
-			thumb->setStyleSheet("color:#8a8a8f; font-size:12px;");
-		}
-		thumb->setAlignment(Qt::AlignCenter);
-		cv->addWidget(thumb, 0, Qt::AlignHCenter);
-
-		QString proj = Qs(controller_.GetProject().description.name).trimmed();
-		if (proj.isEmpty()) proj = QStringLiteral("Untitled");
-		auto* caption = new QLabel(proj + "-bg", card);
-		caption->setStyleSheet("color:#202123; font-size:12px;");
-		caption->setAlignment(Qt::AlignHCenter);
-		cv->addWidget(caption);
-
-		row->addWidget(card);
-		if (++colCount >= 4) {
-			bgGrid_->addLayout(row);
-			row = new QHBoxLayout();
-			row->setSpacing(14);
-			colCount = 0;
-		}
-	}
-	if (colCount > 0) bgGrid_->addLayout(row);
-	bgGrid_->addStretch();
-}
-
-void MainWindow::RefreshElements() {
-	if (!elGrid_) return;
-	ClearLayoutItems(elGrid_);
-	if (elements_.empty()) {
-		auto* empty = new QLabel("No UI elements yet - hover a variation and "
-								 "click Extract Ui Elements",
-								 elGallery_);
-		empty->setStyleSheet("color:#8a8a8f; font-size:14px;");
-		elGrid_->addWidget(empty);
-		elGrid_->addStretch();
-		return;
-	}
-	auto* row = new QHBoxLayout();
-	row->setSpacing(14);
-	int colCount = 0;
-	for (const auto& img : elements_) {
-		auto* card = new QFrame(elGallery_);
-		card->setStyleSheet("QFrame { border:none; }");
-		auto* cv = new QVBoxLayout(card);
-		cv->setContentsMargins(10, 10, 10, 10);
-		cv->setSpacing(6);
-
-		auto* thumb = new QLabel(card);
-		QPixmap pm = QPixmap::fromImage(
-			QImage::fromData(img.data(), static_cast<int>(img.size())));
-		if (!pm.isNull()) {
-			const int maxW = 260, maxH = 200;
-			if (pm.width() > maxW || pm.height() > maxH)
-				pm = pm.scaled(maxW, maxH, Qt::KeepAspectRatio,
-							   Qt::SmoothTransformation);
-			thumb->setPixmap(pm);
-		} else {
-			thumb->setText("no preview");
-			thumb->setStyleSheet("color:#8a8a8f; font-size:12px;");
-		}
-		thumb->setAlignment(Qt::AlignCenter);
-		cv->addWidget(thumb, 0, Qt::AlignHCenter);
-
-		QString proj = Qs(controller_.GetProject().description.name).trimmed();
-		if (proj.isEmpty()) proj = QStringLiteral("Untitled");
-		auto* caption = new QLabel(proj + "-el", card);
-		caption->setStyleSheet("color:#202123; font-size:12px;");
-		caption->setAlignment(Qt::AlignHCenter);
-		cv->addWidget(caption);
-
-		row->addWidget(card);
-		if (++colCount >= 4) {
-			elGrid_->addLayout(row);
-			row = new QHBoxLayout();
-			row->setSpacing(14);
-			colCount = 0;
-		}
-	}
-	if (colCount > 0) elGrid_->addLayout(row);
-	elGrid_->addStretch();
-}
-
-Path MainWindow::CustomUiElementsDir() {
-	// Sibling of "<Project>DesigneUi": "UI Generation/Custom Ui Elements".
-	Path base = !projectPath_.Empty()
-					? projectPath_.Parent()
-					: File::CurrentWorkingDirectory().Value();
-	const Path genRoot = base.Child(String("UI Generation"));
-	const Path dir = genRoot.Child(String("Custom Ui Elements"));
-	if (!File::CreateDirectories(dir)) return Path();
-	return dir;
-}
-
-void MainWindow::LoadCustomElements() {
-	customElements_.clear();
-	const Path dir = CustomUiElementsDir();
-	if (dir.Empty()) return;
-	auto entries = File::ListDirectory(dir);
-	if (!entries.HasValue()) {
-		RefreshCustomElements();
-		return;
-	}
-	auto isImageExt = [](const QString& ext) {
-		const QString e = ext.toLower();
-		return e == QStringLiteral(".png") || e == QStringLiteral(".jpg") ||
-			   e == QStringLiteral(".jpeg") || e == QStringLiteral(".webp");
-	};
-	for (const Path& p : entries.Value()) {
-		if (File::IsDirectory(p)) {
-			// PNG sequence subfolder: read its sequence.json manifest.
-			CustomElement el;
-			el.isSequence = true;
-			el.path = p;
-			el.fps = 24;
-			el.name = Qs(p.Filename());
-			QString firstFrame;
-			const Path manifest = p.Child(String("sequence.json"));
-			if (File::Exists(manifest)) {
-				if (auto bytes = File::ReadAllBytes(manifest);
-					bytes.HasValue() && !bytes.Value().empty()) {
-					const QJsonDocument doc = QJsonDocument::fromJson(
-						QByteArray(reinterpret_cast<const char*>(
-								   bytes.Value().data()),
-								   static_cast<int>(bytes.Value().size())));
-					const QJsonObject obj = doc.object();
-					if (!obj.isEmpty()) {
-						el.name = obj.value("name").toString(el.name);
-						el.fps = obj.value("fps").toInt(24);
-						const QJsonArray frames = obj.value("frames").toArray();
-						el.frameCount = frames.size();
-						if (!frames.isEmpty())
-							firstFrame = frames.first().toString();
-					}
-				}
-			}
-			if (firstFrame.isEmpty()) {
-				// Fallback: first image file in the folder (sorted).
-				if (auto sub = File::ListDirectory(p); sub.HasValue()) {
-					QStringList names;
-					for (const Path& fp : sub.Value()) {
-						if (File::IsDirectory(fp)) continue;
-						if (isImageExt(Qs(fp.Extension())))
-							names << Qs(fp.Filename());
-					}
-					names.sort();
-					if (!names.isEmpty()) firstFrame = names.first();
-					el.frameCount = qMax(1, static_cast<int>(names.size()));
-				}
-			}
-			if (!firstFrame.isEmpty()) {
-				if (auto fb = File::ReadAllBytes(
-						p.Child(String(firstFrame.toStdString())));
-					fb.HasValue() && !fb.Value().empty())
-					el.thumbPng = std::move(fb.Value());
-			}
-			if (el.frameCount < 1) el.frameCount = 1;
-			customElements_.push_back(std::move(el));
-		} else {
-			if (!isImageExt(Qs(p.Extension()))) continue;
-			CustomElement el;
-			el.name = Qs(p.Stem());
-			el.path = p;
-			el.frameCount = 1;
-			if (auto bytes = File::ReadAllBytes(p);
-				bytes.HasValue() && !bytes.Value().empty())
-				el.thumbPng = std::move(bytes.Value());
-			customElements_.push_back(std::move(el));
-		}
-	}
-	std::sort(customElements_.begin(), customElements_.end(),
-			  [](const CustomElement& a, const CustomElement& b) {
-				  return a.name.toLower() < b.name.toLower();
-			  });
-	RefreshCustomElements();
-}
-
-void MainWindow::RefreshCustomElements() {
-	if (!cuGrid_) return;
-	ClearLayoutItems(cuGrid_);
-	// Big centered "+" upload button with an "Upload" caption below it.
-	auto makeUploadWidget = [this]() {
-		auto* wrap = new QWidget(cuGallery_);
-		auto* wl = new QVBoxLayout(wrap);
-		wl->setContentsMargins(0, 0, 0, 0);
-		wl->setSpacing(8);
-		auto* plus = new QPushButton(wrap);
-		plus->setFixedSize(72, 72);
-		plus->setIcon(MakePlusIcon(72, QColor("#555555"), QColor("#ffffff")));
-		plus->setIconSize(QSize(72, 72));
-		plus->setCursor(Qt::PointingHandCursor);
-		plus->setStyleSheet(
-			"QPushButton { background:#e8e8e8; border:none; padding:0px;"
-			" border-radius:36px; }"
-			"QPushButton:hover { background:#e6e2df; }");
-		wl->addWidget(plus, 0, Qt::AlignHCenter);
-		auto* label = new QLabel("Upload", wrap);
-		label->setStyleSheet("color:#202123; font-size:13px; font-weight:700;");
-		label->setAlignment(Qt::AlignCenter);
-		wl->addWidget(label);
-		connect(plus, &QPushButton::clicked, this,
-				[this] { OnUploadCustomElements(); });
-		return wrap;
-	};
-	if (customElements_.empty()) {
-		// Empty block: fixed 666px tall area with the upload button centered.
-		cuGallery_->setFixedHeight(666);
-		cuGrid_->addStretch();
-		cuGrid_->addWidget(makeUploadWidget(), 0, Qt::AlignHCenter);
-		cuGrid_->addStretch();
-		return;
-	}
-	cuGallery_->setFixedHeight(QWIDGETSIZE_MAX);
-	auto* row = new QHBoxLayout();
-	row->setSpacing(14);
-	int colCount = 0;
-	for (const auto& el : customElements_) {
-		auto* card = new QFrame(cuGallery_);
-		card->setStyleSheet("QFrame { border:none; }");
-		auto* cv = new QVBoxLayout(card);
-		cv->setContentsMargins(10, 10, 10, 10);
-		cv->setSpacing(6);
-
-		// Close (x) button at the card's top-right corner: deletes this
-		// asset (single file, or the whole sequence folder) from disk.
-		{
-			auto* topRow = new QHBoxLayout();
-			topRow->setContentsMargins(0, 0, 0, 0);
-			topRow->setSpacing(0);
-			topRow->addStretch();
-			auto* closeBtn = new QPushButton(QStringLiteral("\u00D7"), card);
-			closeBtn->setFixedSize(24, 24);
-			closeBtn->setCursor(Qt::PointingHandCursor);
-			closeBtn->setToolTip("Delete this custom UI element");
-			closeBtn->setStyleSheet(
-				"QPushButton { background:transparent; color:#8a8a8f; border:none;"
-				" border-radius:12px; font-size:17px; font-weight:700; padding:0px; }"
-				"QPushButton:hover { background:#fdecea; color:#a4262c; }");
-			const Path elPath = el.path;
-			const QString elName = el.name;
-			const bool isSeq = el.isSequence;
-			connect(closeBtn, &QPushButton::clicked, this,
-					[this, elPath, elName, isSeq] {
-						auto res = isSeq ? File::RemoveAll(elPath)
-										 : File::Remove(elPath);
-						if (!res) {
-							SetStatus("Could not delete '" + elName +
-									  "': " + Qs(res.Error().Message()));
-							return;
-						}
-						LoadCustomElements();
-						SetStatus(QString("Deleted custom UI element '%1'")
-									  .arg(elName));
-					});
-			topRow->addWidget(closeBtn);
-			cv->addLayout(topRow);
-		}
-
-		auto* thumb = new QLabel(card);
-		QPixmap pm = QPixmap::fromImage(QImage::fromData(
-			el.thumbPng.data(), static_cast<int>(el.thumbPng.size())));
-		if (!pm.isNull()) {
-			const int maxW = 260, maxH = 200;
-			if (pm.width() > maxW || pm.height() > maxH)
-				pm = pm.scaled(maxW, maxH, Qt::KeepAspectRatio,
-							   Qt::SmoothTransformation);
-			thumb->setPixmap(pm);
-		} else {
-			thumb->setText("no preview");
-			thumb->setStyleSheet("color:#8a8a8f; font-size:12px;");
-		}
-		thumb->setAlignment(Qt::AlignCenter);
-		cv->addWidget(thumb, 0, Qt::AlignHCenter);
-
-		auto* caption = new QLabel(el.name, card);
-		caption->setStyleSheet("color:#202123; font-size:12px;");
-		caption->setAlignment(Qt::AlignHCenter);
-		cv->addWidget(caption);
-
-		if (el.isSequence) {
-			auto* badge = new QLabel(
-				QStringLiteral("PNG SEQUENCE \u2022 %1 frames @%2fps")
-					.arg(el.frameCount)
-					.arg(el.fps),
-				card);
-			badge->setStyleSheet(
-				"color:#0e8e6d; font-size:10px; font-weight:700;");
-			badge->setAlignment(Qt::AlignCenter);
-			cv->addWidget(badge);
-		}
-
-		row->addWidget(card);
-		if (++colCount >= 4) {
-			cuGrid_->addLayout(row);
-			row = new QHBoxLayout();
-			row->setSpacing(14);
-			colCount = 0;
-		}
-	}
-	if (colCount > 0) cuGrid_->addLayout(row);
-	// Upload button trails the existing content, shifting down as assets grow.
-	cuGrid_->addWidget(makeUploadWidget(), 0, Qt::AlignHCenter);
-	cuGrid_->addStretch();
-}
-
-void MainWindow::OnUploadCustomElements() {
-	QDialog dlg(this);
-	dlg.setWindowTitle("Upload Custom UI Elements");
-	dlg.setMinimumSize(480, 400);
-	auto* layout = new QVBoxLayout(&dlg);
-
-	auto* hint = new QLabel(
-		"Select PNG/JPEG/WebP images. For a PNG Sequence, select all frames "
-		"and check the box - they are imported as one animated element.",
-		&dlg);
-	hint->setWordWrap(true);
-	hint->setStyleSheet("color:#6e6e6e; font-size:11px;");
-	layout->addWidget(hint);
-
-	auto* seqCheck = new QCheckBox("PNG Sequence", &dlg);
-	layout->addWidget(seqCheck);
-
-	auto* fpsRow = new QHBoxLayout();
-	auto* fpsLabel = new QLabel("FPS:", &dlg);
-	auto* fpsSpin = new QSpinBox(&dlg);
-	fpsSpin->setRange(1, 240);
-	fpsSpin->setValue(24);
-	fpsSpin->setEnabled(false);
-	fpsLabel->setEnabled(false);
-	fpsRow->addWidget(fpsLabel);
-	fpsRow->addWidget(fpsSpin);
-	fpsRow->addStretch();
-	layout->addLayout(fpsRow);
-	connect(seqCheck, &QCheckBox::toggled, this,
-			[fpsSpin, fpsLabel](bool on) {
-				fpsSpin->setEnabled(on);
-				fpsLabel->setEnabled(on);
-			});
-
-	auto* list = new QListWidget(&dlg);
-	list->setMinimumHeight(140);
-	layout->addWidget(list);
-
-	auto* chooseBtn = new QPushButton("Choose Files...", &dlg);
-	layout->addWidget(chooseBtn);
-
-	auto* btnRow = new QHBoxLayout();
-	btnRow->addStretch();
-	auto* cancelBtn = new QPushButton("Cancel", &dlg);
-	auto* addBtn = new QPushButton("Add", &dlg);
-	addBtn->setDefault(true);
-	addBtn->setEnabled(false);
-	btnRow->addWidget(cancelBtn);
-	btnRow->addWidget(addBtn);
-	layout->addLayout(btnRow);
-
-	QStringList paths;
-	connect(chooseBtn, &QPushButton::clicked, this, [&] {
-		const QStringList picked = QFileDialog::getOpenFileNames(
-			this, "Choose UI Element Images", QString(),
-			"Images (*.png *.jpg *.jpeg *.webp)");
-		if (picked.isEmpty()) return;
-		paths = picked;
-		list->clear();
-		for (const QString& p : paths)
-			list->addItem(QFileInfo(p).fileName());
-		addBtn->setEnabled(true);
-	});
-	connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
-	connect(addBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
-
-	if (dlg.exec() != QDialog::Accepted || paths.isEmpty()) return;
-
-	const Path dir = CustomUiElementsDir();
-	if (dir.Empty()) {
-		SetStatus("Could not open the Custom Ui Elements folder");
-		return;
-	}
-	auto sanitize = [](QString s) {
-		s.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+"))
-				  , QStringLiteral("_"));
-		return s;
-	};
-	// First free destination path for fileName inside folder (never overwrite).
-	auto dedupePath = [](const Path& folder, const QString& fileName) {
-		const QFileInfo fi(fileName);
-		QString candidate = fileName;
-		int n = 2;
-		while (File::Exists(folder.Child(String(candidate.toStdString())))) {
-			candidate = fi.completeBaseName() + QStringLiteral("_") +
-						QString::number(n++) +
-						(fi.suffix().isEmpty()
-							 ? QString()
-							 : QStringLiteral(".") + fi.suffix());
-		}
-		return folder.Child(String(candidate.toStdString()));
-	};
-
-	if (seqCheck->isChecked() && paths.size() > 1) {
-		// Frame-aware sort: common prefix, numeric frame number, extension.
-		struct FrameKey {
-			QString base;
-			qint64 num = 0;
-			QString ext;
-			QString path;
-		};
-		auto frameKey = [](const QString& p) {
-			const QFileInfo fi(p);
-			const QString stem = fi.completeBaseName();
-			int split = static_cast<int>(stem.size());
-			while (split > 0 && stem[split - 1].isDigit()) --split;
-			FrameKey k;
-			k.base = stem.left(split);
-			k.num = (split < stem.size()) ? stem.mid(split).toLongLong() : 0;
-			k.ext = fi.suffix();
-			k.path = p;
-			return k;
-		};
-		std::vector<FrameKey> frames;
-		for (const QString& p : paths) frames.push_back(frameKey(p));
-		std::sort(frames.begin(), frames.end(),
-				  [](const FrameKey& a, const FrameKey& b) {
-					  if (a.base != b.base)
-						  return a.base.toLower() < b.base.toLower();
-					  if (a.num != b.num) return a.num < b.num;
-					  return a.ext.toLower() < b.ext.toLower();
-				  });
-		// Display name: first frame base with trailing separators trimmed.
-		QString seqName = frames.front().base;
-		while (!seqName.isEmpty() &&
-			   (seqName.endsWith('_') || seqName.endsWith('-') ||
-				seqName.endsWith(' ')))
-			seqName.chop(1);
-		if (seqName.isEmpty())
-			seqName = QFileInfo(frames.front().path).completeBaseName();
-		seqName = sanitize(seqName);
-		Path seqDir = dir.Child(String(seqName.toStdString()));
-		int suffixN = 2;
-		while (File::Exists(seqDir)) {
-			seqDir = dir.Child(
-				String((seqName + "_" + QString::number(suffixN++)).toStdString()));
-		}
-		if (!File::CreateDirectories(seqDir)) {
-			SetStatus("Could not create the sequence folder");
-			return;
-		}
-		QStringList frameNames;
-		for (const FrameKey& f : frames) {
-			const QString fn = sanitize(QFileInfo(f.path).fileName());
-			const Path dst = dedupePath(seqDir, fn);
-			if (QFile::copy(f.path, Qs(dst.Native())))
-				frameNames << Qs(dst.Filename());
-		}
-		if (frameNames.isEmpty()) {
-			SetStatus("Could not copy sequence frames");
-			return;
-		}
-		QJsonObject obj;
-		obj["name"] = seqName;
-		obj["fps"] = fpsSpin->value();
-		QJsonArray arr;
-		for (const QString& fn : frameNames) arr.append(fn);
-		obj["frames"] = arr;
-		const QImage firstImg(frames.front().path);
-		obj["width"] = firstImg.width();
-		obj["height"] = firstImg.height();
-		const QByteArray json = QJsonDocument(obj).toJson(QJsonDocument::Indented);
-		File::WriteAllBytes(seqDir.Child(String("sequence.json")),
-							std::vector<u8>(json.constData(),
-										  json.constData() + json.size()));
-		LoadCustomElements();
-		SetStatus(QString("PNG Sequence '%1' added (%2 frames @%3fps)")
-					  .arg(seqName)
-					  .arg(frameNames.size())
-					  .arg(fpsSpin->value()));
-		return;
-	}
-
-	int added = 0;
-	for (const QString& p : paths) {
-		const QString fn = sanitize(QFileInfo(p).fileName());
-		const Path dst = dedupePath(dir, fn);
-		if (QFile::copy(p, Qs(dst.Native()))) ++added;
-	}
-	LoadCustomElements();
-	SetStatus(QString("Added %1 custom UI element(s)").arg(added));
-}
-
 void MainWindow::OnExtractBackground(int row) {
-	if (!providerConnected_) {
+	if (!providerPage_ || !providerPage_->Connected()) {
 		SetStatus("Fal.ai key not connected - connect on the AI Provider page to extract");
 		return;
 	}
 	// Check that the currently selected model is an edit model.
-	const QString selectedModel = modelCombo_
-		? modelCombo_->currentData().toString()
-		: QString();
+	const QString selectedModel = designerPage_ ? designerPage_->ModelId() : QString();
 	if (!selectedModel.contains("/edit", Qt::CaseInsensitive)) {
 		// Show a green popup message asking the user to choose an edit model.
 		QMessageBox msgBox(this);
@@ -4026,8 +2162,8 @@ void MainWindow::OnExtractBackground(int row) {
 	// extraction to the matching model family so every extracted background
 	// has exactly the same size as its source variation.
 	const bool varNano = var->model.StartsWith("google/nano-banana-3") ||
-						 var->ratioPreset >= kNanoIdOffset;
-	if (varNano != nanoMode_) {
+						 DesignerPage::IsNanoRatioPreset(var->ratioPreset);
+	if (varNano != designerPage_->IsNanoModel()) {
 		QMessageBox msgBox(this);
 		msgBox.setWindowTitle("Matching Model Required");
 		msgBox.setText(varNano
@@ -4149,14 +2285,13 @@ void MainWindow::OnExtractBackground(int row) {
 		genH = var->height;
 	}
 	if (genW <= 0 || genH <= 0) {
-		genW = static_cast<int>(selectedRatioW());
-		genH = static_cast<int>(selectedRatioH());
+		genW = static_cast<int>(designerPage_->SelectedRatioW());
+		genH = static_cast<int>(designerPage_->SelectedRatioH());
 	}
 	const String genQuality =
-		qualityCombo_ ? qualityCombo_->currentData().toString().toStdString()
-					  : String();
+		designerPage_ ? String(designerPage_->QualityId().toStdString()) : String();
 
-	preview_->StartLoading(genW, genH);
+	designerPage_->Preview()->StartLoading(genW, genH);
 	SetStatus("Extracting background...");
 	QApplication::processEvents();
 
@@ -4179,30 +2314,28 @@ void MainWindow::OnExtractBackground(int row) {
 		QThread::msleep(16);
 	}
 	auto res = fut.get();
-	preview_->StopLoading();
+	designerPage_->Preview()->StopLoading();
 	if (!res) {
 		SetStatus("Background extraction failed: " +
 				  QString::fromStdString(res.Error().Message().Std()));
 		return;
 	}
-	backgrounds_.push_back(res.Value().pngBytes);
-	SaveBackground(res.Value().pngBytes);
-	RefreshBackgrounds();
+	assetsPage_->AddBackground(res.Value().pngBytes);
+	assetsPage_->SaveBackground(res.Value().pngBytes);
+	assetsPage_->RefreshBackgrounds();
 	// Show the freshly extracted background in the center preview (without
 	// adding it to the variations carousel).
-	preview_->SetImage(res.Value().pngBytes);
+	designerPage_->Preview()->SetImage(res.Value().pngBytes);
 	SetStatus("Background added to Assets > UI Backgrounds");
 }
 
 void MainWindow::OnExtractElements(int row) {
-	if (!providerConnected_) {
+	if (!providerPage_ || !providerPage_->Connected()) {
 		SetStatus("Fal.ai key not connected - connect on the AI Provider page to extract");
 		return;
 	}
 	// Check that the currently selected model is an edit model.
-	const QString selectedModel = modelCombo_
-		? modelCombo_->currentData().toString()
-		: QString();
+	const QString selectedModel = designerPage_ ? designerPage_->ModelId() : QString();
 	if (!selectedModel.contains("/edit", Qt::CaseInsensitive)) {
 		QMessageBox msgBox(this);
 		msgBox.setWindowTitle("Edit Model Required");
@@ -4219,8 +2352,8 @@ void MainWindow::OnExtractElements(int row) {
 	// Same model-family restriction as background extraction: only the
 	// matching family can reproduce the variation's exact size.
 	const bool varNano = var->model.StartsWith("google/nano-banana-3") ||
-						 var->ratioPreset >= kNanoIdOffset;
-	if (varNano != nanoMode_) {
+						 DesignerPage::IsNanoRatioPreset(var->ratioPreset);
+	if (varNano != designerPage_->IsNanoModel()) {
 		QMessageBox msgBox(this);
 		msgBox.setWindowTitle("Matching Model Required");
 		msgBox.setText(varNano
@@ -4309,14 +2442,13 @@ void MainWindow::OnExtractElements(int row) {
 		genH = var->height;
 	}
 	if (genW <= 0 || genH <= 0) {
-		genW = static_cast<int>(selectedRatioW());
-		genH = static_cast<int>(selectedRatioH());
+		genW = static_cast<int>(designerPage_->SelectedRatioW());
+		genH = static_cast<int>(designerPage_->SelectedRatioH());
 	}
 	const String genQuality =
-		qualityCombo_ ? qualityCombo_->currentData().toString().toStdString()
-					  : String();
+		designerPage_ ? String(designerPage_->QualityId().toStdString()) : String();
 
-	preview_->StartLoading(genW, genH);
+	designerPage_->Preview()->StartLoading(genW, genH);
 	SetStatus("Extracting UI elements...");
 	QApplication::processEvents();
 
@@ -4340,34 +2472,31 @@ void MainWindow::OnExtractElements(int row) {
 		QThread::msleep(16);
 	}
 	auto res = fut.get();
-	preview_->StopLoading();
+	designerPage_->Preview()->StopLoading();
 	if (!res) {
 		SetStatus("UI elements extraction failed: " +
 				  QString::fromStdString(res.Error().Message().Std()));
 		return;
 	}
-	elements_.push_back(res.Value().pngBytes);
-	SaveElements(res.Value().pngBytes);
-	RefreshElements();
+	assetsPage_->AddElements(res.Value().pngBytes);
+	assetsPage_->SaveElements(res.Value().pngBytes);
+	assetsPage_->RefreshElements();
 	// Show the freshly extracted elements in the center preview (without
 	// adding them to the variations carousel).
-	preview_->SetImage(res.Value().pngBytes);
+	designerPage_->Preview()->SetImage(res.Value().pngBytes);
 	SetStatus("UI Elements added to Assets > UI Elements");
 }
 
 void MainWindow::RebuildVariationList(bool selectNewest) {
-	if (!variationList_ || !slotRow_) return;
-	// The QListWidget is retained only as a controller hook; the visible strip is
-	// a plain row of child widgets so no viewport background can appear.
-	variationList_->clear();
-	while (QLayoutItem* item = slotRow_->takeAt(0)) {
-		if (QWidget* w = item->widget()) w->deleteLater();
-		delete item;
-	}
-
-	// Newest variation leftmost; older ones shift right.
+	if (!designerPage_) return;
+	// Build the strip cards from the session (newest leftmost); the Designer
+	// page owns the strip widgets and only renders the cards it is given.
+	std::vector<DesignerPage::VariationCard> cards;
 	const usize n = session_->NumVariations();
 	for (usize i = n; i-- > 0;) {
+		if (loadProgress_)
+			UpdateLoading(QStringLiteral("Building variation thumbnails..."),
+						  static_cast<int>(n - i), static_cast<int>(n));
 		const ai::Variation* var = session_->VariationAt(i);
 		if (!var) continue;
 
@@ -4385,7 +2514,7 @@ void MainWindow::RebuildVariationList(bool selectNewest) {
 			continue;
 		if (vw <= 0.0f || vh <= 0.0f) {
 			QImage dim = QImage::fromData(img.data(),
-								  static_cast<int>(img.size()));
+										  static_cast<int>(img.size()));
 			if (!dim.isNull()) {
 				vw = static_cast<f32>(dim.width());
 				vh = static_cast<f32>(dim.height());
@@ -4396,8 +2525,8 @@ void MainWindow::RebuildVariationList(bool selectNewest) {
 			vh = var->tree.root.h;
 		}
 		if (vw <= 0.0f || vh <= 0.0f) {
-			vw = selectedRatioW();
-			vh = selectedRatioH();
+			vw = designerPage_->SelectedRatioW();
+			vh = designerPage_->SelectedRatioH();
 		}
 		// Title = "<Project>-<id>.<ext>" (same naming as the exported files).
 		QString proj = Qs(controller_.GetProject().description.name).trimmed();
@@ -4412,253 +2541,127 @@ void MainWindow::RebuildVariationList(bool selectNewest) {
 									.arg(proj)
 									.arg(var->id)
 									.arg(QString::fromStdString(ext));
-		slotRow_->addWidget(MakeSlot(caption, Qs(var->prompt),
-									 static_cast<int>(i), img));
+		DesignerPage::VariationCard card;
+		card.caption = caption;
+		card.tip = Qs(var->prompt);
+		card.row = static_cast<int>(i);
+		card.image = img;
+		card.vw = vw;
+		card.vh = vh;
+		cards.push_back(std::move(card));
 	}
-	// NOTE: the slot's "row" property stores the LIBRARY index directly (the
-	// loop already visits newest-first for display), so SelectVariation must not
-	// reverse it again.
-
-	// Empty state: five gray 16:9 placeholders.
-	for (int i = 0; i < 5 && n == 0; ++i)
-		slotRow_->addWidget(MakeSlot(QString(), QString(), -1));
-
-	// The scroll area does not resize its content widget, so size it explicitly
-	// to the full tiles extent: the width makes the horizontal scrollbar appear
-	// when tiles overflow, and the full height keeps tall tiles from cropping.
-	{
-		int totalW = 0, maxH = 0;
-		for (int i = 0; i < slotRow_->count(); ++i) {
-			QWidget* w = slotRow_->itemAt(i)->widget();
-			if (!w) continue;
-			const QSize s = w->sizeHint();
-			totalW += s.width() + slotRow_->spacing();
-			maxH = qMax(maxH, s.height());
-		}
-		if (slotRow_->count() > 0) totalW -= slotRow_->spacing();
-		slotStrip_->setFixedSize(qMax(totalW, 1), qMax(maxH, 1));
-		// Also pin the strip widget itself to the tiles height (plus the 60px
-		// top band and room for the slim scrollbar) so the enclosing layout can
-		// never squeeze it into a shorter box. The +16 leaves a 6px gap between
-		// the tiles and the horizontal scrollbar at the bottom.
-		if (slotScroll_) {
-			const int mTop = slotScroll_->contentsMargins().top();
-			const int mBot = slotScroll_->contentsMargins().bottom();
-			slotScroll_->setFixedHeight(qMax(maxH, 68) + mTop + mBot + 16);
-		}
-	}
-
-	if (selectNewest && variationList_->count() > 0)
-		variationList_->setCurrentRow(0);
+	designerPage_->RebuildVariationList(cards, selectNewest);
 }
 
-QWidget* MainWindow::MakeSlot(const QString& caption, const QString& tip,
-								 int row,
-								 const std::vector<unsigned char>& pngBytes) {
-	// A variation tile is the generated image at its own aspect ratio (scaled
-	// thumbnail, no surrounding box) with a small light-grey title (file name +
-	// extension) underneath. Empty-state placeholders stay as plain grey tiles.
-	QImage img = pngBytes.empty()
-					 ? QImage()
-					 : QImage::fromData(pngBytes.data(),
-										static_cast<int>(pngBytes.size()));
-	if (img.isNull()) {
-		auto* slot = new QLabel(slotStrip_);
-		slot->setFixedSize(QSize(120, 68));
-		slot->setAlignment(Qt::AlignCenter);
-		slot->setStyleSheet(
-			"QLabel { background:#f7f7f8; border:1px solid #c8c8ce;"
-			" border-radius:6px; color:#9a9a9f; font-size:11px; }");
-		slot->setText(caption);
-		if (!tip.isEmpty()) slot->setToolTip(tip);
-		if (row >= 0) {
-			slot->setCursor(Qt::PointingHandCursor);
-			slot->setProperty("variationRow", row);
-			slot->installEventFilter(this);
-		}
-		return slot;
-	}
-
-	// Image scaled to a fixed thumbnail width, preserving the original ratio.
-	const int thumbW = 120;
-	const int maxThumbH = 120;
-	QPixmap pm = QPixmap::fromImage(img).scaled(
-		thumbW, maxThumbH, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-
-	auto* tile = new QWidget(slotStrip_);
-	tile->setStyleSheet("QWidget { background:transparent; }");
-	auto* v = new QVBoxLayout(tile);
-	// Reserve room at the top of the tile for the hover buttons so they sit
-	// above the image without being clipped by the scroll viewport.
-	v->setContentsMargins(0, 64, 0, 0);
-	v->setSpacing(4);
-	v->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
-
-	auto* imgLabel = new QLabel(tile);
-	imgLabel->setPixmap(pm);
-	// Pin the label to the thumbnail size so the layout never shrinks it and
-	// clips the pixmap (which looked like a cropped image).
-	imgLabel->setFixedSize(pm.size());
-	imgLabel->setAlignment(Qt::AlignCenter);
-	imgLabel->setStyleSheet("QLabel { background:transparent; border:none; }");
-	v->addWidget(imgLabel);
-
-	auto* titleLabel = new QLabel(caption, tile);
-	titleLabel->setAlignment(Qt::AlignCenter);
-	titleLabel->setStyleSheet(
-		"QLabel { color:#9a9a9f; font-size:10px; background:transparent;"
-		" border:none; }");
-	titleLabel->hide();
-	v->addWidget(titleLabel);
-
-	// Fix the tile width to the thumbnail so the row doesn't stretch it; the
-	// height includes the 64px top band (for the hover buttons) + thumbnail + spacing.
-	const int capH = 0; // caption hidden
-	const int topBand = 64; // reserved for "Extract Ui Elements" + "Extract Background" hover buttons
-	tile->setFixedSize(thumbW, topBand + pm.height() + 4 + capH);
-
-	if (!tip.isEmpty()) tile->setToolTip(tip);
-	if (row >= 0) {
-		imgLabel->setCursor(Qt::PointingHandCursor);
-		imgLabel->setProperty("variationRow", row);
-		imgLabel->installEventFilter(this);
-		titleLabel->setCursor(Qt::PointingHandCursor);
-		titleLabel->setProperty("variationRow", row);
-		titleLabel->installEventFilter(this);
-
-		// "Extract Background" overlay button (top-left), shown on tile hover.
-		auto* extractBtn = new QPushButton("Extract Background", tile);
-		extractBtn->setObjectName(QStringLiteral("extractBtn"));
-		extractBtn->setProperty("extractRow", row);
-		extractBtn->setCursor(Qt::PointingHandCursor);
-		extractBtn->setStyleSheet(
-			"QPushButton { background:rgba(32,33,35,0.85); color:#ffffff;"
-			" border:none; border-radius:11px; padding:4px 14px; font-size:10px;"
-			" font-weight:700; }"
-			"QPushButton:hover { background:rgba(14,142,109,0.95); }");
-		extractBtn->adjustSize();
-		// Centered over the image, inside the tile's reserved top band,
-		// 8px above the image.
-		extractBtn->move((thumbW - extractBtn->width()) / 2,
-						 topBand - extractBtn->height() - 8);
-		extractBtn->raise();
-		extractBtn->hide();
-		extractBtn->installEventFilter(this);
-		connect(extractBtn, &QPushButton::clicked, this,
-				[this, row] { OnExtractBackground(row); });
-
-		// "Extract Ui Elements" overlay button (top-left, above Extract
-		// Background), shown on tile hover.
-		auto* elementsBtn = new QPushButton("Extract Ui Elements", tile);
-		elementsBtn->setObjectName(QStringLiteral("elementsBtn"));
-		elementsBtn->setProperty("elementsRow", row);
-		elementsBtn->setCursor(Qt::PointingHandCursor);
-		elementsBtn->setStyleSheet(
-			"QPushButton { background:rgba(32,33,35,0.85); color:#ffffff;"
-			" border:none; border-radius:11px; padding:4px 14px; font-size:10px;"
-			" font-weight:700; }"
-			"QPushButton:hover { background:rgba(14,142,109,0.95); }");
-		elementsBtn->adjustSize();
-		elementsBtn->move((thumbW - elementsBtn->width()) / 2,
-						  extractBtn->y() - elementsBtn->height() - 4);
-		elementsBtn->raise();
-		elementsBtn->hide();
-		elementsBtn->installEventFilter(this);
-		connect(elementsBtn, &QPushButton::clicked, this,
-				[this, row] { OnExtractElements(row); });
-		tile->installEventFilter(this);
-	}
-	return tile;
-}
 
 void MainWindow::OnSettingsChanged() {
-	if (setupLoading_) return;
+	if (!setupPage_ || setupPage_->Loading()) return;
 	auto& desc = controller_.GetProject().description;
-	desc.name = String(nameEdit_->text().toStdString());
-	desc.vendor = String(vendorEdit_->text().toStdString());
-	desc.version = String(versionEdit_->text().toStdString());
-	desc.bundleId = String(bundleEdit_->text().toStdString());
-	desc.uniqueId = String(uniqueEdit_->text().toStdString());
-	desc.pluginDescription = String(descEdit_->text().toStdString());
-	desc.copyright = String(copyrightEdit_->text().toStdString());
-	desc.website = String(websiteEdit_->text().toStdString());
-	desc.email = String(emailEdit_->text().toStdString());
-	desc.manufacturerCode = String(manufCodeEdit_->text().toStdString());
-	desc.auExportPrefix = String(auPrefixEdit_->text().toStdString());
-	desc.lv2Uri = String(lv2UriEdit_->text().toStdString());
-	desc.auSubtype = String(auSubtypeEdit_->text().toStdString());
-	desc.clapFeatures = String(clapFeaturesEdit_->text().toStdString());
-	desc.teamId = String(teamIdEdit_->text().toStdString());
-	desc.minMacOs = String(minMacOsEdit_->text().toStdString());
-	desc.minWindows = String(minWindowsEdit_->text().toStdString());
-	if (projectFolderEdit_) {
+	desc.name = String(setupPage_->Name().toStdString());
+	desc.vendor = String(setupPage_->Vendor().toStdString());
+	desc.version = String(setupPage_->Version().toStdString());
+	desc.bundleId = String(setupPage_->BundleId().toStdString());
+	desc.uniqueId = String(setupPage_->UniqueId().toStdString());
+	desc.pluginDescription = String(setupPage_->Description().toStdString());
+	desc.copyright = String(setupPage_->Copyright().toStdString());
+	desc.website = String(setupPage_->Website().toStdString());
+	desc.email = String(setupPage_->Email().toStdString());
+	desc.manufacturerCode = String(setupPage_->ManufacturerCode().toStdString());
+	desc.auExportPrefix = String(setupPage_->AuExportPrefix().toStdString());
+	desc.lv2Uri = String(setupPage_->Lv2Uri().toStdString());
+	desc.auSubtype = String(setupPage_->AuSubtype().toStdString());
+	desc.clapFeatures = String(setupPage_->ClapFeatures().toStdString());
+	desc.teamId = String(setupPage_->TeamId().toStdString());
+	desc.minMacOs = String(setupPage_->MinMacOs().toStdString());
+	desc.minWindows = String(setupPage_->MinWindows().toStdString());
+	if (setupPage_) {
 		auto& build = controller_.GetProject().build;
 		const String newFolder =
-			String(projectFolderEdit_->text().toStdString());
+			String(setupPage_->ProjectFolder().toStdString());
 		if (newFolder != build.projectFolder) {
 			build.projectFolder = newFolder;
 			build.activeIde = String(); // new folder: no IDE attached yet
 			RefreshProjectIdeLabel();
+			ReloadAssetsFromDisk();
 		}
 	}
-	if (buildTypeCombo_)
+	if (setupPage_)
 		controller_.GetProject().build.buildType =
-			String(buildTypeCombo_->currentText().toStdString());
-	if (vst3SdkEdit_)
+			String(setupPage_->BuildType().toStdString());
+	if (setupPage_)
 		controller_.GetProject().build.vst3SdkDir =
-			String(vst3SdkEdit_->text().toStdString());
-	if (aaxSdkEdit_)
+			String(setupPage_->Vst3SdkDir().toStdString());
+	if (setupPage_)
 		controller_.GetProject().build.aaxSdkDir =
-			String(aaxSdkEdit_->text().toStdString());
-	if (clapSdkEdit_)
+			String(setupPage_->AaxSdkDir().toStdString());
+	if (setupPage_)
 		controller_.GetProject().build.clapSdkDir =
-			String(clapSdkEdit_->text().toStdString());
-	if (auSdkEdit_)
+			String(setupPage_->ClapSdkDir().toStdString());
+	if (setupPage_)
 		controller_.GetProject().build.auSdkDir =
-			String(auSdkEdit_->text().toStdString());
-	if (aaxManufSpin_) desc.aaxManufacturerId = static_cast<u32>(aaxManufSpin_->value());
-	if (aaxProdSpin_) desc.aaxProductId = static_cast<u32>(aaxProdSpin_->value());
-	if (latencySpin_) desc.latencySamples = static_cast<u32>(latencySpin_->value());
-	if (tailSpin_) desc.tailSamples = static_cast<u32>(tailSpin_->value());
-	if (presetsCheck_) desc.supportsPresets = presetsCheck_->isChecked();
-	if (layoutCombo_) desc.channelLayout = String(layoutCombo_->currentText().toStdString());
-	if (auMainTypeCombo_) desc.auMainType = String(auMainTypeCombo_->currentText().toStdString());
-	{
-		QStringList vst3Sel;
-		for (QCheckBox* c : vst3CatChecks_)
-			if (c->isChecked()) vst3Sel << c->text();
-		desc.vst3Category = String(vst3Sel.join(",").toStdString());
-		QStringList aaxSel;
-		for (QCheckBox* c : aaxCatChecks_)
-			if (c->isChecked()) aaxSel << c->text();
-		desc.aaxCategory = String(aaxSel.join(",").toStdString());
-	}
-	if (numInputsSpin_) desc.numInputs = static_cast<u32>(numInputsSpin_->value());
-	if (numOutputsSpin_) desc.numOutputs = static_cast<u32>(numOutputsSpin_->value());
-	if (synthCheck_) desc.isSynth = synthCheck_->isChecked();
-	if (midiInSpin_) desc.midiInputs = static_cast<u32>(midiInSpin_->value());
-	if (midiOutSpin_) desc.midiOutputs = static_cast<u32>(midiOutSpin_->value());
-	if (midiInCheck_) desc.midiInput = midiInCheck_->isChecked() || (midiInSpin_ && midiInSpin_->value() > 0);
-	if (midiOutCheck_) desc.midiOutput = midiOutCheck_->isChecked() || (midiOutSpin_ && midiOutSpin_->value() > 0);
+			String(setupPage_->AuSdkDir().toStdString());
+	if (setupPage_) desc.aaxManufacturerId = static_cast<u32>(setupPage_->AaxManufacturerId());
+	if (setupPage_) desc.aaxProductId = static_cast<u32>(setupPage_->AaxProductId());
+	if (setupPage_) desc.latencySamples = static_cast<u32>(setupPage_->LatencySamples());
+	if (setupPage_) desc.tailSamples = static_cast<u32>(setupPage_->TailSamples());
+	if (setupPage_) desc.supportsPresets = setupPage_->SupportsPresets();
+	if (setupPage_) desc.channelLayout = String(setupPage_->ChannelLayout().toStdString());
+	if (setupPage_) desc.auMainType = String(setupPage_->AuMainType().toStdString());
+	desc.vst3Category = String(setupPage_->Vst3Categories().join(",").toStdString());
+	desc.aaxCategory = String(setupPage_->AaxCategories().join(",").toStdString());
+	if (setupPage_) desc.numInputs = static_cast<u32>(setupPage_->NumInputs());
+	if (setupPage_) desc.numOutputs = static_cast<u32>(setupPage_->NumOutputs());
+	if (setupPage_) desc.isSynth = setupPage_->IsSynth();
+	if (setupPage_) desc.midiInputs = static_cast<u32>(setupPage_->MidiInputs());
+	if (setupPage_) desc.midiOutputs = static_cast<u32>(setupPage_->MidiOutputs());
+	desc.midiInput = setupPage_->MidiInput() || setupPage_->MidiInputs() > 0;
+	desc.midiOutput = setupPage_->MidiOutput() || setupPage_->MidiOutputs() > 0;
 
 	plugin::PluginFormat f = plugin::PluginFormat::None;
-	if (fmtVst3_ && fmtVst3_->isChecked()) f = f | plugin::PluginFormat::Vst3;
-	if (fmtAu_ && fmtAu_->isChecked()) f = f | plugin::PluginFormat::AudioUnit;
-	if (fmtAax_ && fmtAax_->isChecked()) f = f | plugin::PluginFormat::Aax;
-	if (fmtClap_ && fmtClap_->isChecked()) f = f | plugin::PluginFormat::Clap;
-	if (fmtStandalone_ && fmtStandalone_->isChecked())
+	if (setupPage_->FmtVst3()) f = f | plugin::PluginFormat::Vst3;
+	if (setupPage_->FmtAu()) f = f | plugin::PluginFormat::AudioUnit;
+	if (setupPage_->FmtAax()) f = f | plugin::PluginFormat::Aax;
+	if (setupPage_->FmtClap()) f = f | plugin::PluginFormat::Clap;
+	if (setupPage_->FmtStandalone())
 		f = f | plugin::PluginFormat::Standalone;
 	desc.formats = f;
 
 	// Keep the Identity "Formats" summary label in sync with the checkboxes.
-	{
-		QString fmts;
-		if (desc.HasFormat(plugin::PluginFormat::Vst3)) fmts += "VST3 ";
-		if (desc.HasFormat(plugin::PluginFormat::Clap)) fmts += "CLAP ";
-		if (desc.HasFormat(plugin::PluginFormat::AudioUnit)) fmts += "AU ";
-		if (desc.HasFormat(plugin::PluginFormat::Aax)) fmts += "AAX ";
-		if (desc.HasFormat(plugin::PluginFormat::Standalone)) fmts += "Standalone ";
-		if (formatsLabel_) formatsLabel_->setText(fmts.trimmed());
+	setupPage_->SetFormatsSummary(desc);
+
+	// Parameter ranges: write the SetupPage edits back into the knob/slider
+	// nodes (tree order, mirroring the export collection). Default is a
+	// real-world value in the UI; the node stores it normalized.
+	if (setupPage_) {
+		const auto edits = setupPage_->ParameterEdits();
+		if (!edits.empty()) {
+			std::vector<ae::AeuNode*> order;
+			std::vector<ae::AeuNode*> stack{&controller_.GetAeu().root};
+			while (!stack.empty()) {
+				ae::AeuNode* n = stack.back();
+				stack.pop_back();
+				order.push_back(n);
+				for (auto it = n->children.rbegin(); it != n->children.rend();
+					 ++it)
+					stack.push_back(&*it);
+			}
+			std::size_t idx = 0;
+			for (ae::AeuNode* n : order) {
+				if (idx >= edits.size()) break;
+				if (n->kind != ae::AeuNodeKind::Knob &&
+					n->kind != ae::AeuNodeKind::Slider)
+					continue;
+				const auto& e = edits[idx++];
+				n->text = ae::String(e.name.toStdString());
+				n->minValue = static_cast<ae::f32>(e.minValue);
+				n->maxValue = static_cast<ae::f32>(e.maxValue);
+				n->unit = ae::String(e.unit.toStdString());
+				const double norm =
+					n->ToNormalized(static_cast<ae::f32>(e.defaultValue));
+				n->defaultValue = static_cast<ae::f32>(
+					norm < 0.0 ? 0.0 : (norm > 1.0 ? 1.0 : norm));
+			}
+		}
 	}
 
 	// The library file is keyed by project name; retarget it and re-save so the
@@ -4671,7 +2674,7 @@ void MainWindow::OnSettingsChanged() {
 	if (!projectPath_.Empty()) {
 		if (controller_.SaveProject(projectPath_)) {
 			projectDirty_ = false;
-			AddRecentProject(projectPath_);
+			if (appMenuBar_) appMenuBar_->AddRecentProject(projectPath_);
 		} else {
 			projectDirty_ = true;
 		}
@@ -4679,7 +2682,7 @@ void MainWindow::OnSettingsChanged() {
 		projectDirty_ = true;
 	}
 	UpdateWindowTitle();
-	RefreshSetupValidation();
+	setupPage_->RefreshValidation(desc);
 }
 
 void MainWindow::OnExport() {
@@ -4690,7 +2693,7 @@ void MainWindow::OnExport() {
 		for (plugin::ExportIssue issue : report.issues)
 			lines << QString::fromUtf8(plugin::ToString(issue));
 		SetStatus("Cannot export - " + lines.join(", "));
-		RefreshSetupValidation();
+		setupPage_->RefreshValidation(controller_.GetProject().description);
 		return;
 	}
 
@@ -4716,11 +2719,15 @@ void MainWindow::OnExport() {
 	File::RemoveAll(work);
 	File::CreateDirectories(work);
 
+	if (controller_.EnsureStarterParameter()) projectDirty_ = true;
+
 	ExportRequest req;
 	req.project = controller_.GetProject();
 	req.aeu = controller_.GetAeu();
 	req.outputDir = work;
 	req.clapIncludeDir = FindClapIncludeDir();
+	req.uiGenerationDir = UiGenerationRoot();
+	req.sliceToolPath = FindSliceToolPath();
 	auto manifest = ExportBundle::Export(req);
 	if (!manifest) {
 		SetStatus("Export failed: " + Qs(manifest.Error().Message()));
@@ -4734,89 +2741,14 @@ void MainWindow::SetStatus(const QString& text) {
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
-	// Clicking the reference thumbnail clears the attachment (change your mind
-	// before sending).
-	if (watched == attachPreview_ &&
-		event->type() == QEvent::MouseButtonRelease) {
-		ClearAttachment();
-		return true;
-	}
-	// Variation tile hover: show the Extract buttons only on the tile the
-	// mouse is currently over. Recompute on Enter/Leave/MouseMove and hide
-	// every other tile's buttons, so a tile can never be left showing its
-	// buttons after the mouse has moved on to a neighbouring tile.
-	if ((event->type() == QEvent::Enter || event->type() == QEvent::Leave ||
-		 event->type() == QEvent::MouseMove) &&
-		!hoverUpdating_) {
-		if (QWidget* w = qobject_cast<QWidget*>(watched)) {
-			QWidget* host = nullptr;
-			if (w->parentWidget() == slotStrip_)
-				host = w; // the tile itself
-			else if (w->parentWidget() &&
-					 w->parentWidget()->parentWidget() == slotStrip_)
-				host = w->parentWidget(); // tile child (button/label)
-			if (host && slotStrip_) {
-				// Showing/hiding buttons under the cursor synchronously
-				// delivers nested Enter/Leave events; the guard makes those
-				// no-ops, and only buttons whose state actually changes are
-				// touched, so the update always terminates.
-				hoverUpdating_ = true;
-				const bool inside = host->rect().contains(
-					host->mapFromGlobal(QCursor::pos()));
-				auto applyButtons = [&](const char* name) {
-					for (QPushButton* b : slotStrip_->findChildren<QPushButton*>(
-							 QString::fromLatin1(name))) {
-						const bool want =
-							inside && b->parentWidget() == host;
-						if (b->isVisible() != want) b->setVisible(want);
-					}
-				};
-				applyButtons("extractBtn");
-				applyButtons("elementsBtn");
-				hoverUpdating_ = false;
-				if (event->type() != QEvent::MouseMove) return true;
-			}
-		}
-	}
-	// The Extract buttons themselves start an extraction.
-	if (event->type() == QEvent::MouseButtonRelease) {
-		if (QPushButton* btn = qobject_cast<QPushButton*>(watched)) {
-			if (btn->objectName() == QStringLiteral("extractBtn")) {
-				OnExtractBackground(btn->property("extractRow").toInt());
-				return true;
-			}
-			if (btn->objectName() == QStringLiteral("elementsBtn")) {
-				OnExtractElements(btn->property("elementsRow").toInt());
-				return true;
-			}
-		}
-	}
-	// Clicking a variation slot selects it, mirroring the old list behaviour.
-	if (event->type() == QEvent::MouseButtonRelease) {
-		const int row = watched->property("variationRow").toInt();
-		if (watched->property("variationRow").isValid()) SelectVariation(row);
-	}
+	// Designer-page widgets install the DesignerPage as their filter now;
+	// nothing installs MainWindow, so just defer to the base class.
 	return QMainWindow::eventFilter(watched, event);
-}
-
-void MainWindow::PositionAttachPreview() {
-	// Overlay: the module is not part of any layout (reserves zero height, so it
-	// can never make the page scroll). Anchor it to the composer: same width,
-	// sitting directly above it, then raise it above the chat.
-	if (!attachModule_ || !composerWidget_)
-		return;
-	const QWidget* anchor = composerWidget_;
-	QPoint topLeft = anchor->mapTo(attachModule_->parentWidget(),
-									QPoint(0, 0));
-	attachModule_->setGeometry(
-		QRect(topLeft.x(), topLeft.y() - attachModule_->height(),
-			  attachModule_->width(), attachModule_->height()));
-	attachModule_->raise();
 }
 
 void MainWindow::resizeEvent(QResizeEvent* event) {
 	QMainWindow::resizeEvent(event);
-	PositionAttachPreview();
+	if (designerPage_) designerPage_->PositionAttachPreview();
 }
 
 } // namespace ae::designer

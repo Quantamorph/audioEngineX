@@ -8,8 +8,26 @@
 #include "MainWindow.h"
 
 #include <QApplication>
+#include <cstdio>
+
+#if defined(Q_OS_WIN)
+#include <windows.h>
+#endif
 
 int main(int argc, char* argv[]) {
+#if defined(Q_OS_WIN)
+	// The app is a GUI-subsystem executable (WIN32_EXECUTABLE in
+	// designer/CMakeLists.txt), so end users never see a console window.
+	// Developers can set AE_DESIGNER_CONSOLE=1 to attach the parent
+	// terminal and see stdout/stderr (qDebug, printf) while debugging.
+	if (qEnvironmentVariableIsSet("AE_DESIGNER_CONSOLE")) {
+		if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+			FILE* dummy = nullptr;
+			freopen_s(&dummy, "CONOUT$", "w", stdout);
+			freopen_s(&dummy, "CONOUT$", "w", stderr);
+		}
+	}
+#endif
 	QApplication app(argc, argv);
 	ae::designer::MainWindow window;
 	// Open maximized: the state is set before the window is shown so the first

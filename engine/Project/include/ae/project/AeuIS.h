@@ -27,6 +27,7 @@ enum class AeuNodeKind : u32 {
 	Slider,  // parameter-bound horizontal slider
 	Button,  // momentary / toggle
 	Knob,    // parameter-bound rotary knob
+	Image,   // static sliced-image asset (decoration/meter/LED/background)
 };
 
 struct AE_PROJECT_API AeuNode {
@@ -51,6 +52,15 @@ struct AE_PROJECT_API AeuNode {
 	f32 defaultValue = 0.5f;
 	f32 stepValue = 0.0f; // 0 = continuous
 	String unit;          // e.g. "Hz", "dB", "%"
+
+	// Optional sliced-image rendering (manifest import workflow): asset
+	// path relative to the project/bundle root (e.g.
+	// "UI Generation/Custom Ui Elements/time_knob.png") and the rotation
+	// pivot relative to this node's (x,y) origin. Empty path = vector
+	// rendering. pivot < 0 = node center.
+	String imagePath;
+	f32 pivotX = -1.0f;
+	f32 pivotY = -1.0f;
 
 	[[nodiscard]] f32 ToReal(f32 n) const noexcept {
 		return minValue + (maxValue - minValue) * n;

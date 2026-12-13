@@ -28,8 +28,18 @@ jobs:
           if [ "$RUNNER_OS" = "macOS" ]; then
             brew install ninja
           else
-            sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build libfontconfig1-dev
+            sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build libfontconfig1-dev libx11-dev libcairo2-dev
           fi
+
+      # Real VST3 SDK so the example plugins build .vst3 bundles on every
+      # OS (not just CLAP). Recursive submodules: base/pluginterfaces/
+      # public.sdk are required by smtg_add_vst3plugin.
+      - name: Fetch VST3 SDK
+        uses: actions/checkout@v4
+        with:
+          repository: steinbergmedia/vst3sdk
+          path: third_party/vst3sdk
+          submodules: recursive
 
       - name: Setup MSVC environment (Windows)
         if: runner.os == 'Windows'
@@ -42,6 +52,7 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           -DAE_BUILD_TESTS=ON
           -DAE_BUILD_DESIGNER=OFF
+          -DAE_VST3_SDK_DIR="$GITHUB_WORKSPACE/third_party/vst3sdk"
 
       - name: Build
         shell: bash
@@ -87,6 +98,14 @@ jobs:
             2>&1 | tee "$SMOKE/configure.log"
           grep -q "skipping .component target" "$SMOKE/configure.log"
           cmake --build "$SMOKE/out" --target ausmoke_clap
+
+      - name: Upload plugin bundles
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundles-${{ matrix.os }}
+          path: build/bundles/
+          if-no-files-found: ignore
 
   designer:
     name: Designer (Windows + Qt)
@@ -150,6 +169,134 @@ jobs:
         shell: bash
         run: ctest --test-dir build -R designer --output-on-failure
 
+  designer-linux:
+    name: Designer (Linux + Qt)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build libfontconfig1-dev libx11-dev libcairo2-dev libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev
+
+      - name: Setup Python 3.12 (for aqtinstall)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Qt
+        id: qt-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: qt-linux-qtsvg-v1
+
+      - name: Install Qt via aqtinstall
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip aqtinstall
+          for ver_arch in "6.8.1 linux_gcc_64" "6.8.0 linux_gcc_64" "6.7.3 linux_gcc_64"; do
+            set -- $ver_arch
+            echo "=== Trying Qt $1 $2 ==="
+            if python -m aqt install-qt linux desktop "$1" "$2" -m qtsvg --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 with qtsvg"
+              break
+            fi
+            if python -m aqt install-qt linux desktop "$1" "$2" --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 (no extra modules)"
+              break
+            fi
+          done
+          find "$RUNNER_TEMP/Qt" -name 'Qt6SvgConfig.cmake' 2>/dev/null || true
+
+      - name: Configure
+        shell: bash
+        run: |
+          QT_DIR=$(find "$RUNNER_TEMP/Qt" -type d -path '*/lib/cmake/Qt6' | head -n1 | sed 's|/lib/cmake/Qt6$||')
+          echo "Using Qt from $QT_DIR"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAE_BUILD_TESTS=ON \
+            -DAE_BUILD_DESIGNER=ON \
+            -DCMAKE_PREFIX_PATH="$QT_DIR"
+
+      - name: Build (Designer app + tests)
+        shell: bash
+        run: cmake --build build --parallel
+
+      # Offscreen platform: no X server on the runner, and the Qt smoke
+      # test only drives widgets programmatically.
+      - name: Test (Designer)
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir build -R designer --output-on-failure
+
+  designer-macos:
+    name: Designer (macOS + Qt)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        shell: bash
+        run: brew install ninja
+
+      - name: Setup Python 3.12 (for aqtinstall)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Qt
+        id: qt-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: qt-mac-qtsvg-v2
+
+      - name: Install Qt via aqtinstall
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip aqtinstall
+          for ver_arch in "6.10.1 clang_64" "6.10.0 clang_64" "6.9.3 clang_64" "6.9.2 clang_64" "6.9.1 clang_64" "6.9.0 clang_64" "6.8.1 clang_64"; do
+            set -- $ver_arch
+            echo "=== Trying Qt $1 $2 ==="
+            if python -m aqt install-qt mac desktop "$1" "$2" -m qtsvg --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 with qtsvg"
+              break
+            fi
+            if python -m aqt install-qt mac desktop "$1" "$2" --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 (no extra modules)"
+              break
+            fi
+          done
+          find "$RUNNER_TEMP/Qt" -name 'Qt6SvgConfig.cmake' 2>/dev/null || true
+
+      - name: Configure
+        shell: bash
+        run: |
+          QT_DIR=$(find "$RUNNER_TEMP/Qt" -type d -path '*/lib/cmake/Qt6' | head -n1 | sed 's|/lib/cmake/Qt6$||')
+          echo "Using Qt from $QT_DIR"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAE_BUILD_TESTS=ON \
+            -DAE_BUILD_DESIGNER=ON \
+            -DCMAKE_PREFIX_PATH="$QT_DIR"
+
+      - name: Build (Designer app + tests)
+        shell: bash
+        run: cmake --build build --parallel
+
+      - name: Test (Designer)
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir build -R designer --output-on-failure
+
   fuzz:
     name: Fuzz (JSON parser, libFuzzer)
     runs-on: ubuntu-latest
@@ -194,3 +341,92 @@ jobs:
         with:
           name: fuzz-crashes
           path: fuzz-out/
+
+  # Generated-plugin template end-to-end: export a CiShot bundle with
+  # ae_project_export_cli, build it standalone (CLAP + VST3 + standalone
+  # editor scaffold: HWND/GDI+ on Windows, NSView/CoreGraphics on macOS,
+  # X11/Cairo on Linux), then render the editor headlessly to PNG via
+  # AE_EDITOR_SCREENSHOT and upload bundles + screenshot as artifacts.
+  # This is the cross-platform editor verification - the same bundle
+  # must compile and paint identically on all three OSes.
+  plugin-template:
+    name: Plugin template (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch VST3 SDK
+        uses: actions/checkout@v4
+        with:
+          repository: steinbergmedia/vst3sdk
+          path: third_party/vst3sdk
+          submodules: recursive
+
+      - name: Install Ninja (macOS/Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            brew install ninja
+          else
+            sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build libx11-dev libcairo2-dev
+          fi
+
+      - name: Setup MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure engine (export CLI)
+        shell: bash
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DAE_BUILD_TESTS=ON
+          -DAE_BUILD_DESIGNER=OFF
+          -DAE_VST3_SDK_DIR="$GITHUB_WORKSPACE/third_party/vst3sdk"
+
+      - name: Build export CLI
+        shell: bash
+        run: cmake --build build --target ae_project_export_cli --parallel
+
+      - name: Export CiShot bundle
+        shell: bash
+        run: |
+          CLI=$(find build -name 'ae_project_export_cli*' -type f | head -n1)
+          echo "export cli: $CLI"
+          test -n "$CLI"
+          "$CLI" "$RUNNER_TEMP/CiShot" "$GITHUB_WORKSPACE/engine/Plugin/third_party/clap/include"
+
+      - name: Configure CiShot bundle
+        shell: bash
+        run: >
+          cmake -S "$RUNNER_TEMP/CiShot" -B "$RUNNER_TEMP/CiShot/out" -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DAE_VST3_SDK_DIR="$GITHUB_WORKSPACE/third_party/vst3sdk"
+
+      - name: Build CiShot bundle (CLAP + VST3 + standalone)
+        shell: bash
+        run: cmake --build "$RUNNER_TEMP/CiShot/out" --parallel
+
+      - name: Editor screenshot (headless)
+        shell: bash
+        run: |
+          SHOT_BIN=$(find "$RUNNER_TEMP/CiShot/out/bundles" -maxdepth 1 \( -name 'CiShot' -o -name 'CiShot.exe' \) -type f | head -n1)
+          echo "standalone: $SHOT_BIN"
+          test -n "$SHOT_BIN"
+          AE_EDITOR_SCREENSHOT="$RUNNER_TEMP/CiShot.png" "$SHOT_BIN"
+          test -s "$RUNNER_TEMP/CiShot.png"
+
+      - name: Upload template bundles + screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: template-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/CiShot/out/bundles/
+            ${{ runner.temp }}/CiShot.png
+          if-no-files-found: ignore
