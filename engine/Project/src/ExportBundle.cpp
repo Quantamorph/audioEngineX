@@ -4652,9 +4652,13 @@ public:
 	Float64 GetTailTime() AE_AU_RTSAFE override { return 0.0; }
 
 #if AE_AU_NEW_API
-	// Pure virtual in the new AUBase; MusicDeviceBase does not
-	// implement it (AUEffectBase does), so provide it here.
+	// Pure virtuals in the new AUBase; MusicDeviceBase does not
+	// implement them (AUEffectBase does), so provide them here.
 	bool CanScheduleParameters() const AE_AU_RTSAFE override { return false; }
+	bool StreamFormatWritable(AudioUnitScope /*scope*/,
+							  AudioUnitElement /*element*/) override {
+		return false;
+	}
 
 	OSStatus HandleNoteOn(UInt8 /*inChannel*/, UInt8 inNoteNumber,
 							  UInt8 inVelocity, UInt32 /*inStartFrame*/) override {
