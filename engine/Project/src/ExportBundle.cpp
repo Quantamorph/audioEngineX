@@ -833,10 +833,11 @@ String AiInstructionsMd(const ExportRequest& req,
 	s += "   boxes as JSON and writes an annotated overlay\n";
 	s += "   `<elements>_analyze.png` (numbered boxes) next to the input -\n";
 	s += "   view it to map numbers to controls. Tool location:\n";
-	s += "   `tools/ae_ui_slice.exe` in this project folder (copied at\n";
-	s += "   export); otherwise next to the Designer app (same `bin/` as\n";
-	s += "   `ae_designer_app.exe` - search the audioEngine repo\n";
-	s += "   recursively for `ae_ui_slice.exe`). The Designer's Review\n";
+	s += "   `tools/ae_ui_slice` in this project folder (copied at\n";
+	s += "   export; `.exe` on Windows); otherwise next to the Designer\n";
+	s += "   app (same `bin/` as `ae_designer_app` - search the\n";
+	s += "   audioEngine repo recursively for `ae_ui_slice*`). The\n";
+	s += "   Designer's Review\n";
 	s += "   Slices -> Re-slice button also runs it. If unavailable,\n";
 	s += "   estimate boxes from viewing the image.\n";
 	s += "3. **Write the manifest** next to the elements image,\n";
@@ -5058,7 +5059,11 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& req) {
 		const Path toolsDir = dir.Child("tools");
 		if (auto r = File::CreateDirectories(toolsDir); !r)
 			return Error(r.Error());
-		m.sliceToolFile = toolsDir.Child("ae_ui_slice.exe");
+		#if defined(_WIN32)
+				m.sliceToolFile = toolsDir.Child("ae_ui_slice.exe");
+		#else
+				m.sliceToolFile = toolsDir.Child("ae_ui_slice");
+		#endif
 		if (!SamePath(req.sliceToolPath, m.sliceToolFile)) {
 			if (auto r = File::Copy(req.sliceToolPath, m.sliceToolFile); !r)
 				return Error(r.Error());

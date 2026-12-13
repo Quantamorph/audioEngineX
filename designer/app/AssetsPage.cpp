@@ -228,9 +228,12 @@ void AssetsPage::UpdateWatchDirs() {
 }
 
 void AssetsPage::ReloadLibrariesFromDisk() {
+	if (loading_) return; // a load is already running (progress pumping)
+	loading_ = true;
 	LoadBackgrounds();
 	LoadElements();
 	LoadCustomElements();
+	loading_ = false;
 	emit statusMessage(QStringLiteral("Assets updated"));
 }
 
@@ -480,7 +483,10 @@ void AssetsPage::RefreshBackgrounds() {
 	auto* row = new QHBoxLayout();
 	row->setSpacing(14);
 	int colCount = 0;
+	int done = 0;
 	for (const auto& img : backgrounds_) {
+		ReportProgress(++done, static_cast<int>(backgrounds_.size()),
+					   QStringLiteral("Loading backgrounds..."));
 		auto* card = new QFrame(bgGallery_);
 		card->setStyleSheet("QFrame { border:none; }");
 		auto* cv = new QVBoxLayout(card);
@@ -536,7 +542,10 @@ void AssetsPage::RefreshElements() {
 	auto* row = new QHBoxLayout();
 	row->setSpacing(14);
 	int colCount = 0;
+	int done = 0;
 	for (const auto& img : elements_) {
+		ReportProgress(++done, static_cast<int>(elements_.size()),
+					   QStringLiteral("Loading UI elements..."));
 		auto* card = new QFrame(elGallery_);
 		card->setStyleSheet("QFrame { border:none; }");
 		auto* cv = new QVBoxLayout(card);
@@ -604,7 +613,11 @@ void AssetsPage::LoadCustomElements() {
 	auto isSvgExt = [](const QString& ext) {
 		return ext.toLower() == QStringLiteral(".svg");
 	};
+	int entryDone = 0;
 	for (const Path& p : entries.Value()) {
+		ReportProgress(++entryDone,
+					   static_cast<int>(entries.Value().size()),
+					   QStringLiteral("Loading custom UI elements..."));
 		if (File::IsDirectory(p)) {
 			// PNG sequence subfolder: read its sequence.json manifest.
 			CustomElement el;
@@ -856,7 +869,10 @@ void AssetsPage::RefreshCustomElements() {
 	auto* row = new QHBoxLayout();
 	row->setSpacing(14);
 	int colCount = 0;
+	int done = 0;
 	for (const auto& el : customElements_) {
+		ReportProgress(++done, static_cast<int>(customElements_.size()),
+					   QStringLiteral("Loading custom UI elements..."));
 		auto* card = new QFrame(cuGallery_);
 		card->setStyleSheet("QFrame { border:none; }");
 		auto* cv = new QVBoxLayout(card);

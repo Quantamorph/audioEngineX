@@ -169,6 +169,134 @@ jobs:
         shell: bash
         run: ctest --test-dir build -R designer --output-on-failure
 
+  designer-linux:
+    name: Designer (Linux + Qt)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build libfontconfig1-dev libx11-dev libcairo2-dev libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev
+
+      - name: Setup Python 3.12 (for aqtinstall)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Qt
+        id: qt-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: qt-linux-qtsvg-v1
+
+      - name: Install Qt via aqtinstall
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip aqtinstall
+          for ver_arch in "6.8.1 linux_gcc_64" "6.8.0 linux_gcc_64" "6.7.3 linux_gcc_64"; do
+            set -- $ver_arch
+            echo "=== Trying Qt $1 $2 ==="
+            if python -m aqt install-qt linux desktop "$1" "$2" -m qtsvg --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 with qtsvg"
+              break
+            fi
+            if python -m aqt install-qt linux desktop "$1" "$2" --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 (no extra modules)"
+              break
+            fi
+          done
+          find "$RUNNER_TEMP/Qt" -name 'Qt6SvgConfig.cmake' 2>/dev/null || true
+
+      - name: Configure
+        shell: bash
+        run: |
+          QT_DIR=$(find "$RUNNER_TEMP/Qt" -type d -path '*/lib/cmake/Qt6' | head -n1 | sed 's|/lib/cmake/Qt6$||')
+          echo "Using Qt from $QT_DIR"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAE_BUILD_TESTS=ON \
+            -DAE_BUILD_DESIGNER=ON \
+            -DCMAKE_PREFIX_PATH="$QT_DIR"
+
+      - name: Build (Designer app + tests)
+        shell: bash
+        run: cmake --build build --parallel
+
+      # Offscreen platform: no X server on the runner, and the Qt smoke
+      # test only drives widgets programmatically.
+      - name: Test (Designer)
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir build -R designer --output-on-failure
+
+  designer-macos:
+    name: Designer (macOS + Qt)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        shell: bash
+        run: brew install ninja
+
+      - name: Setup Python 3.12 (for aqtinstall)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Qt
+        id: qt-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: qt-mac-qtsvg-v1
+
+      - name: Install Qt via aqtinstall
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip aqtinstall
+          for ver_arch in "6.8.1 clang_64" "6.8.0 clang_64" "6.7.3 clang_64"; do
+            set -- $ver_arch
+            echo "=== Trying Qt $1 $2 ==="
+            if python -m aqt install-qt mac desktop "$1" "$2" -m qtsvg --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 with qtsvg"
+              break
+            fi
+            if python -m aqt install-qt mac desktop "$1" "$2" --outputdir "$RUNNER_TEMP/Qt"; then
+              echo "Installed Qt $1 $2 (no extra modules)"
+              break
+            fi
+          done
+          find "$RUNNER_TEMP/Qt" -name 'Qt6SvgConfig.cmake' 2>/dev/null || true
+
+      - name: Configure
+        shell: bash
+        run: |
+          QT_DIR=$(find "$RUNNER_TEMP/Qt" -type d -path '*/lib/cmake/Qt6' | head -n1 | sed 's|/lib/cmake/Qt6$||')
+          echo "Using Qt from $QT_DIR"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAE_BUILD_TESTS=ON \
+            -DAE_BUILD_DESIGNER=ON \
+            -DCMAKE_PREFIX_PATH="$QT_DIR"
+
+      - name: Build (Designer app + tests)
+        shell: bash
+        run: cmake --build build --parallel
+
+      - name: Test (Designer)
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir build -R designer --output-on-failure
+
   fuzz:
     name: Fuzz (JSON parser, libFuzzer)
     runs-on: ubuntu-latest

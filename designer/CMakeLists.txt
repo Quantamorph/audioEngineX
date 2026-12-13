@@ -90,6 +90,49 @@ if(Qt6_FOUND)
 	)
 	target_link_libraries(ae_designer_app PRIVATE ae::designer ae::ai Qt6::Widgets Qt6::Network Qt6::Svg)
 	set_target_properties(ae_designer_app PROPERTIES AUTORCC ON)
+	# GUI subsystem on Windows: end users get no console window. Developers
+	# set AE_DESIGNER_CONSOLE=1 to attach a terminal (see app/main.cpp).
+	set_target_properties(ae_designer_app PROPERTIES WIN32_EXECUTABLE ON)
+	if(APPLE)
+		# .app bundle metadata for the macOS DMG (release workflow). The
+		# bundle is currently unsigned - codesigning/notarization steps
+		# join the workflow once an Apple Developer ID is available.
+		set_target_properties(ae_designer_app PROPERTIES
+			MACOSX_BUNDLE_BUNDLE_NAME "audioEngine X"
+			MACOSX_BUNDLE_GUI_IDENTIFIER "com.audioenginex.designer"
+			MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+			MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
+	endif()
+
+	# Install rules for the end-user installer (packaging/windows): the app
+	# and its core DLL land in bin/ next to the engine DLLs (installed by the
+	# top-level AE_INSTALL_SDK rules) and the Qt runtime deployed below.
+	install(TARGETS ae_designer_app
+		RUNTIME DESTINATION bin
+		BUNDLE DESTINATION .)
+	install(TARGETS ae_designer_core
+		RUNTIME DESTINATION bin
+		LIBRARY DESTINATION bin
+		ARCHIVE DESTINATION lib)
+	qt_generate_deploy_app_script(
+		TARGET ae_designer_app
+		OUTPUT_SCRIPT ae_deploy_script
+		NO_UNSUPPORTED_PLATFORM_ERROR
+		NO_TRANSLATIONS)
+	install(SCRIPT ${ae_deploy_script})
+	if(WIN32)
+		# qt6_deploy_runtime_dependencies (above) copies the Qt DLLs but not
+		# the platform/imageformat plugins with this Qt version - run
+		# windeployqt at install time so `cmake --install` alone yields a
+		# runnable tree (the release workflow's extra windeployqt pass is
+		# then a harmless no-op).
+		get_filename_component(_ae_qt_bin_dir "${Qt6Core_DIR}/../../../bin" ABSOLUTE)
+		install(CODE "
+			if(EXISTS \"${_ae_qt_bin_dir}/windeployqt.exe\")
+				execute_process(COMMAND \"${_ae_qt_bin_dir}/windeployqt.exe\" --release --no-translations --dir \"\${CMAKE_INSTALL_PREFIX}/bin\" \"\${CMAKE_INSTALL_PREFIX}/bin/ae_designer_app.exe\")
+			endif()
+		")
+	endif()
 
 	# M14 Qt app smoke test (offscreen; headless). Proves the Qt shell drives the
 	# core: chat -> generation -> preview -> assets. Skipped with the app if no Qt.

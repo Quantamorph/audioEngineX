@@ -14,6 +14,7 @@
 
 #include <QWidget>
 
+#include <functional>
 #include <vector>
 
 class QFileSystemWatcher;
@@ -51,6 +52,18 @@ public:
 	void LoadBackgrounds();
 	void LoadElements();
 	void LoadCustomElements();
+
+	// Loading progress: while a (possibly long) load runs, MainWindow sets a
+	// callback invoked per item from the load/refresh loops so its progress
+	// dialog can advance (and pump events). Nullptr clears it.
+	void SetProgressCallback(
+		std::function<void(int value, int maximum, const QString& step)> cb) {
+		progressCallback_ = std::move(cb);
+	}
+	// While true, watcher-triggered reloads are ignored (a load is already
+	// running and will pick up the current on-disk state).
+	void SetLoading(bool loading) { loading_ = loading; }
+	[[nodiscard]] bool Loading() const { return loading_; }
 
 	void RefreshBackgrounds(); // rebuild the UI Backgrounds gallery
 	void RefreshElements();    // rebuild the UI Elements gallery
@@ -139,6 +152,12 @@ private:
 	// dropped in by external tools - e.g. ae_ui_slice - appear instantly).
 	QFileSystemWatcher* watcher_ = nullptr;
 	QTimer* reloadTimer_ = nullptr;
+
+	std::function<void(int, int, const QString&)> progressCallback_;
+	bool loading_ = false; // a load is running; watcher reloads are ignored
+	void ReportProgress(int value, int maximum, const QString& step) const {
+		if (progressCallback_) progressCallback_(value, maximum, step);
+	}
 };
 
 } // namespace ae::designer

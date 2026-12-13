@@ -49,6 +49,10 @@ AppMenuBar::AppMenuBar(QMenuBar* bar, QObject* parent)
 	QMenu* project = bar->addMenu("Project");
 	project->addAction("Export Build Bundle", this, [this] { emit exportRequested(); });
 
+	// ---- Licencing ----
+	QMenu* licencing = bar->addMenu("Licencing");
+	licencing->addAction("License Plugin", this, [this] { emit licensePluginRequested(); });
+
 	// ---- Help ----
 	QMenu* help = bar->addMenu("Help");
 	help->addAction("About audioEngine Designer", this, [this] {

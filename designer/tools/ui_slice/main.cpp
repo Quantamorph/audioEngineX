@@ -28,23 +28,27 @@
 // components (box may silently include neighbours). Analyze also writes
 // a numbered-box overlay PNG next to the input (<name>_analyze.png).
 //
-// Windows-only for now (GDI+ PNG codec); a cross-platform codec
-// (stb_image or Qt QImage) can replace the load/save layer later.
+// Cross-platform PNG codec: vendored stb_image/stb_image_write
+// (third_party/stb, public domain) - no OS imaging APIs, so the tool
+// builds and runs identically on Windows, macOS and Linux.
 
 #include <ae/core/Json.h>
-
-#define NOMINMAX
-#include <windows.h>
-#include <gdiplus.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
-using namespace Gdiplus;
+// Vendored single-header PNG codec (third_party/stb). Implementations in
+// this TU (the tool is a single translation unit).
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
 
 namespace {
 
@@ -54,77 +58,26 @@ struct Image {
 	std::vector<uint8_t> rgba; // top-down, 4 bytes/px (R,G,B,A)
 };
 
-std::wstring Widen(const char* s) {
-	const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
-	std::wstring w(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
-	if (n > 1)
-		MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), n);
-	return w;
-}
-
 bool LoadPng(const char* path, Image& out) {
-	Bitmap bmp(Widen(path).c_str());
-	if (bmp.GetLastStatus() != Ok) return false;
-	const int w = static_cast<int>(bmp.GetWidth());
-	const int h = static_cast<int>(bmp.GetHeight());
-	BitmapData data;
-	Rect rect(0, 0, w, h);
-	if (bmp.LockBits(&rect, ImageLockModeRead, PixelFormat32bppARGB, &data) != Ok)
-		return false;
+	int w = 0, h = 0;
+	uint8_t* data = stbi_load(path, &w, &h, nullptr, 4);
+	if (!data) return false;
 	out.w = w;
 	out.h = h;
-	out.rgba.assign(static_cast<size_t>(w) * h * 4, 0);
-	const uint8_t* src = static_cast<const uint8_t*>(data.Scan0);
-	for (int y = 0; y < h; ++y) {
-		const uint8_t* row = src + static_cast<size_t>(y) * data.Stride;
-		uint8_t* dst = out.rgba.data() + static_cast<size_t>(y) * w * 4;
-		for (int x = 0; x < w; ++x) {
-			dst[x * 4 + 0] = row[x * 4 + 2]; // R
-			dst[x * 4 + 1] = row[x * 4 + 1]; // G
-			dst[x * 4 + 2] = row[x * 4 + 0]; // B
-			dst[x * 4 + 3] = row[x * 4 + 3]; // A
-		}
-	}
-	bmp.UnlockBits(&data);
+	out.rgba.assign(data, data + static_cast<size_t>(w) * h * 4);
+	stbi_image_free(data);
 	return true;
 }
 
-bool SaveBitmapPng(Bitmap& bmp, const std::wstring& wide) {
-	CLSID encoder;
-	UINT num = 0, size = 0;
-	GetImageEncodersSize(&num, &size);
-	std::vector<uint8_t> buf(size);
-	GetImageEncoders(num, size, reinterpret_cast<ImageCodecInfo*>(buf.data()));
-	for (UINT i = 0; i < num; ++i) {
-		const auto* info = reinterpret_cast<const ImageCodecInfo*>(buf.data()) + i;
-		if (std::wcscmp(info->MimeType, L"image/png") == 0) {
-			encoder = info->Clsid;
-			break;
-		}
-	}
-	return bmp.Save(wide.c_str(), &encoder, nullptr) == Ok;
-}
-
 bool SavePng(const char* path, const Image& img, int x0, int y0, int cw, int ch) {
-	Bitmap bmp(cw, ch, PixelFormat32bppARGB);
-	BitmapData data;
-	Rect rect(0, 0, cw, ch);
-	if (bmp.LockBits(&rect, ImageLockModeWrite, PixelFormat32bppARGB, &data) != Ok)
-		return false;
+	std::vector<uint8_t> buf(static_cast<size_t>(cw) * ch * 4);
 	for (int y = 0; y < ch; ++y) {
-		uint8_t* row = static_cast<uint8_t*>(data.Scan0) +
-					   static_cast<size_t>(y) * data.Stride;
 		const uint8_t* src =
 			img.rgba.data() + (static_cast<size_t>(y0 + y) * img.w + x0) * 4;
-		for (int x = 0; x < cw; ++x) {
-			row[x * 4 + 0] = src[x * 4 + 2];
-			row[x * 4 + 1] = src[x * 4 + 1];
-			row[x * 4 + 2] = src[x * 4 + 0];
-			row[x * 4 + 3] = src[x * 4 + 3];
-		}
+		std::memcpy(buf.data() + static_cast<size_t>(y) * cw * 4, src,
+					static_cast<size_t>(cw) * 4);
 	}
-	bmp.UnlockBits(&data);
-	return SaveBitmapPng(bmp, Widen(path));
+	return stbi_write_png(path, cw, ch, 4, buf.data(), cw * 4) == 1;
 }
 
 inline uint8_t AlphaAt(const Image& img, int x, int y) {
@@ -234,38 +187,61 @@ int RunAnalyze(const char* path, int mergeDist, int thresh) {
 	// saved next to the input as <name>_analyze.png for visual mapping
 	// (component number i+1 corresponds to the i-th JSON entry below).
 	{
-		Bitmap bmp(w, h, PixelFormat32bppARGB);
-		BitmapData data;
-		Rect rect(0, 0, w, h);
-		if (bmp.LockBits(&rect, ImageLockModeWrite, PixelFormat32bppARGB,
-						 &data) == Ok) {
-			for (int y = 0; y < h; ++y)
-				std::memcpy(static_cast<uint8_t*>(data.Scan0) +
-								static_cast<size_t>(y) * data.Stride,
-							&img.rgba[static_cast<size_t>(y) * w * 4],
-							static_cast<size_t>(w) * 4);
-			bmp.UnlockBits(&data);
-			Graphics g(&bmp);
-			Pen pen(Color(255, 255, 0, 0), 2.0f);
-			SolidBrush brush(Color(255, 255, 0, 0));
-			Font font(L"Arial", 14.0f, FontStyleBold);
-			for (size_t i = 0; i < comps.size(); ++i) {
-				const Comp& c = comps[i];
-				g.DrawRectangle(&pen, c.x0, c.y0, c.x1 - c.x0 + 1,
-								c.y1 - c.y0 + 1);
-				const std::wstring label = std::to_wstring(i + 1);
-				g.DrawString(label.c_str(), -1, &font,
-							 PointF(static_cast<REAL>(c.x0 + 2),
-									static_cast<REAL>(c.y0 + 2)),
-							 &brush);
+		// Work on a copy so the analysis image stays untouched. Boxes are
+		// 2px red borders; labels use a tiny 3x5 digit font drawn at 2x.
+		Image overlay = img;
+		auto setPx = [&](int x, int y) {
+			if (x < 0 || y < 0 || x >= w || y >= h) return;
+			uint8_t* p = &overlay.rgba[(static_cast<size_t>(y) * w + x) * 4];
+			p[0] = 255;
+			p[1] = 0;
+			p[2] = 0;
+			p[3] = 255;
+		};
+		static const uint8_t kDigits[10][5] = {
+			{0b111, 0b101, 0b101, 0b101, 0b111}, // 0
+			{0b010, 0b110, 0b010, 0b010, 0b111}, // 1
+			{0b111, 0b001, 0b111, 0b100, 0b111}, // 2
+			{0b111, 0b001, 0b111, 0b001, 0b111}, // 3
+			{0b101, 0b101, 0b111, 0b001, 0b001}, // 4
+			{0b111, 0b100, 0b111, 0b001, 0b111}, // 5
+			{0b111, 0b100, 0b111, 0b101, 0b111}, // 6
+			{0b111, 0b001, 0b001, 0b010, 0b010}, // 7
+			{0b111, 0b101, 0b111, 0b101, 0b111}, // 8
+			{0b111, 0b101, 0b111, 0b001, 0b111}, // 9
+		};
+		for (size_t i = 0; i < comps.size(); ++i) {
+			const Comp& c = comps[i];
+			for (int t = 0; t < 2; ++t) {
+				for (int x = c.x0; x <= c.x1; ++x) {
+					setPx(x, c.y0 + t);
+					setPx(x, c.y1 - t);
+				}
+				for (int y = c.y0; y <= c.y1; ++y) {
+					setPx(c.x0 + t, y);
+					setPx(c.x1 - t, y);
+				}
 			}
-			std::string outPath = path;
-			const size_t dot = outPath.find_last_of('.');
-			if (dot != std::string::npos) outPath.erase(dot);
-			outPath += "_analyze.png";
-			if (SaveBitmapPng(bmp, Widen(outPath.c_str())))
-				std::fprintf(stderr, "overlay: %s\n", outPath.c_str());
+			const std::string label = std::to_string(i + 1);
+			for (size_t d = 0; d < label.size(); ++d) {
+				const uint8_t* glyph = kDigits[label[d] - '0'];
+				const int gx = c.x0 + 2 + static_cast<int>(d) * 8;
+				const int gy = c.y0 + 2;
+				for (int row = 0; row < 5; ++row)
+					for (int col = 0; col < 3; ++col)
+						if (glyph[row] & (0b100 >> col))
+							for (int sy = 0; sy < 2; ++sy)
+								for (int sx = 0; sx < 2; ++sx)
+									setPx(gx + col * 2 + sx, gy + row * 2 + sy);
+			}
 		}
+		std::string outPath = path;
+		const size_t dot = outPath.find_last_of('.');
+		if (dot != std::string::npos) outPath.erase(dot);
+		outPath += "_analyze.png";
+		if (stbi_write_png(outPath.c_str(), overlay.w, overlay.h, 4,
+						   overlay.rgba.data(), overlay.w * 4) == 1)
+			std::fprintf(stderr, "overlay: %s\n", outPath.c_str());
 	}
 	ae::Json arr = ae::Json::Array();
 	for (const Comp& c : comps) {
@@ -373,7 +349,8 @@ int RunSlice(const char* pngPath, const char* manifestPath, const char* outDir) 
 		std::fprintf(stderr, "error: manifest has no controls array\n");
 		return 1;
 	}
-	CreateDirectoryA(outDir, nullptr);
+	std::error_code ec;
+	std::filesystem::create_directories(outDir, ec);
 	ae::Json report = ae::Json::Array();
 	int failures = 0;
 	for (size_t i = 0; i < controls->Size(); ++i) {
@@ -531,12 +508,6 @@ int RunSlice(const char* pngPath, const char* manifestPath, const char* outDir) 
 } // namespace
 
 int main(int argc, char** argv) {
-	GdiplusStartupInput gdiIn;
-	ULONG_PTR gdiTok = 0;
-	if (GdiplusStartup(&gdiTok, &gdiIn, nullptr) != Ok) {
-		std::fprintf(stderr, "error: GdiplusStartup failed\n");
-		return 1;
-	}
 	int rc = 2;
 	if (argc >= 3 && std::strcmp(argv[1], "analyze") == 0) {
 		const int merge = argc >= 4 ? std::atoi(argv[3]) : 16;
@@ -550,6 +521,5 @@ int main(int argc, char** argv) {
 					 "  ae_ui_slice analyze <elements.png> [mergeDist] [alphaThresh]\n"
 					 "  ae_ui_slice slice <elements.png> <manifest.json> <outDir>\n");
 	}
-	GdiplusShutdown(gdiTok);
 	return rc;
 }

@@ -1,4 +1,4 @@
-// audioEngine Designer - top menu bar (File / View / Project / Help).
+// audioEngine Designer - top menu bar (File / View / Project / Licencing / Help).
 //
 // Builds the slim menu bar on the given QMenuBar and owns the Open Recent
 // submenu state (most-recent-first, capped at 8). Actions emit signals;
@@ -38,6 +38,7 @@ signals:
 	void saveProjectAsRequested();
 	void closeProjectRequested();
 	void exportRequested();
+	void licensePluginRequested();
 	// View-menu navigation (stacked-page index).
 	void pageSelected(int index);
 	// An Open Recent entry was chosen (project path as UTF-8 string).

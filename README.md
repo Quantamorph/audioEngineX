@@ -48,3 +48,31 @@ ctest --preset windows-x64-debug
 `cmake`/`ninja` ship with Visual Studio 2026; run the commands from a
 Developer Command Prompt, or open the folder in VS 2026 (Open Folder) which
 detects `CMakePresets.json` automatically.
+
+The Designer app needs Qt 6 (Widgets/Network/Svg). Point CMake at your Qt
+install with `CMAKE_PREFIX_PATH` (or the `QT6_ROOT` environment variable),
+e.g. `-DCMAKE_PREFIX_PATH=D:/Qt/6.8.3/msvc2022_64`. Without Qt the engine
+still builds; only the Designer app is skipped.
+
+## End-user delivery
+
+End users should **not** build from source. Tagged releases (`v*`) are
+built by `.github/workflows/release.yml` and published as GitHub Release
+assets: the Windows installer (`audioEngineX-<version>-windows-x64-setup.exe`,
+Inno Setup script in `packaging/windows/`), the Linux AppImage
+(`audioEngineX-<version>-linux-x86_64.AppImage`, packaging in
+`packaging/linux/`), the macOS DMG
+(`audioEngineX-<version>-macos-arm64.dmg` — currently unsigned, so
+Gatekeeper asks for right-click → Open on first launch), the CPack SDK
+archives for hand-built plugin projects, and the source ZIP for
+developers.
+
+The installer bundles the Designer with its deployed Qt runtime, the
+engine SDK and the Steinberg VST3 SDK 3.8.1 (`third_party/vst3sdk` in the
+install tree; © Steinberg Media Technologies GmbH, GPLv3 — see
+`LICENSE.txt` inside the SDK, source at
+https://github.com/steinbergmedia/vst3sdk), so `.vst3` builds work out of
+the box. The AAX SDK is never redistributed (Avid license) — users who
+want `.aaxplugin` builds download it from Avid and set its path in Plugin
+Setup. (Plugin Setup → VST3 SDK dir → Download... remains as a fallback
+that fetches the SDK into the per-user data folder.)

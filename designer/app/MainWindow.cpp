@@ -87,6 +87,7 @@
 #include <QStackedWidget>
 #include <QTextEdit>
 #include <QTimer>
+#include <QDesktopServices>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -138,28 +139,139 @@ public:
 
 QString Qs(const ae::String& s) { return QString::fromStdString(s.Std()); }
 
-// Default SDK locations for repo-layout installs: the SDKs vendored in
-// <repo>/third_party/, relative to this executable
-// (<repo>/build/<preset>/bin). Fills empty build settings so exported
-// bundles build .vst3/.aaxplugin without manual path setup.
+// Where the first-run downloader installs the VST3 SDK: a per-user data
+// folder (writable even for a Program Files install), independent of the
+// executable location.
+QString DownloadedVst3SdkDir() {
+	return QStandardPaths::writableLocation(
+			   QStandardPaths::GenericDataLocation) +
+		   QStringLiteral("/audioEngineX/third_party/vst3sdk");
+}
+
+// Steinberg VST3 SDK first-run download: the SDK is a git repo with seven
+// submodules (base, cmake, doc, pluginterfaces, public.sdk, tutorials,
+// vstgui), and GitHub tag archives exclude submodule contents - so the
+// downloader fetches one tag zip per repo (all share the same tag) and
+// assembles the full tree. Pinned to the version the engine is tested with.
+constexpr const char* kVst3SdkTag = "v3.8.1_build_84";
+struct Vst3SdkPart {
+	const char* repo;
+	const char* dest; // submodule path inside the SDK root (empty = root)
+};
+constexpr Vst3SdkPart kVst3SdkParts[] = {
+	{"vst3sdk", ""},
+	{"vst3_base", "base"},
+	{"vst3_cmake", "cmake"},
+	{"vst3_doc", "doc"},
+	{"vst3_pluginterfaces", "pluginterfaces"},
+	{"vst3_public_sdk", "public.sdk"},
+	{"vst3_tutorials", "tutorials"},
+	{"vstgui", "vstgui4"},
+};
+constexpr int kNumVst3SdkParts =
+	static_cast<int>(sizeof(kVst3SdkParts) / sizeof(kVst3SdkParts[0]));
+
+// Extract a zip with the platform tool (PowerShell on Windows, ditto on
+// macOS, unzip on Linux). Synchronous; the caller pumps progress between
+// parts. Returns false with a message on failure.
+bool ExtractZipFile(const QString& zip, const QString& destDir, QString& error) {
+	QDir().mkpath(destDir);
+	QProcess proc;
+#if defined(Q_OS_WIN)
+	proc.setProgram(QStringLiteral("powershell"));
+	proc.setArguments(
+		{QStringLiteral("-NoProfile"), QStringLiteral("-ExecutionPolicy"),
+		 QStringLiteral("Bypass"), QStringLiteral("-Command"),
+		 QStringLiteral("Expand-Archive -LiteralPath '%1' "
+						"-DestinationPath '%2' -Force")
+			 .arg(zip, destDir)});
+#elif defined(Q_OS_MACOS)
+	proc.setProgram(QStringLiteral("ditto"));
+	proc.setArguments({QStringLiteral("-x"), QStringLiteral("-k"), zip, destDir});
+#else
+	proc.setProgram(QStringLiteral("unzip"));
+	proc.setArguments(
+		{QStringLiteral("-q"), QStringLiteral("-o"), zip,
+		 QStringLiteral("-d"), destDir});
+#endif
+	proc.start();
+	if (!proc.waitForStarted(10000)) {
+		error = QStringLiteral("Could not start the extraction tool (%1)")
+					.arg(proc.program());
+		return false;
+	}
+	proc.waitForFinished(-1);
+	if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+		error = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+		if (error.isEmpty())
+			error = QStringLiteral("Extraction failed for %1").arg(zip);
+		return false;
+	}
+	return true;
+}
+
+// First existing VST3 SDK location, probed in order: the first-run
+// download folder, the AE_VST3_SDK_DIR env var, then third_party/vst3sdk
+// walking up from the executable directory. The walk covers every layout:
+// Windows/Linux install (<install>/bin -> <install>/third_party, the SDK
+// bundled with audioEngine X), macOS bundle (<App>.app/Contents/MacOS ->
+// Contents/third_party inside the bundle, or <install>/third_party next
+// to the .app) and repo dev builds (<repo>/build/<preset>/bin ->
+// <repo>/third_party). Empty when no SDK is installed anywhere.
+QString FindVst3SdkDir() {
+	const QStringList fixed = {
+		DownloadedVst3SdkDir(),
+		qEnvironmentVariable("AE_VST3_SDK_DIR"),
+	};
+	for (const QString& cand : fixed) {
+		if (!cand.isEmpty() &&
+			QFileInfo::exists(cand + QStringLiteral("/CMakeLists.txt")) &&
+			QFileInfo::exists(cand + QStringLiteral("/public.sdk"))) {
+			return QDir::cleanPath(cand);
+		}
+	}
+	QDir dir(QCoreApplication::applicationDirPath());
+	for (int i = 0; i < 6; ++i) {
+		if (!dir.cdUp()) break;
+		const QString cand =
+			dir.absoluteFilePath(QStringLiteral("third_party/vst3sdk"));
+		if (QFileInfo::exists(cand + QStringLiteral("/CMakeLists.txt")) &&
+			QFileInfo::exists(cand + QStringLiteral("/public.sdk"))) {
+			return QDir::cleanPath(cand);
+		}
+	}
+	return QString();
+}
+
+// Default SDK locations (see FindVst3SdkDir). Fills empty build settings so
+// exported bundles build .vst3/.aaxplugin without manual path setup.
 void ApplyDefaultSdkDirs(designer::DesignerController& controller) {
 	auto& build = controller.GetProject().build;
-	QDir exeDir(QCoreApplication::applicationDirPath());
-	exeDir.cdUp();
-	exeDir.cdUp();
-	exeDir.cdUp();
-	const QString root = exeDir.absolutePath();
 	if (build.vst3SdkDir.Empty()) {
-		const QString cand =
-			QDir(root).absoluteFilePath(QStringLiteral("third_party/vst3sdk"));
-		if (QFileInfo::exists(cand + QStringLiteral("/CMakeLists.txt")))
-			build.vst3SdkDir = String(cand.toStdString());
+		const QString found = FindVst3SdkDir();
+		if (!found.isEmpty())
+			build.vst3SdkDir = String(found.toStdString());
 	}
 	if (build.aaxSdkDir.Empty()) {
-		const QString cand =
-			QDir(root).absoluteFilePath(QStringLiteral("third_party/aaxsdk"));
-		if (QFileInfo::exists(cand + QStringLiteral("/Interfaces/AAX.h")))
-			build.aaxSdkDir = String(cand.toStdString());
+		// Same walk-up probe as the VST3 SDK (install layout, macOS bundle,
+		// repo dev builds), plus the AE_AAX_SDK_DIR env var.
+		const QString envCand = qEnvironmentVariable("AE_AAX_SDK_DIR");
+		if (!envCand.isEmpty() &&
+			QFileInfo::exists(envCand + QStringLiteral("/Interfaces/AAX.h"))) {
+			build.aaxSdkDir = String(QDir::cleanPath(envCand).toStdString());
+		} else {
+			QDir dir(QCoreApplication::applicationDirPath());
+			for (int i = 0; i < 6 && build.aaxSdkDir.Empty(); ++i) {
+				if (!dir.cdUp()) break;
+				const QString cand = dir.absoluteFilePath(
+					QStringLiteral("third_party/aaxsdk"));
+				if (QFileInfo::exists(
+						cand + QStringLiteral("/Interfaces/AAX.h"))) {
+					build.aaxSdkDir =
+						String(QDir::cleanPath(cand).toStdString());
+				}
+			}
+		}
 	}
 }
 
@@ -328,6 +440,30 @@ public:
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
+	// Window icon in the title bar (left of "<Project> - audioEngine"): the
+	// AEX core logo mark from the app resources (assets/AEX_CORE_FILL.svg).
+	{
+		QSvgRenderer renderer(QStringLiteral(":/assets/AEX_CORE_FILL.svg"));
+		if (renderer.isValid()) {
+			const QSizeF vb = renderer.viewBoxF().size();
+			QIcon icon;
+			for (int s : {16, 24, 32, 48, 64, 128, 256}) {
+				QPixmap pix(s, s);
+				pix.fill(Qt::transparent);
+				const qreal scale =
+					qMin(static_cast<qreal>(s) / vb.width(),
+						 static_cast<qreal>(s) / vb.height());
+				QRectF target(0, 0, vb.width() * scale, vb.height() * scale);
+				target.moveCenter(QPointF(s / 2.0, s / 2.0));
+				QPainter p(&pix);
+				renderer.render(&p, target);
+				p.end();
+				icon.addPixmap(pix);
+			}
+			setWindowIcon(icon);
+		}
+	}
+
 	// Open maximized: the Designer fills the whole screen on launch. The show() in
 	// main.cpp is what makes the window visible, so the maximized state is applied
 	// there through setWindowState() rather than by showing it from the ctor.
@@ -388,6 +524,10 @@ void MainWindow::BuildMenuBar() {
 	connect(appMenuBar_, &AppMenuBar::saveProjectAsRequested, this, &MainWindow::OnSaveProjectAs);
 	connect(appMenuBar_, &AppMenuBar::closeProjectRequested, this, &MainWindow::OnCloseProject);
 	connect(appMenuBar_, &AppMenuBar::exportRequested, this, &MainWindow::OnExport);
+	connect(appMenuBar_, &AppMenuBar::licensePluginRequested, this, [this] {
+		QDesktopServices::openUrl(
+			QUrl(QStringLiteral("https://www.audioenginex.com/license-your-plugin")));
+	});
 	connect(appMenuBar_, &AppMenuBar::pageSelected, this,
 			[this](int i) { ShowPage(i); });
 	connect(appMenuBar_, &AppMenuBar::recentProjectSelected, this,
@@ -549,12 +689,62 @@ void MainWindow::OnOpenRecent() {
 	LoadProjectPath(appMenuBar_->RecentProjects().front());
 }
 
+void MainWindow::BeginLoading(const QString& title) {
+	if (loadProgress_) return;
+	loadProgress_ = new QProgressDialog(title, QString(), 0, 100, this);
+	loadProgress_->setWindowTitle(QStringLiteral("audioEngine"));
+	loadProgress_->setWindowModality(Qt::ApplicationModal);
+	// Appear only for genuinely long loads; small projects never flash it.
+	loadProgress_->setMinimumDuration(250);
+	loadProgress_->setAutoClose(false);
+	loadProgress_->setAutoReset(false);
+	loadProgress_->setCancelButton(nullptr);
+	loadProgress_->setValue(0);
+	projectLoading_ = true;
+	if (assetsPage_) {
+		assetsPage_->SetLoading(true);
+		assetsPage_->SetProgressCallback(
+			[this](int value, int maximum, const QString& step) {
+				UpdateLoading(step, value, maximum);
+			});
+	}
+}
+
+void MainWindow::UpdateLoading(const QString& step, int value, int maximum) {
+	if (!loadProgress_) return;
+	const int max = qMax(1, maximum);
+	loadProgress_->setLabelText(step);
+	loadProgress_->setMaximum(max);
+	loadProgress_->setValue(qMin(value, max));
+	// Repaint the dialog and keep the UI thread pumping (without delivering
+	// user input, so clicks cannot re-enter the load) - the window stays
+	// responsive instead of hanging on big media loads.
+	QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+}
+
+void MainWindow::EndLoading() {
+	if (assetsPage_) {
+		assetsPage_->SetProgressCallback(nullptr);
+		assetsPage_->SetLoading(false);
+	}
+	projectLoading_ = false;
+	if (loadProgress_) {
+		loadProgress_->close();
+		delete loadProgress_;
+		loadProgress_ = nullptr;
+	}
+}
+
 void MainWindow::LoadProjectPath(const Path& path) {
+	BeginLoading(QStringLiteral("Loading project..."));
+	UpdateLoading(QStringLiteral("Loading project file..."), 0, 1);
 	if (!controller_.LoadProject(path)) {
+		EndLoading();
 		QMessageBox::warning(this, "Open Project",
 							 "Could not open the selected project file.");
 		return;
 	}
+	UpdateLoading(QStringLiteral("Loading project file..."), 1, 1);
 	ApplyDefaultSdkDirs(controller_);
 	projectPath_ = path;
 	projectDirty_ = false;
@@ -565,14 +755,18 @@ void MainWindow::LoadProjectPath(const Path& path) {
 	UpdateSessionPath();
 	session_ = std::make_unique<ai::GenerationSession>(*pipeline_);
 	hasGenerated_ = false; // LoadSession re-derives it from this project's variations
+	UpdateLoading(QStringLiteral("Loading assets and generated images..."), 0, 1);
 	LoadSession();
+	UpdateLoading(QStringLiteral("Building variation thumbnails..."), 0, 1);
 	RebuildVariationList(false);
 	RefreshDesigner();
 	RefreshSetup();
+	UpdateLoading(QStringLiteral("Building asset gallery..."), 0, 1);
 	RefreshAssets();
 	if (providerPage_) providerPage_->RefreshStatus();
 	ShowPage(0);
 	UpdateWindowTitle();
+	EndLoading();
 	SetStatus("Opened project");
 }
 
@@ -672,6 +866,7 @@ void MainWindow::SelectVariation(int row) {
 	if (!var) return;
 	session_->Select(var->id);
 	controller_.SetAeu(var->tree);
+	if (setupPage_) setupPage_->SetParameters(controller_.GetAeu());
 	// Restore the size preset this variation was created with so the next
 	// generation defaults to the same preset/custom size (the user can still
 	// pick a different one).
@@ -693,6 +888,8 @@ void MainWindow::BuildSetupPage() {
 			&MainWindow::OnSettingsChanged);
 	connect(setupPage_, &SetupPage::browseProjectFolderRequested, this,
 			&MainWindow::OnBrowseProjectFolder);
+	connect(setupPage_, &SetupPage::vst3SdkDownloadRequested, this,
+			&MainWindow::OnDownloadVst3Sdk);
 }
 
 void MainWindow::SyncAssetsContext() {
@@ -729,6 +926,8 @@ Path MainWindow::UiGenerationRoot() {
 }
 
 void MainWindow::ReloadAssetsFromDisk() {
+	if (projectLoading_) return; // a load is running; it sees current disk state
+	BeginLoading(QStringLiteral("Loading assets..."));
 	SyncAssetsContext();
 	if (assetsPage_) {
 		assetsPage_->LoadBackgrounds();
@@ -736,6 +935,7 @@ void MainWindow::ReloadAssetsFromDisk() {
 		assetsPage_->LoadCustomElements();
 	}
 	ReloadVariationImages();
+	EndLoading();
 }
 
 void MainWindow::BuildAssetsPage() {
@@ -757,6 +957,7 @@ void MainWindow::BuildAssetsPage() {
 							  Qs(r.Error().Message()));
 					return;
 				}
+				if (setupPage_) setupPage_->SetParameters(controller_.GetAeu());
 				// Auto-save so the imported layout survives without a
 				// manual Save step (only possible once the project has
 				// a file path; unsaved projects stay dirty).
@@ -915,12 +1116,15 @@ static Path FindClapIncludeDir() {
 	return Path();
 }
 
-// Locate ae_ui_slice.exe next to the Designer app so exports can copy it
+// Locate ae_ui_slice next to the Designer app so exports can copy it
 // into the bundle (tools/) for AI assistants in the IDE workspace.
-// Empty when not found.
+// Empty when not found (the tool is Windows-only for now).
 static Path FindSliceToolPath() {
-	const QString candidate = QCoreApplication::applicationDirPath() +
-							  QStringLiteral("/ae_ui_slice.exe");
+	QString candidate = QCoreApplication::applicationDirPath() +
+						QStringLiteral("/ae_ui_slice");
+#if defined(Q_OS_WIN)
+	candidate += QStringLiteral(".exe");
+#endif
 	if (QFileInfo::exists(candidate)) return Path(candidate.toStdString());
 	return Path();
 }
@@ -1027,6 +1231,231 @@ void MainWindow::OnBrowseProjectFolder() {
 	if (chosen.isEmpty()) return;
 	// Fires textChanged -> OnSettingsChanged stores it (and clears the IDE lock).
 	if (setupPage_) setupPage_->SetProjectFolderText(chosen);
+}
+
+void MainWindow::OnDownloadVst3Sdk() {
+	if (sdkDlActive_) return;
+	const QString target = DownloadedVst3SdkDir();
+	// Bundled with the installer (or downloaded earlier, or a repo checkout
+	// in dev builds): nothing to download - just point the project at it.
+	const QString existing = FindVst3SdkDir();
+	if (!existing.isEmpty()) {
+		if (setupPage_) setupPage_->SetVst3SdkDirText(existing);
+		QMessageBox::information(
+			this, QStringLiteral("VST3 SDK"),
+			QStringLiteral("The VST3 SDK is already installed at:\n%1\n\n"
+						   "It has been set as this project's VST3 SDK dir.")
+				.arg(existing));
+		return;
+	}
+	const auto answer = QMessageBox::question(
+		this, QStringLiteral("Download VST3 SDK"),
+		QStringLiteral("Download the Steinberg VST3 SDK (%1) from GitHub?\n\n"
+					   "%2 archives (about 80 MB) will be downloaded and "
+					   "assembled into:\n%3\n\n"
+					   "The VST3 SDK is (c) Steinberg Media Technologies "
+					   "GmbH, licensed under GPLv3 (see LICENSE.txt in the "
+					   "SDK).")
+			.arg(QString::fromLatin1(kVst3SdkTag))
+			.arg(kNumVst3SdkParts)
+			.arg(target));
+	if (answer != QMessageBox::Yes) return;
+
+	if (!sdkNet_) {
+		sdkNet_ = new QNetworkAccessManager(this);
+		connect(sdkNet_, &QNetworkAccessManager::finished, this,
+				[this](QNetworkReply* reply) {
+					HandleVst3SdkPartFinished(reply);
+				});
+	}
+	sdkDlTempDir_ = QStandardPaths::writableLocation(
+						QStandardPaths::TempLocation) +
+					QStringLiteral("/audioEngineX-vst3sdk");
+	QDir(sdkDlTempDir_).removeRecursively();
+	QDir().mkpath(sdkDlTempDir_);
+	sdkDlIndex_ = 0;
+	sdkDlActive_ = true;
+	sdkDlProgress_ = new QProgressDialog(
+		QStringLiteral("Downloading VST3 SDK..."), QStringLiteral("Cancel"),
+		0, kNumVst3SdkParts, this);
+	sdkDlProgress_->setWindowTitle(QStringLiteral("audioEngine X"));
+	sdkDlProgress_->setWindowModality(Qt::ApplicationModal);
+	sdkDlProgress_->setMinimumDuration(0);
+	sdkDlProgress_->setAutoClose(false);
+	sdkDlProgress_->setAutoReset(false);
+	connect(sdkDlProgress_, &QProgressDialog::canceled, this, [this] {
+		if (sdkDlReply_) sdkDlReply_->abort();
+	});
+	StartNextVst3SdkPart();
+}
+
+void MainWindow::StartNextVst3SdkPart() {
+	if (!sdkDlActive_) return;
+	if (sdkDlIndex_ >= kNumVst3SdkParts) {
+		FinishVst3SdkDownload(true, QString());
+		return;
+	}
+	const Vst3SdkPart& part = kVst3SdkParts[sdkDlIndex_];
+	if (sdkDlProgress_) {
+		sdkDlProgress_->setLabelText(
+			QStringLiteral("Downloading %1 (%2 of %3)...")
+				.arg(QString::fromLatin1(part.repo))
+				.arg(sdkDlIndex_ + 1)
+				.arg(kNumVst3SdkParts));
+		sdkDlProgress_->setValue(sdkDlIndex_);
+	}
+	const QUrl url(QStringLiteral(
+					   "https://github.com/steinbergmedia/%1/archive/refs/"
+					   "tags/%2.zip")
+					   .arg(QString::fromLatin1(part.repo),
+							QString::fromLatin1(kVst3SdkTag)));
+	QNetworkRequest request(url);
+	request.setHeader(QNetworkRequest::UserAgentHeader,
+					  QStringLiteral("audioEngineX-Designer"));
+	sdkDlReply_ = sdkNet_->get(request);
+}
+
+void MainWindow::HandleVst3SdkPartFinished(QNetworkReply* reply) {
+	if (!sdkDlActive_) {
+		reply->deleteLater();
+		return;
+	}
+	sdkDlReply_ = nullptr;
+	const bool cancelled = sdkDlProgress_ && sdkDlProgress_->wasCanceled();
+	if (reply->error() != QNetworkReply::NoError) {
+		const QString err = reply->errorString();
+		reply->deleteLater();
+		FinishVst3SdkDownload(
+			false, cancelled ? QStringLiteral("cancelled") : err);
+		return;
+	}
+	const Vst3SdkPart& part = kVst3SdkParts[sdkDlIndex_];
+	const QString zipPath =
+		sdkDlTempDir_ + QStringLiteral("/") +
+		QString::fromLatin1(part.repo) + QStringLiteral(".zip");
+	QFile file(zipPath);
+	if (!file.open(QIODevice::WriteOnly) ||
+		file.write(reply->readAll()) < 0) {
+		reply->deleteLater();
+		FinishVst3SdkDownload(
+			false, QStringLiteral("Could not write %1").arg(zipPath));
+		return;
+	}
+	file.close();
+	reply->deleteLater();
+	++sdkDlIndex_;
+	if (sdkDlProgress_) sdkDlProgress_->setValue(sdkDlIndex_);
+	StartNextVst3SdkPart();
+}
+
+void MainWindow::FinishVst3SdkDownload(bool success, const QString& error) {
+	const bool cancelled = error == QStringLiteral("cancelled");
+	sdkDlActive_ = false;
+	sdkDlReply_ = nullptr;
+	if (sdkDlProgress_) {
+		sdkDlProgress_->close();
+		delete sdkDlProgress_;
+		sdkDlProgress_ = nullptr;
+	}
+	const QString tempDir = sdkDlTempDir_;
+	if (!success) {
+		QDir(tempDir).removeRecursively();
+		if (cancelled) {
+			SetStatus(QStringLiteral("VST3 SDK download cancelled"));
+		} else {
+			QMessageBox::warning(
+				this, QStringLiteral("VST3 SDK download failed"),
+				QStringLiteral("The download did not complete:\n%1\n\n"
+							   "Check your internet connection and try "
+							   "again.")
+					.arg(error));
+		}
+		return;
+	}
+
+	// Extract every archive and assemble the SDK tree: the root archive
+	// becomes the SDK root, each submodule archive replaces the matching
+	// (empty) submodule directory inside it.
+	const QString target = DownloadedVst3SdkDir();
+	auto* progress = new QProgressDialog(
+		QStringLiteral("Extracting VST3 SDK..."), QString(), 0,
+		kNumVst3SdkParts, this);
+	progress->setWindowTitle(QStringLiteral("audioEngine X"));
+	progress->setWindowModality(Qt::ApplicationModal);
+	progress->setMinimumDuration(0);
+	progress->setAutoClose(false);
+	progress->setAutoReset(false);
+	progress->setCancelButton(nullptr);
+
+	QString failError;
+	QDir(target).removeRecursively();
+	QDir().mkpath(QFileInfo(target).absolutePath());
+	for (int i = 0; i < kNumVst3SdkParts && failError.isEmpty(); ++i) {
+		const Vst3SdkPart& part = kVst3SdkParts[i];
+		progress->setLabelText(
+			QStringLiteral("Extracting %1 (%2 of %3)...")
+				.arg(QString::fromLatin1(part.repo))
+				.arg(i + 1)
+				.arg(kNumVst3SdkParts));
+		progress->setValue(i);
+		QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+		const QString extractDir = tempDir + QStringLiteral("/extract/") +
+								   QString::fromLatin1(part.repo);
+		const QString zipPath = tempDir + QStringLiteral("/") +
+								QString::fromLatin1(part.repo) +
+								QStringLiteral(".zip");
+		QString err;
+		if (!ExtractZipFile(zipPath, extractDir, err)) {
+			failError = err;
+			break;
+		}
+		// GitHub archives wrap contents in one top-level folder.
+		const QStringList subdirs = QDir(extractDir)
+										.entryList(QDir::Dirs |
+													QDir::NoDotAndDotDot);
+		const QString top = subdirs.size() == 1
+								? extractDir + QStringLiteral("/") +
+									  subdirs.first()
+								: extractDir;
+		const QString dest = part.dest[0] == '\0'
+								 ? target
+								 : target + QStringLiteral("/") +
+									   QString::fromLatin1(part.dest);
+		if (part.dest[0] != '\0') QDir(dest).removeRecursively();
+		if (!CopyTreeRecursive(Path(top.toStdString()),
+							   Path(dest.toStdString()))) {
+			failError = QStringLiteral("Could not assemble %1")
+							.arg(QString::fromLatin1(part.repo));
+		}
+	}
+	progress->close();
+	delete progress;
+	QDir(tempDir).removeRecursively();
+
+	const bool assembled =
+		QFileInfo::exists(target + QStringLiteral("/CMakeLists.txt")) &&
+		QFileInfo::exists(target + QStringLiteral("/public.sdk"));
+	if (!failError.isEmpty() || !assembled) {
+		QDir(target).removeRecursively();
+		QMessageBox::warning(
+			this, QStringLiteral("VST3 SDK download failed"),
+			QStringLiteral("The SDK could not be assembled:\n%1\n\n"
+						   "Try again, or download the SDK manually from "
+						   "https://github.com/steinbergmedia/vst3sdk and "
+						   "set its folder above.")
+				.arg(failError.isEmpty()
+						 ? QStringLiteral("Incomplete SDK tree")
+						 : failError));
+		return;
+	}
+	if (setupPage_)
+		setupPage_->SetVst3SdkDirText(QDir::cleanPath(target));
+	SetStatus(QStringLiteral("VST3 SDK installed to %1").arg(target));
+	QMessageBox::information(
+		this, QStringLiteral("VST3 SDK ready"),
+		QStringLiteral("The VST3 SDK has been installed to:\n%1\n\n"
+					   ".vst3 builds are now enabled for this project.")
+			.arg(target));
 }
 
 void MainWindow::EnsureVsCodeExtensions(const QString& codeExe) {
@@ -1338,6 +1767,7 @@ void MainWindow::RefreshSetup() {
 	UpdateProjectFileWatcher();
 	if (!setupPage_) return;
 	setupPage_->LoadFromProject(controller_.GetProject());
+	setupPage_->SetParameters(controller_.GetAeu());
 
 	// Restore the launcher selection from the project's saved IDE so a
 	// project set up for VS Code shows "Launch Visual Studio Code" on open
@@ -1360,7 +1790,8 @@ void MainWindow::UpdateProjectFileWatcher() {
 		connect(projectWatcher_, &QFileSystemWatcher::fileChanged, this,
 				&MainWindow::OnProjectFileChangedExternally);
 	}
-	projectWatcher_->removePaths(projectWatcher_->files());
+	const QStringList watchedFiles = projectWatcher_->files();
+	if (!watchedFiles.isEmpty()) projectWatcher_->removePaths(watchedFiles);
 	if (!projectPath_.Empty())
 		projectWatcher_->addPath(
 			QString::fromUtf8(projectPath_.ToString().CStr()));
@@ -1406,6 +1837,9 @@ void MainWindow::RefreshAssets() {
 	QString proj = Qs(controller_.GetProject().description.name).trimmed();
 	if (proj.isEmpty()) proj = QStringLiteral("Untitled");
 	for (usize i = 0; i < n; ++i) {
+		if (loadProgress_)
+			UpdateLoading(QStringLiteral("Building asset gallery..."),
+						  static_cast<int>(i + 1), static_cast<int>(n));
 		const ai::Variation* var = session_->VariationAt(i);
 		if (!var) continue;
 		// Skip blank variations (no decodable image, e.g. a leftover stub
@@ -1617,6 +2051,10 @@ void MainWindow::ReloadVariationImages() {
 				 QStringLiteral("_"));
 	const std::string stem = name.toStdString();
 	for (usize i = 0; i < session_->NumVariations(); ++i) {
+		if (loadProgress_)
+			UpdateLoading(QStringLiteral("Loading generated images..."),
+						  static_cast<int>(i + 1),
+						  static_cast<int>(session_->NumVariations()));
 		const ai::Variation* var = session_->VariationAt(i);
 		if (!var) continue;
 		for (const char* ext : { "png", "jpg" }) {
@@ -2056,6 +2494,9 @@ void MainWindow::RebuildVariationList(bool selectNewest) {
 	std::vector<DesignerPage::VariationCard> cards;
 	const usize n = session_->NumVariations();
 	for (usize i = n; i-- > 0;) {
+		if (loadProgress_)
+			UpdateLoading(QStringLiteral("Building variation thumbnails..."),
+						  static_cast<int>(n - i), static_cast<int>(n));
 		const ai::Variation* var = session_->VariationAt(i);
 		if (!var) continue;
 
@@ -2187,6 +2628,41 @@ void MainWindow::OnSettingsChanged() {
 
 	// Keep the Identity "Formats" summary label in sync with the checkboxes.
 	setupPage_->SetFormatsSummary(desc);
+
+	// Parameter ranges: write the SetupPage edits back into the knob/slider
+	// nodes (tree order, mirroring the export collection). Default is a
+	// real-world value in the UI; the node stores it normalized.
+	if (setupPage_) {
+		const auto edits = setupPage_->ParameterEdits();
+		if (!edits.empty()) {
+			std::vector<ae::AeuNode*> order;
+			std::vector<ae::AeuNode*> stack{&controller_.GetAeu().root};
+			while (!stack.empty()) {
+				ae::AeuNode* n = stack.back();
+				stack.pop_back();
+				order.push_back(n);
+				for (auto it = n->children.rbegin(); it != n->children.rend();
+					 ++it)
+					stack.push_back(&*it);
+			}
+			std::size_t idx = 0;
+			for (ae::AeuNode* n : order) {
+				if (idx >= edits.size()) break;
+				if (n->kind != ae::AeuNodeKind::Knob &&
+					n->kind != ae::AeuNodeKind::Slider)
+					continue;
+				const auto& e = edits[idx++];
+				n->text = ae::String(e.name.toStdString());
+				n->minValue = static_cast<ae::f32>(e.minValue);
+				n->maxValue = static_cast<ae::f32>(e.maxValue);
+				n->unit = ae::String(e.unit.toStdString());
+				const double norm =
+					n->ToNormalized(static_cast<ae::f32>(e.defaultValue));
+				n->defaultValue = static_cast<ae::f32>(
+					norm < 0.0 ? 0.0 : (norm > 1.0 ? 1.0 : norm));
+			}
+		}
+	}
 
 	// The library file is keyed by project name; retarget it and re-save so the
 	// history stays with the project after a rename.

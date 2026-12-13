@@ -45,6 +45,9 @@ class QStackedWidget;
 class QVBoxLayout;
 class QHBoxLayout;
 class QWidget;
+class QNetworkAccessManager;
+class QNetworkReply;
+class QProgressDialog;
 class QScrollArea;
 class QSpinBox;
 class QCheckBox;
@@ -86,6 +89,7 @@ private slots:
 	void OnTestProvider();      // AI Provider: validate the key via Fal.ai
 	void OnLaunchIde();         // Exporter: export the bundle and open the chosen IDE
 	void OnBrowseProjectFolder(); // Plugin Setup: pick the project folder
+	void OnDownloadVst3Sdk();     // Plugin Setup: first-run VST3 SDK downloader
 
 	// Project lifecycle (File menu) - thin slots over DesignerController.
 	void OnNewProject();        // prompt for a name, start a fresh project
@@ -147,6 +151,13 @@ void SyncAssetsContext();     // push project path/name into the Assets page
 	// beside-.aeproj library into the project folder on first use) and
 	// reload every gallery + the variation images from disk.
 	void ReloadAssetsFromDisk();
+	// Loading progress dialog: shown while a big project/assets load runs
+	// (many image decodes on the UI thread). Begin/Update/End bracket the
+	// load; UpdateLoading advances the bar and pumps events (user input
+	// excluded) so the window stays responsive instead of hanging.
+	void BeginLoading(const QString& title);
+	void UpdateLoading(const QString& step, int value, int maximum);
+	void EndLoading();
 	void SelectVariation(int row);   // load a variation into the controller
 	void RebuildVariationList(bool selectNewest); // refill the carousel
 
@@ -175,6 +186,19 @@ void SyncAssetsContext();     // push project path/name into the Assets page
 	Path projectPath_;            // empty until the project is saved once
 	bool projectDirty_ = false;   // unsaved changes since last save/load
 	QFileSystemWatcher* projectWatcher_ = nullptr; // external .aeproj edits (AI in IDE)
+	QProgressDialog* loadProgress_ = nullptr; // shown during big project loads
+	bool projectLoading_ = false; // true between BeginLoading/EndLoading
+
+	// VST3 SDK first-run downloader state (sequential tag-zip downloads).
+	QNetworkAccessManager* sdkNet_ = nullptr;
+	QNetworkReply* sdkDlReply_ = nullptr;
+	QProgressDialog* sdkDlProgress_ = nullptr;
+	QString sdkDlTempDir_;
+	int sdkDlIndex_ = 0;
+	bool sdkDlActive_ = false;
+	void StartNextVst3SdkPart();
+	void HandleVst3SdkPartFinished(QNetworkReply* reply);
+	void FinishVst3SdkDownload(bool success, const QString& error);
 
 	// BYOK Fal.ai connection (owned here; the pipeline holds a reference).
 	std::unique_ptr<ai::IHttpClient> http_;

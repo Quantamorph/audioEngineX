@@ -38,6 +38,12 @@ Testing/
 Thumbs.db
 Desktop.ini
 
+# Installer build artifacts (packaging/windows: stage tree, compiled
+# setup, downloaded VC++ redistributable - all produced by CI/local builds)
+/packaging/windows/stage/
+/packaging/windows/Output/
+/packaging/windows/vc_redist.x64.exe
+
 # Root-level generated/scratch (VS folder-open output, session scratch, logs)
 /*.aigen
 /*.log

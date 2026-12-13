@@ -107,6 +107,7 @@ protected:
 
 private:
 	void OnCustomRatioChanged(); // custom width/height edited
+	void UpdateCustomSizeHint(); // below-minimum warning under the W/H fields
 	void OnModelChanged();       // swap preset grid exact <-> nano ratios
 	void RebuildPresetGrid();    // rebuild preset boxes for the active mode
 	QWidget* MakeSlot(const QString& caption, const QString& tip, int row,
@@ -136,6 +137,7 @@ private:
 	QPushButton* customTitle_ = nullptr; // "Custom" toggle above the W/H fields
 	QLineEdit* customWEdit_ = nullptr;
 	QLineEdit* customHEdit_ = nullptr;
+	QLabel* customSizeHint_ = nullptr; // AI-model minimum-size warning
 	int selectedRatio_ = kDefaultRatioIndex; // index into the preset ratio table
 	bool customRatio_ = false;   // true when the Custom row is active
 	// Nano-banana mode: the grid shows that model's fixed ratios at 1K instead

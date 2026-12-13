@@ -248,6 +248,13 @@ static const RatioPreset kRatios[] = {
 };
 static constexpr int kCustomRatioIndex = 20;
 
+// AI model (gpt-image-2) size limits enforced by FalImageProvider: each edge
+// is rounded to a multiple of 16 within [16, 3840] and the total pixel count
+// must stay within [655360, 8294400]; smaller requests are scaled up to the
+// minimum pixel budget (preserving aspect) before sending.
+static constexpr double kMinModelPixels = 655360.0;
+static constexpr int kMinModelEdge = 16;
+
 // nano-banana-3 accepts only fixed aspect ratios at a resolution tier (no exact
 // pixel sizes), so in nano mode the grid shows its allowed ratios at the locked
 // 1K tier: label + true 1K output dimensions per Google's table. The extreme
@@ -438,6 +445,15 @@ DesignerPage::DesignerPage(QWidget* parent)
 	customRow->addWidget(customHEdit_);
 	customRow->addStretch();
 	customCol->addLayout(customRow);
+	// Below-minimum warning for custom sizes (shown by UpdateCustomSizeHint
+	// while the typed W x H is under the AI model's minimum).
+	customSizeHint_ = new QLabel(customBox);
+	customSizeHint_->setWordWrap(true);
+	customSizeHint_->setAlignment(Qt::AlignHCenter);
+	customSizeHint_->setStyleSheet(
+		"QLabel { background:transparent; color:#b3261e; font-size:11px; }");
+	customSizeHint_->setVisible(false);
+	customCol->addWidget(customSizeHint_);
 	ratioCol->addWidget(customBox);
 
 	centerRow->addWidget(ratioCard, 0, Qt::AlignTop);
@@ -768,6 +784,7 @@ void DesignerPage::OnRatioSelected(int index) {
 		QAbstractButton* btn = ratioGroup_->button(index);
 		if (btn && !btn->isChecked()) btn->setChecked(true);
 	}
+	UpdateCustomSizeHint();
 	ApplyConceptPreview();
 }
 
@@ -785,7 +802,31 @@ void DesignerPage::OnCustomRatioChanged() {
 			if (customBtn) customBtn->setChecked(true);
 		}
 	}
+	UpdateCustomSizeHint();
 	ApplyConceptPreview();
+}
+
+void DesignerPage::UpdateCustomSizeHint() {
+	if (!customSizeHint_) return;
+	QString msg;
+	if (customRatio_ && !nanoMode_ && customWEdit_ && customHEdit_) {
+		const double w = customWEdit_->text().toDouble();
+		const double h = customHEdit_->text().toDouble();
+		if (w > 0.0 && h > 0.0) {
+			if (w < kMinModelEdge || h < kMinModelEdge) {
+				msg = QStringLiteral(
+					"Too small for the AI model: each side must be at least "
+					"16 px.");
+			} else if (w * h < kMinModelPixels) {
+				msg = QStringLiteral(
+					"Too small for the AI model: minimum total size is "
+					"655,360 pixels (e.g. 816 \u00D7 816). Smaller sizes are "
+					"scaled up automatically.");
+			}
+		}
+	}
+	customSizeHint_->setText(msg);
+	customSizeHint_->setVisible(!msg.isEmpty());
 }
 
 bool DesignerPage::IsNanoModel() const {
