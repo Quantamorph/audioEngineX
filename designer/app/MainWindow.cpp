@@ -441,9 +441,9 @@ public:
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
 	// Window icon in the title bar (left of "<Project> - audioEngine"): the
-	// AEX core logo mark from the app resources (assets/AEX_CORE_FILL.svg).
+	// AEX core logo mark from the app resources (assets/AEX_CORE.svg).
 	{
-		QSvgRenderer renderer(QStringLiteral(":/assets/AEX_CORE_FILL.svg"));
+		QSvgRenderer renderer(QStringLiteral(":/assets/AEX_CORE.svg"));
 		if (renderer.isValid()) {
 			const QSizeF vb = renderer.viewBoxF().size();
 			QIcon icon;

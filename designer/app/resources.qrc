@@ -1,6 +1,6 @@
 <RCC>
 	<qresource prefix="/">
 		<file>assets/audioEngineX.svg</file>
-		<file>assets/AEX_CORE_FILL.svg</file>
+		<file>assets/AEX_CORE.svg</file>
 	</qresource>
 </RCC>
