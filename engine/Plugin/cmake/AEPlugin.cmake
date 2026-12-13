@@ -652,6 +652,11 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 						foreach(_f IN LISTS _au_hdr_found)
 							get_filename_component(_d "${_f}" DIRECTORY)
 							list(APPEND _au_inc_dirs "${_d}")
+							# apple/AudioUnitSDK headers include
+							# <AudioUnitSDK/...>, so the parent dir
+							# (e.g. include/) must be searchable too.
+							get_filename_component(_p "${_d}" DIRECTORY)
+							list(APPEND _au_inc_dirs "${_p}")
 						endforeach()
 					endforeach()
 					if(EXISTS "${AE_AU_SDK_DIR}/CoreAudio/Public")
