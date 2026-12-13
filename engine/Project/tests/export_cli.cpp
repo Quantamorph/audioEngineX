@@ -33,6 +33,8 @@ int main(int argc, char** argv) {
 	req.project.description.vst3Category = "Fx";
 	req.project.description.aaxCategory = "Effect";
 	req.project.description.auExportPrefix = "_CiShot";
+	req.project.description.auSubtype = "CiSh";
+	req.project.description.teamId = "AE00000000";
 	req.project.description.numInputs = 2;
 	req.project.description.numOutputs = 2;
 	req.project.description.isSynth = false;
