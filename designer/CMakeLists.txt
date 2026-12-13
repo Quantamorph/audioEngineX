@@ -7,7 +7,15 @@
 # This whole module is opt-in via AE_BUILD_DESIGNER (default OFF) so the engine
 # itself never links Qt.
 
-# UI slicing utility (manifest-driven control extraction; Windows/GDI+).
+if(APPLE)
+	# QtGui still declares the legacy AGL framework, which newer macOS
+	# SDKs no longer stub - let ld also search the system frameworks
+	# (where AGL still ships at runtime) so linking succeeds. Must come
+	# before any target definitions to apply directory-wide.
+	add_link_options("-Wl,-F/System/Library/Frameworks")
+endif()
+
+# UI slicing utility (manifest-driven control extraction).
 add_subdirectory(tools/ui_slice)
 
 # --- Qt-free designer core (always available when the module is enabled) ---

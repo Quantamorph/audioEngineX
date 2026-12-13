@@ -357,14 +357,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/Qt
-          key: qt-mac-qtsvg-v1
+          key: qt-mac-qtsvg-v2
 
       - name: Install Qt via aqtinstall
         if: steps.qt-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           python -m pip install --upgrade pip aqtinstall
-          for ver_arch in "6.8.1 clang_64" "6.8.0 clang_64" "6.7.3 clang_64"; do
+          for ver_arch in "6.10.1 clang_64" "6.10.0 clang_64" "6.9.3 clang_64" "6.9.2 clang_64" "6.9.1 clang_64" "6.9.0 clang_64" "6.8.1 clang_64"; do
             set -- $ver_arch
             echo "=== Trying Qt $1 $2 ==="
             if python -m aqt install-qt mac desktop "$1" "$2" -m qtsvg --outputdir "$RUNNER_TEMP/Qt"; then

@@ -59,10 +59,14 @@ void TestBuildFromAeu() {
 	// Label child.
 	Check(dynamic_cast<gui::Label*>(root->Children()[1]) != nullptr, "label widget type");
 
-	// Rebuild replaces the tree (old one destroyed).
+	// Rebuild replaces the tree (old one destroyed). Note: the new root
+	// may reuse the freed allocation's address (glibc does), so pointer
+	// inequality is not asserted - replacement is proven by WidgetRoot
+	// tracking the returned pointer and the tree being rebuilt.
 	gui::Widget* root2 = c.BuildWidgetTree();
-	Check(root2 != nullptr && root2 != root, "rebuild new root");
+	Check(root2 != nullptr, "rebuild new root");
 	Check(c.WidgetRoot() == root2, "root updated");
+	Check(root2->Children().size() == 2, "rebuilt tree has children");
 }
 
 void TestUnboundControl() {
