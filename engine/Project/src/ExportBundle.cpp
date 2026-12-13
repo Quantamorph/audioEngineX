@@ -729,9 +729,10 @@ String AiInstructionsMd(const ExportRequest& req,
 	s += "  (CPU raster or GPU) for anti-aliased curves/text, then blit.\n";
 	s += "  The standalone bundle intentionally has no Skia dependency so\n";
 	s += "  it builds anywhere with only the CLAP/VST3 headers.\n";
-	s += "- **AAX/AU**: not covered by the scaffold (AAX GUI pages and AU\n";
-	s += "  Cocoa views are separate systems); the audio/parameter code is\n";
-	s += "  shared, so only the view layer remains to be added.\n\n";
+	s += "- **AAX/AU**: custom editors are included (AAX client GUI on\n";
+	s += "  Windows/macOS, AU Cocoa view on macOS) reusing the same\n";
+	s += "  PaintAeEditor scaffold; hosts fall back to their generic\n";
+	s += "  editors if the custom view cannot be created.\n\n";
 	s += "## UI asset library (`UI Generation/`)\n\n";
 	s += "The Designer keeps the visual assets for this plugin in\n";
 	s += "`UI Generation/` next to this file:\n\n";
@@ -1106,8 +1107,10 @@ String ReadmeBuildMd(const ExportRequest& req) {
 	s += "falls back to a stub and hosts show generic sliders (audio\n";
 	s += "still works). Headless check on any platform: run the standalone\n";
 	s += "app with `AE_EDITOR_SCREENSHOT=<path.png>`.\n";
-	s += "AAX/AU use their hosts' own GUI systems and are not covered by\n";
-	s += "the scaffold. The scaffold also includes a live spectrum\n";
+	s += "AAX (Windows/macOS) and AU (macOS) hosts get custom editor\n";
+	s += "views from the same scaffold (AAX client GUI / AU Cocoa view);\n";
+	s += "if a host cannot create the view it falls back to its generic\n";
+	s += "editor. The scaffold also includes a live spectrum\n";
 	s += "analyzer (bottom strip, 48 log bands) and L/R peak+RMS meters\n";
 	s += "(right strip), fed from the audio thread via a lock-free ring\n";
 	s += "buffer with the FFT running on the GUI thread. To build a real\n";
@@ -1239,7 +1242,7 @@ String PluginEntrySource(const ExportRequest& req) {
 #include <cstdio>
 #include <cstring>
 #include <vector>
-#if defined(AE_FORMAT_CLAP) || defined(AE_FORMAT_VST3) || defined(AE_FORMAT_STANDALONE)
+#if defined(AE_FORMAT_CLAP) || defined(AE_FORMAT_VST3) || defined(AE_FORMAT_AAX) || defined(AE_FORMAT_AU) || defined(AE_FORMAT_STANDALONE)
 #include <atomic>
 #include <complex>
 #include <memory>
@@ -1316,7 +1319,7 @@ struct TemplateSynth {
 
 } // namespace
 
-#if defined(AE_FORMAT_CLAP) || defined(AE_FORMAT_VST3) || defined(AE_FORMAT_STANDALONE)
+#if defined(AE_FORMAT_CLAP) || defined(AE_FORMAT_VST3) || defined(AE_FORMAT_AAX) || defined(AE_FORMAT_AU) || defined(AE_FORMAT_STANDALONE)
 // ---------------------------------------------------------------------------
 // Minimal plugin editor (scaffold)
 // ---------------------------------------------------------------------------
@@ -2337,6 +2340,14 @@ inline void AeEditorReplayCg(CGContextRef ctx, const AeEditorCanvas& canvas,
 	self = [super initWithFrame:frame];
 	if (self) _state = state;
 	return self;
+}
+- (void)setFrameSize:(NSSize)size {
+	[super setFrameSize:size];
+	AeEditorState* st = static_cast<AeEditorState*>(_state);
+	if (st && size.width > 0 && size.height > 0) {
+		st->width = static_cast<int>(size.width);
+		st->height = static_cast<int>(size.height);
+	}
 }
 - (BOOL)acceptsFirstResponder {
 	return YES;
@@ -4100,6 +4111,7 @@ END_FACTORY
 #include "AAX_IEffectDescriptor.h"
 #include "AAX_IPropertyMap.h"
 #include "AAX_CEffectParameters.h"
+#include "AAX_CEffectGUI.h"
 #include "AAX_IMIDINode.h"
 #include "AAX_CParameter.h"
 #include "AAX_CBinaryTaperDelegate.h"
@@ -4248,6 +4260,127 @@ private:
 	}
 };
 
+// Custom AAX editor: hosts the shared AeEditorState scaffold in a native
+// view inside the host's view container. Parameters go through
+// AAX_IEffectParameters (normalized + touch/release gestures) so host
+// automation stays in sync; the page table remains the fallback when
+// the host cannot create the view. Windows/macOS only - on Linux no
+// GUI proc is registered and hosts use the generic page GUI.
+class AeAaxGUI final : public AAX_CEffectGUI {
+public:
+	AeAaxGUI() = default;
+	~AeAaxGUI() AAX_OVERRIDE {
+		DeleteViewContainer();
+		delete state_;
+	}
+
+	static AAX_IEffectGUI* AAX_CALLBACK Create() {
+		return new AeAaxGUI();
+	}
+
+	void CreateViewContents() AAX_OVERRIDE {
+		if (state_) return;
+		state_ = new AeEditorState();
+		state_->title = kPluginName;
+		state_->params.count = kNumParams;
+		state_->params.name = &AeAaxEdName;
+		state_->params.value = &AeAaxEdValue;
+		state_->params.minValue = &AeAaxEdMin;
+		state_->params.maxValue = &AeAaxEdMax;
+		state_->params.setValue = &AeAaxEdSetValue;
+		state_->params.editBegin = &AeAaxEdBegin;
+		state_->params.editEnd = &AeAaxEdEnd;
+		state_->params.assetPath = &AeAssetPathImpl;
+		state_->params.ctx = this;
+	}
+
+	void CreateViewContainer() AAX_OVERRIDE {
+#if defined(_WIN32) || defined(AE_EDITOR_MACOS)
+		if (!state_) CreateViewContents();
+		if (state_ && AeEditorCreateWindow(*state_, GetViewContainerPtr()))
+			AeEditorShowWindow(*state_, true);
+#endif
+	}
+
+	void DeleteViewContainer() AAX_OVERRIDE {
+#if defined(_WIN32) || defined(AE_EDITOR_MACOS)
+		if (state_) AeEditorDestroyWindow(*state_);
+#endif
+	}
+
+	AAX_Result GetViewSize(AAX_Point* oViewSize) const AAX_OVERRIDE {
+		if (!oViewSize) return AAX_ERROR_NULL_OBJECT;
+		const int w = state_ ? state_->width : (kDesignW > 0 ? kDesignW : 640);
+		const int h = state_ ? state_->height : (kDesignH > 0 ? kDesignH : 360);
+		oViewSize->horz = static_cast<float>(w);
+		oViewSize->vert = static_cast<float>(h);
+		return AAX_SUCCESS;
+	}
+
+	AAX_Result ParameterUpdated(AAX_CParamID) AAX_OVERRIDE {
+		if (state_) AeEditorRequestPaint(*state_);
+		return AAX_SUCCESS;
+	}
+
+private:
+	static const char* AeAaxEdName(void* ctx, uint32_t i) {
+		(void)ctx;
+		return i < kNumParams ? kParamNames[i] : "";
+	}
+	static double AeAaxEdValue(void* ctx, uint32_t i) {
+		if (i >= kNumParams) return 0.0;
+		auto* gui = static_cast<AeAaxGUI*>(ctx);
+		if (gui) {
+			if (AAX_IEffectParameters* ep = gui->GetEffectParameters()) {
+				double norm = 0.0;
+				if (ep->GetParameterNormalizedValue(kParamNames[i], &norm) ==
+					AAX_SUCCESS)
+					return kParamMins[i] +
+						   norm * (kParamMaxs[i] - kParamMins[i]);
+			}
+		}
+		return kParamDefaults[i];
+	}
+	static double AeAaxEdMin(void* ctx, uint32_t i) {
+		(void)ctx;
+		return i < kNumParams ? kParamMins[i] : 0.0;
+	}
+	static double AeAaxEdMax(void* ctx, uint32_t i) {
+		(void)ctx;
+		return i < kNumParams ? kParamMaxs[i] : 1.0;
+	}
+	static void AeAaxEdSetValue(void* ctx, uint32_t i, double real) {
+		if (i >= kNumParams) return;
+		auto* gui = static_cast<AeAaxGUI*>(ctx);
+		if (!gui) return;
+		if (AAX_IEffectParameters* ep = gui->GetEffectParameters()) {
+			const double range = kParamMaxs[i] - kParamMins[i];
+			double norm = range != 0.0 ? (real - kParamMins[i]) / range : 0.0;
+			if (norm < 0.0) norm = 0.0;
+			if (norm > 1.0) norm = 1.0;
+			ep->SetParameterNormalizedValue(kParamNames[i], norm);
+		}
+	}
+	static void AeAaxEdBegin(void* ctx, uint32_t i) {
+		if (i >= kNumParams) return;
+		auto* gui = static_cast<AeAaxGUI*>(ctx);
+		if (gui) {
+			if (AAX_IEffectParameters* ep = gui->GetEffectParameters())
+				ep->TouchParameter(kParamNames[i]);
+		}
+	}
+	static void AeAaxEdEnd(void* ctx, uint32_t i) {
+		if (i >= kNumParams) return;
+		auto* gui = static_cast<AeAaxGUI*>(ctx);
+		if (gui) {
+			if (AAX_IEffectParameters* ep = gui->GetEffectParameters())
+				ep->ReleaseParameter(kParamNames[i]);
+		}
+	}
+
+	AeEditorState* state_ = nullptr;
+};
+
 void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc) {
 	AAX_CheckedResult err;
 	err = outDesc->AddAudioIn(eFieldAudioIn);
@@ -4267,7 +4400,7 @@ void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc) {
 	err = properties->AddProperty(AAX_eProperty_ManufacturerID, kAaxManufacturerId);
 	err = properties->AddProperty(AAX_eProperty_ProductID, kAaxProductId);
 	err = properties->AddProperty(AAX_eProperty_CanBypass, true);
-	err = properties->AddProperty(AAX_eProperty_UsesClientGUI, true); // host auto-GUI
+	err = properties->AddProperty(AAX_eProperty_UsesClientGUI, true); // client GUI (custom editor; page table fallback)
 	err = properties->AddProperty(AAX_eProperty_InputStemFormat, @@AAX_STEM_IN@@);
 	err = properties->AddProperty(AAX_eProperty_OutputStemFormat, @@AAX_STEM_OUT@@);
 	err = properties->AddProperty(AAX_eProperty_PlugInID_Native, kAaxPlugInIdNative);
@@ -4297,6 +4430,13 @@ AAX_Result GetEffectDescriptions(AAX_ICollection* outCollection) {
 		err = plugInDescriptor->AddProcPtr(
 			reinterpret_cast<void*>(AeAaxParameters::Create),
 			kAAX_ProcPtrID_Create_EffectParameters);
+#if !defined(__linux__)
+		// Custom editor GUI (Windows/macOS); Linux hosts fall back to
+		// the generic page-table GUI.
+		err = plugInDescriptor->AddProcPtr(
+			reinterpret_cast<void*>(&AeAaxGUI::Create),
+			kAAX_ProcPtrID_Create_EffectGUI);
+#endif
 		err = plugInDescriptor->AddResourceInfo(AAX_eResourceType_PageTable,
 												"@@AAX_PAGES@@");
 		err = outCollection->AddEffect(kPluginId, plugInDescriptor);
@@ -4322,7 +4462,18 @@ AAX_Result GetEffectDescriptions(AAX_ICollection* outCollection) {
 #include <AudioUnit/AudioUnit.h>
 #include "AUBase.h"
 #include "AUEffectBase.h"
+// Classic AudioUnitSDK ships AUMusicDeviceBase (StartNote/StopNote);
+// the apple/AudioUnitSDK repo renamed it to MusicDeviceBase with
+// HandleNoteOn/HandleNoteOff. Support both layouts.
+#if __has_include("AUMusicDeviceBase.h")
 #include "AUMusicDeviceBase.h"
+#define AE_AU_SYNTH_BASE AUMusicDeviceBase
+#define AE_AU_SYNTH_NEW_API 0
+#else
+#include "MusicDeviceBase.h"
+#define AE_AU_SYNTH_BASE MusicDeviceBase
+#define AE_AU_SYNTH_NEW_API 1
+#endif
 
 #include <cstring>
 #include <vector>
@@ -4423,41 +4574,57 @@ private:
 	float mValues[kNumParams > 0 ? kNumParams : 1];
 };
 
-// Synth/MIDI-input AU: AUMusicDeviceBase receives host notes via
-// StartNote/StopNote (dispatched by the base Render before
+// Synth/MIDI-input AU: the music-device base receives host notes
+// (StartNote/StopNote on the classic SDK, HandleNoteOn/HandleNoteOff
+// on apple/AudioUnitSDK; dispatched by the base Render before
 // ProcessBufferLists). Renders the template voice when kIsSynth,
 // otherwise passes input through with the first parameter as gain
 // (same semantics as the CLAP/VST3 templates).
-class AeAUSynth final : public AUMusicDeviceBase {
+class AeAUSynth final : public AE_AU_SYNTH_BASE {
 public:
 	AeAUSynth(AudioComponentInstanceStorage inInstanceStorage)
-		: AUMusicDeviceBase(inInstanceStorage) {
+		: AE_AU_SYNTH_BASE(inInstanceStorage) {
 		for (uint32_t i = 0; i < kNumParams; ++i)
 			mValues[i] = static_cast<float>(kParamDefaults[i]);
 	}
 
 	ComponentResult Initialize() override {
-		return AUMusicDeviceBase::Initialize();
+		return AE_AU_SYNTH_BASE::Initialize();
 	}
 
 	bool SupportsTail() override { return true; }
 	Float64 GetTailTime() override { return 0.0; }
 
-	void StartNote(MusicNoteNumber inNoteNumber,
-				   MusicVelocity inVelocity,
-				   UInt32 /*inInstrumentNumber*/,
-				   UInt32 /*inChannel*/,
-				   MusicTimeStamp /*inNoteDuration*/,
-				   MusicTimeStamp /*inNoteOffset*/) override {
-		mSynth.NoteOn(static_cast<int>(inNoteNumber),
-					  static_cast<float>(inVelocity) / 127.0f);
-	}
+	#if AE_AU_SYNTH_NEW_API
+		OSStatus HandleNoteOn(UInt8 /*inChannel*/, UInt8 inNoteNumber,
+							  UInt8 inVelocity, UInt32 /*inStartFrame*/) override {
+			mSynth.NoteOn(static_cast<int>(inNoteNumber),
+						  static_cast<float>(inVelocity) / 127.0f);
+			return noErr;
+		}
 
-	void StopNote(MusicNoteNumber inNoteNumber,
-				  UInt32 /*inChannel*/,
-				  MusicTimeStamp /*inNoteOffset*/) override {
-		mSynth.NoteOff(static_cast<int>(inNoteNumber));
-	}
+		OSStatus HandleNoteOff(UInt8 /*inChannel*/, UInt8 inNoteNumber,
+							   UInt8 /*inVelocity*/, UInt32 /*inStartFrame*/) override {
+			mSynth.NoteOff(static_cast<int>(inNoteNumber));
+			return noErr;
+		}
+	#else
+		void StartNote(MusicNoteNumber inNoteNumber,
+					   MusicVelocity inVelocity,
+					   UInt32 /*inInstrumentNumber*/,
+					   UInt32 /*inChannel*/,
+					   MusicTimeStamp /*inNoteDuration*/,
+					   MusicTimeStamp /*inNoteOffset*/) override {
+			mSynth.NoteOn(static_cast<int>(inNoteNumber),
+						  static_cast<float>(inVelocity) / 127.0f);
+		}
+
+		void StopNote(MusicNoteNumber inNoteNumber,
+					  UInt32 /*inChannel*/,
+					  MusicTimeStamp /*inNoteOffset*/) override {
+			mSynth.NoteOff(static_cast<int>(inNoteNumber));
+		}
+	#endif
 
 	void GetParameterInfo(AudioUnitScope inScope,
 						  AudioUnitParameterID inParameterID,
@@ -4538,7 +4705,113 @@ private:
 	TemplateSynth mSynth;
 };
 
+// Editor parameter bridge for the AU Cocoa view (AeAUView below):
+// reads/writes go through the AudioUnit API so host automation and
+// the view stay in sync. Parameter IDs are 1-based (see AeAU).
+struct AeAuViewCtx {
+	AudioUnit au = nullptr;
+};
+
+inline const char* AeAuEdName(void* ctx, uint32_t i) {
+	(void)ctx;
+	return i < kNumParams ? kParamNames[i] : "";
+}
+
+inline double AeAuEdValue(void* ctx, uint32_t i) {
+	if (i >= kNumParams) return 0.0;
+	auto* c = static_cast<AeAuViewCtx*>(ctx);
+	if (c && c->au) {
+		Float32 v = 0.0f;
+		if (AudioUnitGetParameter(c->au, i + 1, kAudioUnitScope_Global, 0,
+								  &v) == noErr)
+			return static_cast<double>(v);
+	}
+	return kParamDefaults[i];
+}
+
+inline double AeAuEdMin(void* ctx, uint32_t i) {
+	(void)ctx;
+	return i < kNumParams ? kParamMins[i] : 0.0;
+}
+
+inline double AeAuEdMax(void* ctx, uint32_t i) {
+	(void)ctx;
+	return i < kNumParams ? kParamMaxs[i] : 1.0;
+}
+
+inline void AeAuEdSetValue(void* ctx, uint32_t i, double real) {
+	if (i >= kNumParams) return;
+	auto* c = static_cast<AeAuViewCtx*>(ctx);
+	if (c && c->au)
+		AudioUnitSetParameter(c->au, i + 1, kAudioUnitScope_Global, 0,
+							  static_cast<Float32>(real), 0);
+}
+
 } // namespace
+
+#if defined(__APPLE__) && defined(__OBJC__)
+// AU Cocoa editor view: Logic/GarageBand instantiate this class via
+// the AudioUnitViewClass Info.plist entry and initWithAudioUnit:. It
+// reuses the shared AeEditorNSView scaffold (paint + mouse) with
+// AU-backed parameters; if view creation fails the host shows its
+// generic editor instead.
+@interface AeAUView : AeEditorNSView {
+	AudioUnit _au;
+	AeAuViewCtx* _ctx;
+}
+- (instancetype)initWithAudioUnit:(AudioUnit)au;
+@end
+
+static void AeAUParamChanged(void* refcon, AudioUnitParameterID inParameterID,
+							 AudioUnitScope inScope,
+							 AudioUnitElementInstance inElement) {
+	(void)inParameterID;
+	(void)inScope;
+	(void)inElement;
+	[(AeAUView*)refcon setNeedsDisplay:YES];
+}
+
+@implementation AeAUView
+- (instancetype)initWithAudioUnit:(AudioUnit)au {
+	AeEditorState* st = new AeEditorState();
+	AeAuViewCtx* ctx = new AeAuViewCtx();
+	ctx->au = au;
+	st->title = kPluginName;
+	st->width = kDesignW > 0 ? kDesignW : 640;
+	st->height = kDesignH > 0 ? kDesignH : 360;
+	st->params.count = kNumParams;
+	st->params.name = &AeAuEdName;
+	st->params.value = &AeAuEdValue;
+	st->params.minValue = &AeAuEdMin;
+	st->params.maxValue = &AeAuEdMax;
+	st->params.setValue = &AeAuEdSetValue;
+	st->params.assetPath = &AeAssetPathImpl;
+	st->params.ctx = ctx;
+	self = [super initWithFrame:NSMakeRect(0, 0, st->width, st->height)
+						  state:st];
+	if (self) {
+		_au = au;
+		_ctx = ctx;
+		st->nsView = self; // borrowed: repaint requests only message it
+		if (au)
+			AudioUnitAddPropertyListener(au, kAudioUnitProperty_ParameterValue,
+										 AeAUParamChanged, (void*)self);
+	} else {
+		delete st;
+		delete ctx;
+	}
+	return self;
+}
+- (void)dealloc {
+	if (_au)
+		AudioUnitRemovePropertyListener(_au, kAudioUnitProperty_ParameterValue,
+										AeAUParamChanged, (void*)self);
+	delete static_cast<AeEditorState*>(_state);
+	delete _ctx;
+	[super dealloc];
+}
+@end
+#endif // __APPLE__ && __OBJC__
 
 // Bundle factory referenced by Info.plist (AudioComponents/factoryFunction).
 // Synths/MIDI inputs get the music-device class so hosts can send notes;

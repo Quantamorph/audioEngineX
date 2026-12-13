@@ -642,12 +642,12 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 				file(GLOB_RECURSE _au_srcs
 					"${AE_AU_SDK_DIR}/*.cpp"
 					"${AE_AU_SDK_DIR}/*.mm")
-				list(FILTER _au_srcs INCLUDE REGEX "/AUBase/[^/]+\\.(cpp|mm)$")
+				list(FILTER _au_srcs INCLUDE REGEX "/(AUBase|AudioUnitSDK)/[^/]+\\.(cpp|mm)$")
 				if(NOT _au_srcs)
 					message(WARNING "ae_add_plugin: no AUBase sources found under AE_AU_SDK_DIR '${AE_AU_SDK_DIR}' (expected an AudioUnitSDK checkout) - skipping .component target for ${AE_PLUGIN_NAME}")
 				else()
 					set(_au_inc_dirs "")
-					foreach(_au_hdr IN ITEMS AUBase.h AUEffectBase.h AUMusicDeviceBase.h AUInputElement.h AUOutputElement.h AUBuffer.h AUDispatch.h)
+					foreach(_au_hdr IN ITEMS AUBase.h AUEffectBase.h AUMusicDeviceBase.h MusicDeviceBase.h AUInputElement.h AUOutputElement.h AUBuffer.h AUDispatch.h AUPlugInDispatch.h)
 						file(GLOB_RECURSE _au_hdr_found "${AE_AU_SDK_DIR}/${_au_hdr}")
 						foreach(_f IN LISTS _au_hdr_found)
 							get_filename_component(_d "${_f}" DIRECTORY)
@@ -667,7 +667,8 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 					target_link_libraries(${target}_au PRIVATE
 						"-framework AudioUnit"
 						"-framework CoreAudio"
-						"-framework CoreFoundation")
+						"-framework CoreFoundation"
+						"-framework Cocoa")
 					set(_au_out "${bundle_root}/${AE_PLUGIN_NAME}.component/Contents/MacOS")
 					set_target_properties(${target}_au PROPERTIES
 						OUTPUT_NAME "${AE_PLUGIN_NAME}"
@@ -711,8 +712,20 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 					# the Plugin Setup AU fields. factoryFunction must match
 					# AeAUFactory in PluginEntry.cpp.
 					file(WRITE "${bundle_root}/${AE_PLUGIN_NAME}.component/Contents/Info.plist"
-"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>CFBundleDevelopmentRegion</key>\n\t<string>en</string>\n\t<key>CFBundleExecutable</key>\n\t<string>${AE_PLUGIN_NAME}</string>\n\t<key>CFBundleIdentifier</key>\n\t<string>${AE_BUNDLE_ID}</string>\n\t<key>CFBundleInfoDictionaryVersion</key>\n\t<string>6.0</string>\n\t<key>CFBundleName</key>\n\t<string>${AE_PLUGIN_NAME}</string>\n\t<key>CFBundlePackageType</key>\n\t<string>BNDL</string>\n\t<key>CFBundleShortVersionString</key>\n\t<string>${AE_VERSION}</string>\n\t<key>CFBundleVersion</key>\n\t<string>${AE_VERSION}</string>\n\t<key>AudioComponents</key>\n\t<array>\n\t\t<dict>\n\t\t\t<key>type</key>\n\t\t\t<string>${_au_type}</string>\n\t\t\t<key>subtype</key>\n\t\t\t<string>${AE_AU_SUBTYPE}</string>\n\t\t\t<key>manufacturer</key>\n\t\t\t<string>${AE_MANUFACTURER_CODE}</string>\n\t\t\t<key>name</key>\n\t\t\t<string>${AE_VENDOR}: ${AE_PLUGIN_NAME}</string>\n\t\t\t<key>factoryFunction</key>\n\t\t\t<string>AeAUFactory</string>\n\t\t\t<key>sandboxSafe</key>\n\t\t\t<true/>\n\t\t\t<key>version</key>\n\t\t\t<string>${AE_VERSION}</string>\n\t\t</dict>\n\t</array>\n</dict>\n</plist>\n")
+"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>CFBundleDevelopmentRegion</key>\n\t<string>en</string>\n\t<key>CFBundleExecutable</key>\n\t<string>${AE_PLUGIN_NAME}</string>\n\t<key>CFBundleIdentifier</key>\n\t<string>${AE_BUNDLE_ID}</string>\n\t<key>CFBundleInfoDictionaryVersion</key>\n\t<string>6.0</string>\n\t<key>CFBundleName</key>\n\t<string>${AE_PLUGIN_NAME}</string>\n\t<key>CFBundlePackageType</key>\n\t<string>BNDL</string>\n\t<key>CFBundleShortVersionString</key>\n\t<string>${AE_VERSION}</string>\n\t<key>CFBundleVersion</key>\n\t<string>${AE_VERSION}</string>\n\t<key>AudioComponents</key>\n\t<array>\n\t\t<dict>\n\t\t\t<key>type</key>\n\t\t\t<string>${_au_type}</string>\n\t\t\t<key>subtype</key>\n\t\t\t<string>${AE_AU_SUBTYPE}</string>\n\t\t\t<key>manufacturer</key>\n\t\t\t<string>${AE_MANUFACTURER_CODE}</string>\n\t\t\t<key>name</key>\n\t\t\t<string>${AE_VENDOR}: ${AE_PLUGIN_NAME}</string>\n\t\t\t<key>factoryFunction</key>\n\t\t\t<string>AeAUFactory</string>\n\t\t\t<key>sandboxSafe</key>\n\t\t\t<true/>\n\t\t\t<key>version</key>\n\t\t\t<string>${AE_VERSION}</string>\n\t\t</dict>\n\t</array>\n\t<key>AudioUnitViewClass</key>\n\t<string>AeAUView</string>\n</dict>\n</plist>\n")
 					message(STATUS "ae_add_plugin: AU target ${target}_au -> ${_au_out}/${AE_PLUGIN_NAME}")
+										# Ship sliced-UI assets next to the AU binary so the
+										# Cocoa editor view resolves them module-relatively.
+										foreach(_ae_asset_sub "Ui Backgrounds" "Custom Ui Elements")
+											if(EXISTS "${CMAKE_SOURCE_DIR}/UI Generation/${_ae_asset_sub}")
+												add_custom_command(TARGET ${target}_au POST_BUILD
+													COMMAND ${CMAKE_COMMAND} -E copy_directory
+														"${CMAKE_SOURCE_DIR}/UI Generation/${_ae_asset_sub}"
+														"$<TARGET_FILE_DIR:${target}_au>/UI Generation/${_ae_asset_sub}"
+													COMMENT "Copying UI Generation/${_ae_asset_sub} for ${AE_PLUGIN_NAME} (AU)"
+													VERBATIM)
+											endif()
+										endforeach()
 					ae_plugin_sign_target(${target}_au "${bundle_root}/${AE_PLUGIN_NAME}.component")
 					endif()
 				endif()

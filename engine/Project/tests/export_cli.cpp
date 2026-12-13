@@ -28,7 +28,7 @@ int main(int argc, char** argv) {
 	req.project.description.manufacturerCode = "AeSh";
 	req.project.description.version = "1.0.0";
 	req.project.description.formats = plugin::PluginFormat::Vst3 |
-									  plugin::PluginFormat::Clap |
+									  plugin::PluginFormat::Clap | plugin::PluginFormat::AudioUnit |
 									  plugin::PluginFormat::Standalone;
 	req.project.description.vst3Category = "Fx";
 	req.project.description.aaxCategory = "Effect";

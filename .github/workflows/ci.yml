@@ -342,7 +342,8 @@ jobs:
           path: fuzz-out/
 
   # Generated-plugin template end-to-end: export a CiShot bundle with
-  # ae_project_export_cli, build it standalone (CLAP + VST3 + standalone
+  # ae_project_export_cli, build it standalone (CLAP + VST3 + AU on
+  # macOS + standalone
   # editor scaffold: HWND/GDI+ on Windows, NSView/CoreGraphics on macOS,
   # X11/Cairo on Linux), then render the editor headlessly to PNG via
   # AE_EDITOR_SCREENSHOT and upload bundles + screenshot as artifacts.
@@ -364,6 +365,13 @@ jobs:
           repository: steinbergmedia/vst3sdk
           path: third_party/vst3sdk
           submodules: recursive
+
+      - name: Fetch AudioUnitSDK (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/checkout@v4
+        with:
+          repository: apple/AudioUnitSDK
+          path: third_party/AudioUnitSDK
 
       - name: Install Ninja (macOS/Linux)
         if: runner.os != 'Windows'
@@ -406,8 +414,9 @@ jobs:
           cmake -S "$RUNNER_TEMP/CiShot" -B "$RUNNER_TEMP/CiShot/out" -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DAE_VST3_SDK_DIR="$GITHUB_WORKSPACE/third_party/vst3sdk"
+          -DAE_AU_SDK_DIR="$GITHUB_WORKSPACE/third_party/AudioUnitSDK"
 
-      - name: Build CiShot bundle (CLAP + VST3 + standalone)
+      - name: Build CiShot bundle (CLAP + VST3 + AU on macOS + standalone)
         shell: bash
         run: cmake --build "$RUNNER_TEMP/CiShot/out" --parallel
 

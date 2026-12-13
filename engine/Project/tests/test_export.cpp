@@ -7,6 +7,7 @@
 #include <ae/core/File.h>
 
 #include <cstdio>
+#include <cstdlib>
 
 using namespace ae;
 
@@ -103,6 +104,12 @@ void TestExportWritesBundle() {
 		Check(s.find("GetEffectDescriptions") != std::string::npos, "source has AAX describe");
 		Check(s.find("AE_FORMAT_AU") != std::string::npos, "source guards AU");
 		Check(s.find("AeAUFactory") != std::string::npos, "source has AU factory");
+		Check(s.find("AeAUView") != std::string::npos, "source has AU Cocoa view");
+		Check(s.find("initWithAudioUnit") != std::string::npos,
+			  "source has AU view init");
+		Check(s.find("AeAaxGUI") != std::string::npos, "source has AAX GUI");
+		Check(s.find("kAAX_ProcPtrID_Create_EffectGUI") != std::string::npos,
+			  "source registers AAX GUI proc");
 		Check(s.find("AE_FORMAT_STANDALONE") != std::string::npos,
 			  "source guards Standalone");
 		Check(s.find("int main(") != std::string::npos, "source has standalone main");
@@ -169,6 +176,8 @@ void TestExportWritesBundle() {
 	if (shim) {
 		Check(shim.Value().Std().find("ae_plugin_add_format_targets") != std::string::npos,
 			"AEPlugin.cmake is the real helper");
+		Check(shim.Value().Std().find("AudioUnitViewClass") != std::string::npos,
+			"AEPlugin plist has AU view class");
 	}
 #ifdef AE_CLAP_INCLUDE_DIR
 	Check(!r.Value().clapIncludeDir.Empty(), "clap headers copied");
@@ -308,7 +317,9 @@ void TestExportWritesBundle() {
 		}
 	}
 
-	File::RemoveAll(dir);
+	// AE_KEEP_EXPORT=1 keeps the exported bundle for manual inspection
+	// (e.g. building it standalone against a local AAX/AU SDK).
+	if (!std::getenv("AE_KEEP_EXPORT")) File::RemoveAll(dir);
 }
 
 void TestExportParamRanges() {
