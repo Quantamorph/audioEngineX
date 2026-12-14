@@ -8,6 +8,7 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QDir>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
@@ -263,16 +264,35 @@ SetupPage::SetupPage(QWidget* parent)
 		cfgLayout->addWidget(buildTypeCombo_);
 		cfgLayout->addStretch();
 		cv->addWidget(cfgHost);
+		// Browse... button for an SDK dir row: picks a folder and writes it
+		// into the edit (textChanged then flows through settingsChanged).
+		auto mkSdkBrowseBtn = [this](QLineEdit* edit, const QString& tip) {
+			auto* btn = new QPushButton("Browse...", edit->parentWidget());
+			btn->setToolTip(tip);
+			btn->setCursor(Qt::PointingHandCursor);
+			btn->setFocusPolicy(Qt::NoFocus);
+			connect(btn, &QPushButton::clicked, this, [this, edit]() {
+				const QString start = edit->text().trimmed();
+				const QString dir = QFileDialog::getExistingDirectory(
+					this, "Choose SDK Folder",
+					QDir(start).exists() ? start : QString());
+				if (!dir.isEmpty())
+					edit->setText(QDir(dir).absolutePath());
+			});
+			return btn;
+		};
 		auto* clapSdkHost = new QWidget(card);
 		auto* clapSdkLayout = new QHBoxLayout(clapSdkHost);
 		clapSdkLayout->setContentsMargins(0, 0, 0, 0);
 		clapSdkLayout->setSpacing(8);
 		auto* clapSdkLabel = new QLabel("CLAP SDK dir", clapSdkHost);
 		clapSdkEdit_ = new QLineEdit(clapSdkHost);
-		clapSdkEdit_->setPlaceholderText(
-			"Optional - CLAP headers dir (e.g. E:/sdk/clap/include); empty = vendored");
 		clapSdkLayout->addWidget(clapSdkLabel);
 		clapSdkLayout->addWidget(clapSdkEdit_);
+		clapSdkLayout->addWidget(mkSdkBrowseBtn(
+			clapSdkEdit_,
+			"Choose the CLAP headers folder (containing clap/clap.h); "
+			"empty = vendored headers"));
 		cv->addWidget(clapSdkHost);
 		auto* sdkHost = new QWidget(card);
 		auto* sdkLayout = new QHBoxLayout(sdkHost);
@@ -280,10 +300,12 @@ SetupPage::SetupPage(QWidget* parent)
 		sdkLayout->setSpacing(8);
 		auto* sdkLabel = new QLabel("VST3 SDK dir", sdkHost);
 		vst3SdkEdit_ = new QLineEdit(sdkHost);
-		vst3SdkEdit_->setPlaceholderText(
-			"Optional - enables .vst3 builds (e.g. E:/sdk/vst3sdk)");
 		sdkLayout->addWidget(sdkLabel);
 		sdkLayout->addWidget(vst3SdkEdit_);
+		sdkLayout->addWidget(mkSdkBrowseBtn(
+			vst3SdkEdit_,
+			"Choose the Steinberg VST3 SDK folder "
+			"(containing CMakeLists.txt)"));
 		auto* sdkDownloadBtn = new QPushButton("Download...", sdkHost);
 		sdkDownloadBtn->setToolTip(
 			"Download the Steinberg VST3 SDK (v3.8.1) into your local "
@@ -300,10 +322,12 @@ SetupPage::SetupPage(QWidget* parent)
 		aaxSdkLayout->setSpacing(8);
 		auto* aaxSdkLabel = new QLabel("AAX SDK dir", aaxSdkHost);
 		aaxSdkEdit_ = new QLineEdit(aaxSdkHost);
-		aaxSdkEdit_->setPlaceholderText(
-			"Optional - enables .aaxplugin builds (e.g. E:/sdk/aaxsdk)");
 		aaxSdkLayout->addWidget(aaxSdkLabel);
 		aaxSdkLayout->addWidget(aaxSdkEdit_);
+		aaxSdkLayout->addWidget(mkSdkBrowseBtn(
+			aaxSdkEdit_,
+			"Choose the Avid AAX SDK folder "
+			"(containing Interfaces/AAX.h)"));
 		cv->addWidget(aaxSdkHost);
 		auto* auSdkHost = new QWidget(card);
 		auto* auSdkLayout = new QHBoxLayout(auSdkHost);
@@ -311,10 +335,12 @@ SetupPage::SetupPage(QWidget* parent)
 		auSdkLayout->setSpacing(8);
 		auto* auSdkLabel = new QLabel("AU SDK dir", auSdkHost);
 		auSdkEdit_ = new QLineEdit(auSdkHost);
-		auSdkEdit_->setPlaceholderText(
-			"Optional - enables .component builds on macOS (AudioUnitSDK path)");
 		auSdkLayout->addWidget(auSdkLabel);
 		auSdkLayout->addWidget(auSdkEdit_);
+		auSdkLayout->addWidget(mkSdkBrowseBtn(
+			auSdkEdit_,
+			"Choose the Apple AudioUnitSDK folder "
+			"(containing include/AudioUnitSDK)"));
 		cv->addWidget(auSdkHost);
 		contentV->addWidget(card);
 	}
