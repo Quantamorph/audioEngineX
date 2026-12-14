@@ -10,6 +10,8 @@
 #include <ae/core/String.h>
 #include <ae/core/Types.h>
 
+#include <string>
+
 namespace ae::plugin {
 
 enum class PluginFormat : u32 {
@@ -74,5 +76,21 @@ struct PluginDescription {
 		return (formats & f) == f && f != PluginFormat::None;
 	}
 };
+
+// Deterministic AAX id derivation (FNV-1a over the seed, masked to a
+// positive 31-bit value, never zero). Used to auto-fill unset AAX
+// manufacturer/product ids from the vendor and product names so projects
+// created before AAX support (ids saved as 0) still export. For commercial
+// release, replace the derived values with the registered Avid IDs.
+u32 DeriveAaxId(const std::string& seed);
+
+// 4-char AU subtype derived from the product name: the first 4 alphanumeric
+// characters, right-padded with '0' when the name is shorter.
+String DeriveAuSubtype(const String& name);
+
+// Fills unset identity codes in place: zero AAX manufacturer/product ids get
+// derived values and an empty AU subtype gets the name-derived code.
+// Explicitly set values are kept unchanged.
+void EnsureDerivedIds(PluginDescription& desc);
 
 } // namespace ae::plugin

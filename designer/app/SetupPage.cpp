@@ -539,6 +539,10 @@ SetupPage::SetupPage(QWidget* parent)
 void SetupPage::LoadFromProject(const ae::Project& project) {
 	loading_ = true;
 	const auto& desc = project.description;
+	// Projects created before AAX/AU support have zero ids / empty subtype;
+	// show the values export will derive so the fields are never blank.
+	plugin::PluginDescription derived = desc;
+	plugin::EnsureDerivedIds(derived);
 	nameEdit_->setText(Qs(desc.name));
 	vendorEdit_->setText(Qs(desc.vendor));
 	versionEdit_->setText(Qs(desc.version));
@@ -551,13 +555,13 @@ void SetupPage::LoadFromProject(const ae::Project& project) {
 	manufCodeEdit_->setText(Qs(desc.manufacturerCode));
 	auPrefixEdit_->setText(Qs(desc.auExportPrefix));
 	lv2UriEdit_->setText(Qs(desc.lv2Uri));
-	auSubtypeEdit_->setText(Qs(desc.auSubtype));
+	auSubtypeEdit_->setText(Qs(derived.auSubtype));
 	clapFeaturesEdit_->setText(Qs(desc.clapFeatures));
 	teamIdEdit_->setText(Qs(desc.teamId));
 	minMacOsEdit_->setText(Qs(desc.minMacOs));
 	minWindowsEdit_->setText(Qs(desc.minWindows));
-	if (aaxManufSpin_) aaxManufSpin_->setValue(static_cast<int>(desc.aaxManufacturerId));
-	if (aaxProdSpin_) aaxProdSpin_->setValue(static_cast<int>(desc.aaxProductId));
+	if (aaxManufSpin_) aaxManufSpin_->setValue(static_cast<int>(derived.aaxManufacturerId));
+	if (aaxProdSpin_) aaxProdSpin_->setValue(static_cast<int>(derived.aaxProductId));
 	if (latencySpin_) latencySpin_->setValue(static_cast<int>(desc.latencySamples));
 	if (tailSpin_) tailSpin_->setValue(static_cast<int>(desc.tailSamples));
 	if (presetsCheck_) presetsCheck_->setChecked(desc.supportsPresets);
@@ -760,8 +764,12 @@ std::vector<SetupPage::ParameterEdit> SetupPage::ParameterEdits() const {
 
 void SetupPage::RefreshValidation(const ae::plugin::PluginDescription& desc) {
 	if (!validationLabel_) return;
+	// Validate the effective identity: unset AAX ids / AU subtype are
+	// auto-derived at export, so they must not show as errors here.
+	plugin::PluginDescription effective = desc;
+	plugin::EnsureDerivedIds(effective);
 	const plugin::ExportReport report =
-		plugin::ValidateExport(desc);
+		plugin::ValidateExport(effective);
 	if (report.IsOk()) {
 		validationLabel_->setText(
 			QStringLiteral("\u2714 Ready to export - all required fields are valid"));

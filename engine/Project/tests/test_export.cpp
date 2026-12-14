@@ -409,6 +409,66 @@ void TestExportParamRanges() {
 	}
 }
 
+void TestDerivedIds() {
+	// Derivation is deterministic, non-zero, and distinct per seed.
+	Check(plugin::DeriveAaxId("Acme") == plugin::DeriveAaxId("Acme"),
+		  "aax id derivation deterministic");
+	Check(plugin::DeriveAaxId("Acme") != 0, "aax id non-zero");
+	Check(plugin::DeriveAaxId("Acme") != plugin::DeriveAaxId("Acme/WarmEQ"),
+		  "manufacturer/product ids differ");
+	Check(plugin::DeriveAuSubtype(String("WarmEQ")).Std() == "Warm",
+		  "au subtype from name");
+	Check(plugin::DeriveAuSubtype(String("EQ")).Std() == "EQ00",
+		  "au subtype padded");
+
+	plugin::PluginDescription d;
+	d.vendor = "Acme";
+	d.name = "WarmEQ";
+	plugin::EnsureDerivedIds(d);
+	Check(d.aaxManufacturerId != 0 && d.aaxProductId != 0,
+		  "ensure fills aax ids");
+	Check(d.auSubtype.Std() == "Warm", "ensure fills au subtype");
+	d.aaxManufacturerId = 4242;
+	plugin::EnsureDerivedIds(d);
+	Check(d.aaxManufacturerId == 4242, "ensure keeps explicit aax id");
+
+	// Export-level: AAX+AU project with zero ids / empty subtype (like a
+	// project created before AAX/AU support) must export successfully and
+	// carry the derived values in the metadata.
+	Path dir = File::TempDirectory().Value().Child("ae_export_aaxids_test");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	req.project.description.formats =
+		plugin::PluginFormat::Aax | plugin::PluginFormat::AudioUnit;
+	req.project.description.teamId = "AE00000000"; // AU still needs a team id
+	// aax ids + au subtype intentionally left 0/empty
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "aax/au export with unset ids ok");
+	if (r) {
+		auto md = File::ReadAllText(r.Value().metadataFile);
+		Check(md.HasValue(), "derived-ids metadata readable");
+		if (md) {
+			auto mdj = Json::Parse(md.Value().Std());
+			Check(mdj.HasValue(), "derived-ids metadata is json");
+			if (mdj) {
+				const Json* man = mdj.Value().Find("aaxManufacturerId");
+				Check(man != nullptr && man->IsNumber() &&
+						  man->AsNumber() != 0,
+					  "metadata aax manufacturer id derived");
+				const Json* prod = mdj.Value().Find("aaxProductId");
+				Check(prod != nullptr && prod->IsNumber() &&
+						  prod->AsNumber() != 0,
+					  "metadata aax product id derived");
+				const Json* sub = mdj.Value().Find("auSubtype");
+				Check(sub != nullptr && sub->IsString() &&
+						  sub->AsString().Std() == "Warm",
+					  "metadata au subtype derived");
+			}
+		}
+	}
+	File::RemoveAll(dir);
+}
+
 void TestValidationGate() {
 	Path dir = File::TempDirectory().Value().Child("ae_export_bad");
 	File::RemoveAll(dir);
@@ -552,6 +612,7 @@ int main() {
 	TestExportCopiesUiAssets();
 	TestExportInstalledSdkLayout();
 	TestValidationGate();
+	TestDerivedIds();
 
 	if (g_failures != 0) {
 		std::printf("%d test(s) failed\n", g_failures);

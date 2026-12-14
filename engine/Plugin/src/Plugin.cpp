@@ -252,6 +252,36 @@ static int LayoutChannels(const String& layout) noexcept {
 	return 0;
 }
 
+u32 DeriveAaxId(const std::string& seed) {
+	u32 h = 2166136261u; // FNV-1a offset basis
+	for (unsigned char c : seed) {
+		h ^= c;
+		h *= 16777619u; // FNV prime
+	}
+	h &= 0x7fffffffu; // stay positive so the id fits a signed int
+	return h == 0 ? 1u : h;
+}
+
+String DeriveAuSubtype(const String& name) {
+	std::string s;
+	for (char c : name.Std()) {
+		if (std::isalnum(static_cast<unsigned char>(c))) s += c;
+		if (s.size() == 4) break;
+	}
+	while (s.size() < 4) s += '0';
+	return String(s);
+}
+
+void EnsureDerivedIds(PluginDescription& desc) {
+	if (desc.aaxManufacturerId == 0)
+		desc.aaxManufacturerId = DeriveAaxId(desc.vendor.Std());
+	if (desc.aaxProductId == 0)
+		desc.aaxProductId =
+			DeriveAaxId(desc.vendor.Std() + "/" + desc.name.Std());
+	if (desc.auSubtype.Empty())
+		desc.auSubtype = DeriveAuSubtype(desc.name);
+}
+
 ExportReport ValidateExport(const PluginDescription& desc) noexcept {
 	ExportReport r;
 	if (desc.name.Empty()) AddIssue(r, ExportIssue::MissingName);

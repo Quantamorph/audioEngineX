@@ -795,7 +795,9 @@ String AiInstructionsMd(const ExportRequest& req,
 	s += "  https:// or urn:)\n";
 	s += "- `auMainType` (kAudioUnitType_Effect/_Instrument/_Generator;\n";
 	s += "  synth + Effect is invalid), `auExportPrefix`, `teamId`\n";
-	s += "- `aaxManufacturerId`, `aaxProductId` (non-zero if AAX on)\n";
+	s += "- `aaxManufacturerId`, `aaxProductId` (auto-derived from\n";
+	s += "  vendor/product name when 0; set your registered Avid\n";
+	s += "  IDs for commercial release)\n";
 	s += "- `vst3Category` (comma list; Fx XOR Instrument),\n";
 	s += "  `aaxCategory`, `clapFeatures` (comma list)\n";
 	s += "- `minMacOs`, `minWindows`\n\n";
@@ -5289,7 +5291,14 @@ String VsCodeWorkspaceJson() {
 
 } // namespace
 
-Result<ExportManifest> ExportBundle::Export(const ExportRequest& req) {
+Result<ExportManifest> ExportBundle::Export(const ExportRequest& reqIn) {
+	// Work on a copy so unset AAX ids / AU subtype get derived defaults
+	// (projects created before AAX/AU support have them zero/empty). The
+	// derived values land in the exported .aeproj + metadata, so the
+	// bundle is self-consistent and re-exports stay stable.
+	ExportRequest req = reqIn;
+	plugin::EnsureDerivedIds(req.project.description);
+
 	// 1) Validate identity / formats / io before writing anything.
 	const plugin::ExportReport report =
 		plugin::ValidateExport(req.project.description);

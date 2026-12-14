@@ -2689,8 +2689,13 @@ void MainWindow::OnSettingsChanged() {
 }
 
 void MainWindow::OnExport() {
+	// Validate the effective identity (unset AAX ids / AU subtype are
+	// auto-derived by ExportBundle, so they must not block the export).
+	plugin::PluginDescription effective =
+		controller_.GetProject().description;
+	plugin::EnsureDerivedIds(effective);
 	const plugin::ExportReport report =
-		plugin::ValidateExport(controller_.GetProject().description);
+		plugin::ValidateExport(effective);
 	if (!report.IsOk()) {
 		QStringList lines;
 		for (plugin::ExportIssue issue : report.issues)
