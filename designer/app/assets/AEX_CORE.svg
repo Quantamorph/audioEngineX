@@ -1,10 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg id="Layer_2" data-name="Layer 2" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 203.01 190.06">
+<svg id="Layer_2" data-name="Layer 2" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 203.74 203.74">
   <g id="audioEngine_X_CORE" data-name="audioEngine X CORE">
     <g id="AEX_CORE" data-name="AEX CORE">
-      <polygon points="0 162.54 132.88 162.54 112.64 123.91 23.74 123.91 0 162.54" style="fill: #5a5a6f; stroke-width: 0px;"/>
-      <polygon points="203.01 189.84 138.05 71.19 116.58 111.7 158.56 190.06 203.01 189.84" style="fill: #5a5a6f; stroke-width: 0px;"/>
-      <polygon points="117.27 0 55.17 117.48 98.78 117.63 140.33 39.04 117.27 0" style="fill: #5a5a6f; stroke-width: 0px;"/>
+      <g id="Layer_10_copy" data-name="Layer 10 copy">
+        <circle cx="101.87" cy="101.87" r="101.87" style="fill: #7826e7; stroke-width: 0px;"/>
+        <circle cx="101.87" cy="101.87" r="94.49" style="fill: none; stroke: #fff; stroke-miterlimit: 10; stroke-width: 3.86px;"/>
+      </g>
+      <polygon points="25.97 140.01 118.53 140.01 104.42 113.1 42.5 113.1 25.97 140.01" style="fill: #fff; stroke-width: 0px;"/>
+      <polygon points="167.37 159.03 122.12 76.38 107.17 104.6 136.41 159.18 167.37 159.03" style="fill: #fff; stroke-width: 0px;"/>
+      <polygon points="107.65 26.8 64.4 108.63 94.77 108.73 123.71 53.99 107.65 26.8" style="fill: #fff; stroke-width: 0px;"/>
     </g>
   </g>
 </svg>
