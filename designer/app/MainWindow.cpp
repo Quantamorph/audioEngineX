@@ -1826,15 +1826,16 @@ void MainWindow::OnLaunchIde() {
 	bool started = false;
 	if (ide.id == QStringLiteral("vs2026")) {
 		// Prefer the preset-generated solution; configure first when no
-		// configure has run yet so VS opens a real .sln, not the folder.
+		// configure has run yet so VS opens a real .sln/.slnx, not the folder.
+		// (VS 2026's CMake generator emits .slnx, older ones .sln.)
 		const QDir buildDir(dir + QStringLiteral("/out/build/vs2026-x64"));
-		QStringList slns =
-			buildDir.entryList(QStringList() << QStringLiteral("*.sln"), QDir::Files);
+		const QStringList slnFilters = QStringList() << QStringLiteral("*.sln")
+													 << QStringLiteral("*.slnx");
+		QStringList slns = buildDir.entryList(slnFilters, QDir::Files);
 		if (slns.isEmpty()) {
 			QString cfgErr;
 			if (RunCMakeConfigure(dir, QStringLiteral("vs2026-x64"), &cfgErr)) {
-				slns = buildDir.entryList(QStringList() << QStringLiteral("*.sln"),
-										  QDir::Files);
+				slns = buildDir.entryList(slnFilters, QDir::Files);
 			} else {
 				SetStatus(QStringLiteral("CMake configure failed (%1) - opening folder instead")
 							.arg(cfgErr));
