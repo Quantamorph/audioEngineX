@@ -1645,7 +1645,7 @@ inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 						std::vector<char> buf(static_cast<size_t>(sz));
 						if (std::fread(buf.data(), 1, buf.size(), f) ==
 							buf.size()) {
-							auto data = SkData::makeWithCopy(buf.data(),
+							auto data = SkData::MakeWithCopy(buf.data(),
 															 buf.size());
 							auto codec = SkCodec::MakeFromData(data);
 							if (codec) {
@@ -1655,7 +1655,7 @@ inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 									codec->getPixels(info, bmp.getPixels(),
 													 bmp.rowBytes()) ==
 										SkCodec::kSuccess) {
-									img = SkImage::MakeFromBitmap(bmp);
+									img = SkImage::makeFromBitmap(bmp);
 								}
 							}
 						}
