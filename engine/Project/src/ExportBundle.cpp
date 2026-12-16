@@ -914,7 +914,7 @@ String AePluginCMakePlaceholder() {
 
 String CMakePresetsJson(const String& buildType, const String& vst3SdkDir,
 						const String& aaxSdkDir, const String& clapSdkDir,
-						const String& auSdkDir) {
+						const String& auSdkDir, const String& skiaDir) {
 	// Default IDE build configuration from Plugin Setup ("Release" unless
 	// explicitly "Debug"). Ninja is single-config (CMAKE_BUILD_TYPE); the
 	// VS generator is multi-config, so the choice goes into the build
@@ -946,6 +946,12 @@ String CMakePresetsJson(const String& buildType, const String& vst3SdkDir,
 		sdkEntries.push_back("\"AE_AAX_SDK_DIR\": \"$env{AE_AAX_SDK_DIR}\"");
 	if (auto e = sdkEntry(auSdkDir, "AE_AU_SDK_DIR"); !e.empty())
 		sdkEntries.push_back(e);
+	if (auto e = sdkEntry(skiaDir, "AE_SKIA_DIR"); !e.empty())
+		sdkEntries.push_back(e);
+	else
+		// Fall back to the AE_SKIA_DIR environment variable so a
+		// machine-level Skia setup works without per-project settings.
+		sdkEntries.push_back("\"AE_SKIA_DIR\": \"$env{AE_SKIA_DIR}\"");
 	std::string sdkOnly;
 	std::string sdkLine;
 	for (const std::string& e : sdkEntries) {
@@ -5643,7 +5649,8 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& reqIn) {
 													req.project.build.vst3SdkDir,
 													req.project.build.aaxSdkDir,
 													req.project.build.clapSdkDir,
-													req.project.build.auSdkDir).Std()); !r)
+													req.project.build.auSdkDir,
+													req.project.build.skiaDir).Std()); !r)
 		return Error(r.Error());
 	if (auto r = File::WriteAllText(m.readmeFile, ReadmeBuildMd(req).Std()); !r)
 		return Error(r.Error());

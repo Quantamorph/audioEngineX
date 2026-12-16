@@ -53,6 +53,11 @@ struct ProjectBuildConfig {
 	// When set, exported CMake presets pass it as AE_AU_SDK_DIR so
 	// .component targets build on macOS. Empty = AU skeleton only.
 	String auSdkDir;
+	// Optional local Skia root on this machine (editor rendering).
+	// When set, exported CMake presets pass it as AE_SKIA_DIR so the
+	// editor uses Skia. Empty = auto-fetch on macOS/Linux, native
+	// canvas on Windows (unless AE_SKIA_DIR env var is set).
+	String skiaDir;
 };
 
 class AE_PROJECT_API Project {

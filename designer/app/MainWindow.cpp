@@ -243,6 +243,26 @@ QString FindVst3SdkDir() {
 	return QString();
 }
 
+// Locate a bundled Skia install (tools/skia/ next to the Designer, or
+// AE_SKIA_DIR env var). Returns empty when Skia is not available.
+QString FindSkiaDir() {
+	const QString envCand = qEnvironmentVariable("AE_SKIA_DIR");
+	if (!envCand.isEmpty() &&
+		QFileInfo::exists(envCand + QStringLiteral("/include/core/SkCanvas.h"))) {
+		return QDir::cleanPath(envCand);
+	}
+	QDir dir(QCoreApplication::applicationDirPath());
+	for (int i = 0; i < 6; ++i) {
+		if (!dir.cdUp()) break;
+		const QString cand =
+			dir.absoluteFilePath(QStringLiteral("tools/skia"));
+		if (QFileInfo::exists(cand + QStringLiteral("/include/core/SkCanvas.h"))) {
+			return QDir::cleanPath(cand);
+		}
+	}
+	return QString();
+}
+
 // Default SDK locations (see FindVst3SdkDir). Fills empty build settings so
 // exported bundles build .vst3/.aaxplugin without manual path setup.
 void ApplyDefaultSdkDirs(designer::DesignerController& controller) {
@@ -272,6 +292,11 @@ void ApplyDefaultSdkDirs(designer::DesignerController& controller) {
 				}
 			}
 		}
+	}
+	if (build.skiaDir.Empty()) {
+		const QString found = FindSkiaDir();
+		if (!found.isEmpty())
+			build.skiaDir = String(found.toStdString());
 	}
 }
 
