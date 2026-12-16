@@ -5,10 +5,8 @@
 #include <QCursor>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QPainter>
 #include <QPixmap>
 #include <QPushButton>
-#include <QSvgRenderer>
 #include <QVBoxLayout>
 
 namespace ae::designer {
@@ -41,7 +39,7 @@ SidebarWidget::SidebarWidget(QWidget* parent)
 	v->setSpacing(6);
 
 	// Top header: the combined core logo + title artwork (copied into
-	// the app resources as assets/audioEngineX.svg).
+	// the app resources as assets/audioEngineX.png).
 	auto* navHeader = new QWidget(this);
 	navHeader->setToolTip(QStringLiteral("audioEngine X"));
 	{
@@ -49,20 +47,16 @@ SidebarWidget::SidebarWidget(QWidget* parent)
 		hh->setContentsMargins(0, 0, 0, 0);
 		hh->setSpacing(8);
 		auto* logo = new QLabel(navHeader);
-		QSvgRenderer renderer(QStringLiteral(":/assets/audioEngineX.svg"));
-		if (renderer.isValid()) {
-			const QSizeF vb = renderer.viewBoxF().size();
+		QPixmap src(QStringLiteral(":/assets/audioEngineX.png"));
+		if (!src.isNull()) {
 			const qreal dpr = logo->devicePixelRatioF();
 			const int logicalH = 56;
 			const int logicalW =
-				static_cast<int>(logicalH * vb.width() / vb.height() + 0.5);
-			QPixmap pix(static_cast<int>(logicalW * dpr + 0.5),
-						static_cast<int>(logicalH * dpr + 0.5));
+				static_cast<int>(logicalH * src.width() / src.height() + 0.5);
+			QPixmap pix = src.scaled(static_cast<int>(logicalW * dpr + 0.5),
+								 static_cast<int>(logicalH * dpr + 0.5),
+								 Qt::KeepAspectRatio, Qt::SmoothTransformation);
 			pix.setDevicePixelRatio(dpr);
-			pix.fill(Qt::transparent);
-			QPainter p(&pix);
-			renderer.render(&p, QRectF(0, 0, logicalW, logicalH));
-			p.end();
 			logo->setPixmap(pix);
 		}
 		hh->addWidget(logo);

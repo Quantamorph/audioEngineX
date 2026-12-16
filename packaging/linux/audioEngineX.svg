@@ -4,11 +4,11 @@
     <g id="AEX_CORE" data-name="AEX CORE">
       <g id="Layer_10_copy" data-name="Layer 10 copy">
         <circle cx="101.87" cy="101.87" r="101.87" style="fill: #7826e7; stroke-width: 0px;"/>
-        <circle cx="101.87" cy="101.87" r="94.49" style="fill: none; stroke: #fff; stroke-miterlimit: 10; stroke-width: 3.86px;"/>
+        <circle cx="101.87" cy="101.87" r="94.49" style="fill: none; stroke: #fff; stroke-miterlimit: 10; stroke-width: 9px;"/>
       </g>
-      <polygon points="25.97 140.01 118.53 140.01 104.42 113.1 42.5 113.1 25.97 140.01" style="fill: #fff; stroke-width: 0px;"/>
-      <polygon points="167.37 159.03 122.12 76.38 107.17 104.6 136.41 159.18 167.37 159.03" style="fill: #fff; stroke-width: 0px;"/>
-      <polygon points="107.65 26.8 64.4 108.63 94.77 108.73 123.71 53.99 107.65 26.8" style="fill: #fff; stroke-width: 0px;"/>
+      <polygon points="25.46 136.95 118.01 136.95 103.91 110.04 41.99 110.04 25.46 136.95" style="fill: #fff; stroke-width: 0px;"/>
+      <polygon points="166.86 155.96 121.61 73.32 106.66 101.54 135.9 156.12 166.86 155.96" style="fill: #fff; stroke-width: 0px;"/>
+      <polygon points="107.14 23.73 63.88 105.56 94.26 105.67 123.2 50.92 107.14 23.73" style="fill: #fff; stroke-width: 0px;"/>
     </g>
   </g>
 </svg>
