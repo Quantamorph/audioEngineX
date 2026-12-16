@@ -1655,7 +1655,7 @@ inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 									codec->getPixels(info, bmp.getPixels(),
 													 bmp.rowBytes()) ==
 										SkCodec::kSuccess) {
-									img = SkImage::RasterFromBitmap(bmp);
+									img = SkImages::RasterFromBitmap(bmp);
 								}
 							}
 						}

@@ -529,14 +529,19 @@ if(AE_SKIA_RESOLVED)
 	# prebuilt zlib does not export; the shim forwards them to the real
 	# zlib. It must link AFTER libskia (static link order).
 	if(AE_SKIA_NEEDS_ZLIB_SHIM AND NOT TARGET ae_plugin_skia_zlib_shim)
-		# The shim is C; make sure C is enabled (the SDK is CXX-only, the
-		# ae_plugin_test_aeplugin mini-project is C-only).
-		if(NOT CMAKE_C_COMPILER)
-			enable_language(C)
-		endif()
-		set(_ae_shim_dir "${CMAKE_BINARY_DIR}/_deps/skia/zlib_shim")
-		file(MAKE_DIRECTORY "${_ae_shim_dir}")
-		file(WRITE "${_ae_shim_dir}/SkiaZlibShim.c"
+		# enable_language/add_library are not scriptable: the
+		# ae_plugin_test_aeplugin script includes this file with cmake -P
+		# (pure-helper checks only; the mini-project configure in project
+		# mode creates the shim target).
+		if(NOT CMAKE_SCRIPT_MODE_FILE)
+			# The shim is C; make sure C is enabled (the SDK is CXX-only,
+			# the ae_plugin_test_aeplugin mini-project is C-only).
+			if(NOT CMAKE_C_COMPILER)
+				enable_language(C)
+			endif()
+			set(_ae_shim_dir "${CMAKE_BINARY_DIR}/_deps/skia/zlib_shim")
+			file(MAKE_DIRECTORY "${_ae_shim_dir}")
+			file(WRITE "${_ae_shim_dir}/SkiaZlibShim.c"
 "/* Forwards the inflate symbols freetype needs to the prebuilt zlib. */\n"
 "/* The pinned prebuilt bundles Chrome's zlib with Cr_z_-prefixed symbols; */\n"
 "/* freetype references unprefixed symbols. These forwards bridge the gap. */\n"
@@ -550,8 +555,9 @@ if(AE_SKIA_RESOLVED)
 "int inflateEnd(void* strm) { return Cr_z_inflateEnd(strm); }\n"
 "int inflateReset(void* strm) { return Cr_z_inflateReset(strm); }\n"
 "int inflate(void* strm, int flush) { return Cr_z_inflate(strm, flush); }\n")
-		if(EXISTS "${_ae_shim_dir}/SkiaZlibShim.c")
-			add_library(ae_plugin_skia_zlib_shim STATIC "${_ae_shim_dir}/SkiaZlibShim.c")
+			if(EXISTS "${_ae_shim_dir}/SkiaZlibShim.c")
+				add_library(ae_plugin_skia_zlib_shim STATIC "${_ae_shim_dir}/SkiaZlibShim.c")
+			endif()
 		endif()
 	endif()
 endif()
