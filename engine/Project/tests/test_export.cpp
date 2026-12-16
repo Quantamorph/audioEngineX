@@ -664,6 +664,50 @@ void TestIdeSpecificFiles() {
 	}
 }
 
+void TestSkiaTemplate() {
+	// The generated PluginEntry.cpp must contain the Skia replay path
+	// (guarded by AE_GFX_HAS_SKIA) so Copilot can use Skia features.
+	Path dir = File::TempDirectory().Value().Child("ae_export_skia");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "skia export ok");
+	if (r) {
+		const Path entry = dir.Child("source").Child("PluginEntry.cpp");
+		Check(File::Exists(entry), "PluginEntry.cpp exists");
+		if (File::Exists(entry)) {
+			auto text = File::ReadAllText(entry);
+			Check(text.HasValue(), "PluginEntry.cpp readable");
+			if (text) {
+				const std::string& s = text.Value().Std();
+				Check(s.find("AE_GFX_HAS_SKIA") != std::string::npos,
+					  "template has AE_GFX_HAS_SKIA guard");
+				Check(s.find("AeEditorReplaySkia") != std::string::npos,
+					  "template has Skia replay function");
+				Check(s.find("SkCanvas") != std::string::npos,
+					  "template includes SkCanvas");
+				Check(s.find("SkBitmap") != std::string::npos,
+					  "template includes SkBitmap");
+			}
+		}
+		// AGENTS.md must document the Skia path.
+		const Path agents = dir.Child("AGENTS.md");
+		Check(File::Exists(agents), "AGENTS.md exists");
+		if (File::Exists(agents)) {
+			auto text = File::ReadAllText(agents);
+			Check(text.HasValue(), "AGENTS.md readable");
+			if (text) {
+				const std::string& s = text.Value().Std();
+				Check(s.find("AE_GFX_HAS_SKIA") != std::string::npos,
+					  "AGENTS.md documents Skia");
+				Check(s.find("AE_SKIA_DIR") != std::string::npos,
+					  "AGENTS.md documents AE_SKIA_DIR");
+			}
+		}
+	}
+	File::RemoveAll(dir);
+}
+
 int main() {
 	TestExportWritesBundle();
 	TestExportParamRanges();
@@ -673,6 +717,7 @@ int main() {
 	TestValidationGate();
 	TestDerivedIds();
 	TestIdeSpecificFiles();
+	TestSkiaTemplate();
 
 	if (g_failures != 0) {
 		std::printf("%d test(s) failed\n", g_failures);

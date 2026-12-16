@@ -58,6 +58,19 @@ endif()
 # sources in the SDK.
 set(AE_AU_SDK_DIR "" CACHE PATH "Path to AudioUnitSDK root (AUBase sources)")
 
+# Optional Skia for the editor (GPU/CPU raster, shaders, gradients).
+# AE_SKIA_DIR points at a prebuilt Skia SDK root (include/core/SkCanvas.h
+# + lib/skia.lib or out/Release-<arch>/skia.lib). When unset and
+# AE_SKIA_FETCH is ON, a hash-pinned prebuilt (aseprite/skia m124) is
+# downloaded on macOS/Linux. Windows has no fetchable /MD prebuilt (the
+# available one is /MT, incompatible with /MD builds), so Windows uses
+# the native canvas unless AE_SKIA_DIR points at a manual /MD Skia build.
+# When Skia resolves, plugin targets get AE_GFX_HAS_SKIA and the template
+# replays its display list through Skia; otherwise the native replay is
+# used and the build is unaffected.
+set(AE_SKIA_DIR "" CACHE PATH "Path to a prebuilt Skia SDK root (optional)")
+set(AE_SKIA_FETCH ON CACHE BOOL "Download a pinned prebuilt Skia when AE_SKIA_DIR is unset")
+
 # Optional code signing. Windows: AE_SIGN_WINDOWS_CERT is the Authenticode
 # certificate thumbprint (SHA-1) passed to signtool /sha1;
 # AE_SIGN_WINDOWS_TIMESTAMP_URL is the RFC3161 timestamp server.
@@ -124,6 +137,48 @@ function(ae_plugin_editor_deps _tgt)
 			target_link_libraries(${_tgt} PRIVATE X11::X11 ${_ae_cairo_LIBRARIES} ${CMAKE_DL_LIBS})
 		else()
 			message(WARNING "ae_add_plugin: X11/Cairo dev libraries not found - Linux editor disabled for ${_tgt} (install libx11-dev libcairo2-dev to enable)")
+		endif()
+	endif()
+endfunction()
+
+# ae_plugin_skia_deps(<target>)
+# Links Skia into a plugin target when a Skia SDK resolves (AE_SKIA_DIR
+# or the pinned prebuilt fetch on macOS/Linux) and defines
+# AE_GFX_HAS_SKIA so the template replays its display list through
+# Skia. No-op (native canvas) when Skia is unavailable. The fetched
+# prebuilt needs the zlib shim (freetype's inflate symbols) linked
+# AFTER libskia; the shim source is generated once per configure.
+function(ae_plugin_skia_deps _tgt)
+	if(NOT AE_SKIA_RESOLVED)
+		return()
+	endif()
+	target_compile_definitions(${_tgt} PRIVATE AE_GFX_HAS_SKIA)
+	target_include_directories(${_tgt} PRIVATE ${AE_SKIA_INCLUDE_DIR})
+	target_link_libraries(${_tgt} PRIVATE ${AE_SKIA_LIBRARIES})
+	if(AE_SKIA_NEEDS_ZLIB_SHIM)
+		target_link_libraries(${_tgt} PRIVATE ae_plugin_skia_zlib_shim)
+	endif()
+	if(APPLE)
+		target_link_libraries(${_tgt} PRIVATE
+			"-framework Foundation" "-framework CoreGraphics"
+			"-framework CoreText" "-framework CoreServices")
+	elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		find_package(Threads QUIET)
+		find_package(PkgConfig QUIET)
+		set(_ae_fc_found OFF)
+		if(PkgConfig_FOUND)
+			pkg_check_modules(_ae_fc QUIET fontconfig)
+			if(_ae_fc_FOUND)
+				set(_ae_fc_found ON)
+			endif()
+		endif()
+		if(_ae_fc_found)
+			target_include_directories(${_tgt} PRIVATE ${_ae_fc_INCLUDE_DIRS})
+			target_link_libraries(${_tgt} PRIVATE ${_ae_fc_LIBRARIES})
+		endif()
+		target_link_libraries(${_tgt} PRIVATE ${CMAKE_DL_LIBS})
+		if(Threads_FOUND)
+			target_link_libraries(${_tgt} PRIVATE Threads::Threads)
 		endif()
 	endif()
 endfunction()
@@ -323,6 +378,135 @@ function(ae_plugin_build_manifest plugin_name target formats out_var)
 	set(${out_var} "${json}" PARENT_SCOPE)
 endfunction()
 
+# ---------------------------------------------------------------------------
+# Skia resolution (editor rendering). Mirrors the audioEngine SDK's
+# engine/Graphics/CMakeLists.txt: AE_SKIA_DIR wins; otherwise a
+# hash-pinned prebuilt (aseprite/skia m124) is fetched on macOS/Linux.
+# Windows has no fetchable /MD prebuilt, so it stays on the native
+# canvas unless AE_SKIA_DIR points at a manual /MD Skia build.
+# Sets AE_SKIA_RESOLVED / AE_SKIA_INCLUDE_DIR / AE_SKIA_LIBRARIES /
+# AE_SKIA_NEEDS_ZLIB_SHIM in the including scope.
+# ---------------------------------------------------------------------------
+set(AE_SKIA_RESOLVED OFF)
+set(AE_SKIA_INCLUDE_DIR "")
+set(AE_SKIA_LIBRARIES "")
+set(AE_SKIA_NEEDS_ZLIB_SHIM OFF)
+if(AE_SKIA_DIR AND EXISTS "${AE_SKIA_DIR}/include/core/SkCanvas.h")
+	set(AE_SKIA_INCLUDE_DIR "${AE_SKIA_DIR}")
+	set(AE_SKIA_RESOLVED ON)
+	if(WIN32)
+		set(AE_SKIA_LIBRARIES
+			"${AE_SKIA_DIR}/lib/skia.lib"
+			"${AE_SKIA_DIR}/lib/skcms.lib"
+			"${AE_SKIA_DIR}/lib/zlib.lib"
+			"${AE_SKIA_DIR}/lib/libpng.lib"
+			"${AE_SKIA_DIR}/lib/libjpeg.lib"
+			"${AE_SKIA_DIR}/lib/libwebp.lib"
+			"${AE_SKIA_DIR}/lib/libwebp_sse41.lib"
+			"${AE_SKIA_DIR}/lib/freetype2.lib"
+			"${AE_SKIA_DIR}/lib/harfbuzz.lib"
+			"${AE_SKIA_DIR}/lib/icu.lib"
+			"${AE_SKIA_DIR}/lib/expat.lib"
+			"${AE_SKIA_DIR}/lib/wuffs.lib"
+			"${AE_SKIA_DIR}/lib/bentleyottmann.lib")
+	else()
+		set(AE_SKIA_LIBRARIES
+			"${AE_SKIA_DIR}/lib/libskia.a"
+			"${AE_SKIA_DIR}/lib/libskcms.a"
+			"${AE_SKIA_DIR}/lib/libzlib.a"
+			"${AE_SKIA_DIR}/lib/libpng.a"
+			"${AE_SKIA_DIR}/lib/libjpeg.a"
+			"${AE_SKIA_DIR}/lib/libwebp.a"
+			"${AE_SKIA_DIR}/lib/libwebp_sse41.a"
+			"${AE_SKIA_DIR}/lib/libfreetype2.a"
+			"${AE_SKIA_DIR}/lib/libharfbuzz.a"
+			"${AE_SKIA_DIR}/lib/libicu.a"
+			"${AE_SKIA_DIR}/lib/libexpat.a"
+			"${AE_SKIA_DIR}/lib/libwuffs.a"
+			"${AE_SKIA_DIR}/lib/libbentleyottmann.a"
+			"${AE_SKIA_DIR}/lib/libdng_sdk.a"
+			"${AE_SKIA_DIR}/lib/libpiex.a")
+	endif()
+elseif(AE_SKIA_FETCH AND NOT WIN32)
+	set(_ae_skia_tag "m124-08a5439a6b")
+	set(_ae_skia_base "https://github.com/aseprite/skia/releases/download/${_ae_skia_tag}")
+	set(_ae_skia_asset "")
+	set(_ae_skia_hash "")
+	if(APPLE AND CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
+		set(_ae_skia_asset "Skia-macOS-Release-arm64.zip")
+		set(_ae_skia_hash "22663000967fc2c3f1a78190082228474955de02ffd13a352b39a48b204dac9a")
+	elseif(APPLE)
+		set(_ae_skia_asset "Skia-macOS-Release-x64.zip")
+		set(_ae_skia_hash "c11c5fbfa3f8cdefa2255d37cdd1eca823d195ff61929f457a4714f1b6db500a")
+	elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		set(_ae_skia_asset "Skia-Linux-Release-x64.zip")
+		set(_ae_skia_hash "a327e89b244f24cecaa34eb37544bae00d447b96c583d26ed29d6a3ad2e8a8b8")
+	endif()
+	if(_ae_skia_asset)
+		set(_ae_skia_root "${CMAKE_BINARY_DIR}/_deps/skia/${_ae_skia_tag}")
+		set(_ae_skia_zip "${_ae_skia_root}/${_ae_skia_asset}")
+		if(NOT EXISTS "${_ae_skia_root}/include/core/SkCanvas.h")
+			message(STATUS "ae_add_plugin: fetching Skia prebuilt ${_ae_skia_asset} ...")
+			file(MAKE_DIRECTORY "${_ae_skia_root}")
+			file(DOWNLOAD "${_ae_skia_base}/${_ae_skia_asset}" "${_ae_skia_zip}"
+				EXPECTED_HASH "SHA256=${_ae_skia_hash}"
+				STATUS _ae_skia_dl)
+			list(GET _ae_skia_dl 0 _ae_skia_code)
+			if(NOT _ae_skia_code EQUAL 0)
+				message(WARNING "ae_add_plugin: Skia download failed - editor uses the native canvas")
+			else()
+				file(ARCHIVE_EXTRACT INPUT "${_ae_skia_zip}" DESTINATION "${_ae_skia_root}")
+			endif()
+		endif()
+		if(EXISTS "${_ae_skia_root}/include/core/SkCanvas.h")
+			set(AE_SKIA_INCLUDE_DIR "${_ae_skia_root}")
+			set(AE_SKIA_RESOLVED ON)
+			set(AE_SKIA_NEEDS_ZLIB_SHIM ON)
+			set(AE_SKIA_LIBRARIES
+				"${_ae_skia_root}/lib/libskia.a"
+				"${_ae_skia_root}/lib/libskcms.a"
+				"${_ae_skia_root}/lib/libzlib.a"
+				"${_ae_skia_root}/lib/libpng.a"
+				"${_ae_skia_root}/lib/libjpeg.a"
+				"${_ae_skia_root}/lib/libwebp.a"
+				"${_ae_skia_root}/lib/libwebp_sse41.a"
+				"${_ae_skia_root}/lib/libfreetype2.a"
+				"${_ae_skia_root}/lib/libharfbuzz.a"
+				"${_ae_skia_root}/lib/libicu.a"
+				"${_ae_skia_root}/lib/libexpat.a"
+				"${_ae_skia_root}/lib/libwuffs.a"
+				"${_ae_skia_root}/lib/libbentleyottmann.a"
+				"${_ae_skia_root}/lib/libdng_sdk.a"
+				"${_ae_skia_root}/lib/libpiex.a")
+		endif()
+	endif()
+endif()
+if(AE_SKIA_RESOLVED)
+	message(STATUS "ae_add_plugin: Skia enabled for the editor (AE_GFX_HAS_SKIA)")
+	# The fetched prebuilt's freetype needs 4 inflate symbols that the
+	# prebuilt zlib does not export; the shim forwards them to the real
+	# zlib. It must link AFTER libskia (static link order).
+	if(AE_SKIA_NEEDS_ZLIB_SHIM AND NOT TARGET ae_plugin_skia_zlib_shim)
+		set(_ae_shim_dir "${CMAKE_BINARY_DIR}/_deps/skia/zlib_shim")
+		file(MAKE_DIRECTORY "${_ae_shim_dir}")
+		file(WRITE "${_ae_shim_dir}/SkiaZlibShim.cpp"
+"// Forwards the inflate symbols freetype needs to the real zlib.\n"
+"#include <zlib.h>\n"
+"extern \"C\" {\n"
+"int inflateInit_(z_streamp strm, const char* version, int stream_size) {\n"
+"	return inflateInit2_(strm, ZLIB_VERSION, stream_size);\n"
+"}\n"
+"int inflateInit2_(z_streamp strm, int windowBits, const char* version, int stream_size) {\n"
+"	return inflateInit2(strm, windowBits, version, stream_size);\n"
+"}\n"
+"int inflateReset(z_streamp strm) { return inflateReset(strm); }\n"
+"int inflateReset2(z_streamp strm, int windowBits) { return inflateReset2(strm, windowBits); }\n"
+"}\n")
+		add_library(ae_plugin_skia_zlib_shim STATIC "${_ae_shim_dir}/SkiaZlibShim.cpp")
+		target_include_directories(ae_plugin_skia_zlib_shim PRIVATE "${AE_SKIA_INCLUDE_DIR}/third_party/zlib")
+	endif()
+endif()
+
 # ae_plugin_add_format_targets(<target> <formats_list> <bundle_root>)
 # Binary mode: creates the real per-format library targets from AE_SOURCES
 # (read from the enclosing ae_add_plugin call). CLAP always builds (vendored
@@ -359,6 +543,7 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 			# Editor scaffold (clap.gui): HWND/GDI+ (Windows), NSView/CG
 			# (macOS), X11/Cairo (Linux) - see ae_plugin_editor_deps.
 			ae_plugin_editor_deps(${target}_clap)
+			ae_plugin_skia_deps(${target}_clap)
 			if(APPLE)
 				set(_clap_out "${bundle_root}/${AE_PLUGIN_NAME}.clap/Contents/MacOS")
 			else()
@@ -468,6 +653,7 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 				# Editor scaffold view (IPlugView): platform editor deps
 				# (see ae_plugin_editor_deps).
 				ae_plugin_editor_deps(${target}_vst3)
+				ae_plugin_skia_deps(${target}_vst3)
 				get_target_property(_pkg_path ${target}_vst3 SMTG_PLUGIN_PACKAGE_PATH)
 				if(_pkg_path)
 					# Mirror the CLAP layout: bundles/<CONFIG>/<name>.vst3 for
@@ -568,6 +754,7 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 				endif()
 				target_link_libraries(${target}_aax PRIVATE ae_aaxlibrary)
 				target_compile_features(${target}_aax PRIVATE cxx_std_17)
+				ae_plugin_skia_deps(${target}_aax)
 				if(APPLE)
 					set(_aax_platform_dir "MacOS")
 				else()
@@ -674,6 +861,7 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 						"-framework CoreAudio"
 						"-framework CoreFoundation"
 						"-framework Cocoa")
+					ae_plugin_skia_deps(${target}_au)
 					set(_au_out "${bundle_root}/${AE_PLUGIN_NAME}.component/Contents/MacOS")
 					set_target_properties(${target}_au PROPERTIES
 						OUTPUT_NAME "${AE_PLUGIN_NAME}"
@@ -745,6 +933,7 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 					# Editor scaffold (headless AE_EDITOR_SCREENSHOT render)
 					# needs the same platform libs as the DAW editors.
 					ae_plugin_editor_deps(${target}_standalone)
+					ae_plugin_skia_deps(${target}_standalone)
 					target_compile_definitions(${target}_standalone PRIVATE AE_FORMAT_STANDALONE)
 					target_compile_features(${target}_standalone PRIVATE cxx_std_17)
 					set_target_properties(${target}_standalone PROPERTIES

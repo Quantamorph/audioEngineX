@@ -723,12 +723,17 @@ String AiInstructionsMd(const ExportRequest& req,
 	s += "  `AE_EDITOR_SCREENSHOT=<path.png>` to render the editor\n";
 	s += "  offscreen (no window/X server needed) - used by GitHub\n";
 	s += "  Actions to verify the editor on Windows/macOS/Linux.\n";
-	s += "- **Skia path (SDK builds)**: when building against the\n";
-	s += "  audioEngine SDK with Skia (`AE_GFX_HAS_SKIA`), replay the same\n";
-	s += "  display list with `ae::gfx::ReplayToSkia` onto an Skia surface\n";
-	s += "  (CPU raster or GPU) for anti-aliased curves/text, then blit.\n";
-	s += "  The standalone bundle intentionally has no Skia dependency so\n";
-	s += "  it builds anywhere with only the CLAP/VST3 headers.\n";
+	s += "- **Skia path**: when Skia is available (`AE_GFX_HAS_SKIA`,\n";
+	s += "  set by AEPlugin.cmake when `AE_SKIA_DIR` points at a prebuilt\n";
+	s += "  Skia SDK or the pinned prebuilt is fetched on macOS/Linux),\n";
+	s += "  the display list is replayed through Skia\n";
+	s += "  (`AeEditorReplaySkia`) for anti-aliased curves/text, then\n";
+	s += "  blitted to the native surface. To use Skia features directly\n";
+	s += "  (shaders, gradients, GPU surfaces), include the Skia headers\n";
+	s += "  (`<include/core/SkCanvas.h>` etc.) and draw to an `SkCanvas`\n";
+	s += "  inside `PaintAeEditor()` when `AE_GFX_HAS_SKIA` is defined.\n";
+	s += "  Without Skia the native replay (GDI+/CoreGraphics/Cairo) is\n";
+	s += "  used and the build is unaffected.\n";
 	s += "- **AAX/AU**: custom editors are included (AAX client GUI on\n";
 	s += "  Windows/macOS, AU Cocoa view on macOS) reusing the same\n";
 	s += "  PaintAeEditor scaffold; hosts fall back to their generic\n";
@@ -1152,10 +1157,13 @@ String ReadmeBuildMd(const ExportRequest& req) {
 	s += "interface, replace the body of\n";
 	s += "`PaintAeEditor()` with custom drawing: EQ/response curves are\n";
 	s += "`FillPath`/`StrokePath` over sampled points, meters are rects,\n";
-	s += "and so on. When building against the full audioEngine SDK with\n";
-	s += "Skia available, the same drawing code can target\n";
-	s += "`ae::gfx::Canvas` + `ReplayToSkia` (GPU/CPU Skia surface) instead\n";
-	s += "of the native replay. See `AGENTS.md` for details.\n";
+	s += "and so on. When Skia is available (`AE_GFX_HAS_SKIA`, set by\n";
+	s += "AEPlugin.cmake when `AE_SKIA_DIR` is configured or the pinned\n";
+	s += "prebuilt is fetched on macOS/Linux), the display list is\n";
+	s += "replayed through Skia for anti-aliased rendering. To use Skia\n";
+	s += "features directly (shaders, gradients), include the Skia\n";
+	s += "headers and draw to an `SkCanvas` inside `PaintAeEditor()`\n";
+	s += "under `#if defined(AE_GFX_HAS_SKIA)`. See `AGENTS.md`.\n";
 	return String(s);
 }
 
@@ -1370,11 +1378,14 @@ struct TemplateSynth {
 // custom drawing for a real interface: EQ curves are FillPath/
 // StrokePath over sampled points, knobs are circles + indicator lines,
 // and so on. Dragging a knob vertically (or mouse wheel over it) edits
-// its parameter through the callbacks below. When building against the
-// full audioEngine SDK with Skia available, the same drawing code can
-// target ae::gfx::Canvas and ReplayToSkia instead of the native replay
-// used here. Headless screenshot (CI): run the standalone app with
-// AE_EDITOR_SCREENSHOT=<path.png> to render the editor offscreen.
+// its parameter through the callbacks below. When Skia is available
+// (AE_GFX_HAS_SKIA, set by AEPlugin.cmake), the same display list is
+// replayed through Skia (AeEditorReplaySkia) for anti-aliased rendering;
+// to use Skia features directly (shaders, gradients), include the Skia
+// headers and draw to an SkCanvas inside PaintAeEditor() under
+// #if defined(AE_GFX_HAS_SKIA). Headless screenshot (CI): run the
+// standalone app with AE_EDITOR_SCREENSHOT=<path.png> to render the
+// editor offscreen.
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1405,6 +1416,24 @@ struct TemplateSynth {
 #include <string>
 #include <thread>
 #include <utility>
+
+#if defined(AE_GFX_HAS_SKIA)
+// Skia editor rendering (AE_SKIA_DIR or the pinned prebuilt fetch in
+// AEPlugin.cmake). When defined, the display list is replayed through
+// Skia (anti-aliased, shaders/gradients available) and blitted to the
+// native surface; otherwise the native replay below is used.
+#include <include/core/SkBitmap.h>
+#include <include/core/SkCanvas.h>
+#include <include/core/SkColor.h>
+#include <include/core/SkFont.h>
+#include <include/core/SkImage.h>
+#include <include/core/SkPaint.h>
+#include <include/core/SkPath.h>
+#include <include/core/SkRRect.h>
+#include <include/codec/SkCodec.h>
+#include <include/codec/SkEncodedImageFormat.h>
+#include <include/core/SkData.h>
+#endif
 
 namespace {
 
@@ -1531,6 +1560,126 @@ struct AeEditorCanvas {
 		cmds.push_back(std::move(cmd));
 	}
 };
+
+#if defined(AE_GFX_HAS_SKIA)
+// Skia replay: renders the display list to an offscreen Skia bitmap.
+// Returns false when Skia cannot render (caller falls back to the
+// native replay). The bitmap is cached per size; images are decoded
+// once via SkCodec and cached by path.
+inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
+							   SkBitmap& out) {
+	if (w <= 0 || h <= 0) return false;
+	static SkBitmap cache;
+	static int cacheW = 0, cacheH = 0;
+	if (cacheW != w || cacheH != h || cache.empty()) {
+		if (!cache.tryAllocPixels(SkImageInfo::Make(w, h, kRGBA_8888_SkColorType,
+												   kUnpremul_SkAlphaType))) {
+			return false;
+		}
+		cacheW = w;
+		cacheH = h;
+	}
+	SkCanvas skCanvas(cache);
+	skCanvas.clear(SkColorSetARGB(0, 0, 0, 0));
+	static std::map<std::string, SkImage> imageCache;
+	for (const AeDrawCmd& cmd : canvas.cmds) {
+		if (cmd.color.a == 0) continue;
+		SkPaint paint;
+		paint.setAntiAlias(true);
+		paint.setColor(SkColorSetARGB(cmd.color.a, cmd.color.r, cmd.color.g,
+									  cmd.color.b));
+		switch (cmd.kind) {
+		case AeCmdKind::Rect:
+			skCanvas.drawRect(SkRect::MakeXYWH(cmd.x0, cmd.y0, cmd.x1, cmd.y1),
+							  paint);
+			break;
+		case AeCmdKind::Circle:
+			skCanvas.drawCircle(cmd.x0, cmd.y0, cmd.x1, paint);
+			break;
+		case AeCmdKind::Line:
+			paint.setStrokeWidth(cmd.strokeWidth);
+			paint.setStyle(SkPaint::kStroke_Style);
+			skCanvas.drawLine(cmd.x0, cmd.y0, cmd.x1, cmd.y1, paint);
+			break;
+		case AeCmdKind::Path: {
+			SkPath path;
+			if (!cmd.points.empty()) {
+				path.moveTo(cmd.points[0].x, cmd.points[0].y);
+				for (size_t i = 1; i < cmd.points.size(); ++i)
+					path.lineTo(cmd.points[i].x, cmd.points[i].y);
+				if (cmd.closed) path.close();
+			}
+			if (cmd.filled) {
+				skCanvas.drawPath(path, paint);
+			} else {
+				paint.setStrokeWidth(cmd.strokeWidth);
+				paint.setStyle(SkPaint::kStroke_Style);
+				skCanvas.drawPath(path, paint);
+			}
+			break;
+		}
+		case AeCmdKind::Text: {
+			SkFont font;
+			font.setEdging(SkFont::Edging::kAntiAlias);
+			font.setSize(cmd.fontSize);
+			skCanvas.drawString(cmd.text.c_str(), cmd.x0, cmd.y0, font, paint);
+			break;
+		}
+		case AeCmdKind::Image: {
+			auto it = imageCache.find(cmd.imagePath);
+			if (it == imageCache.end()) {
+				SkImage img;
+				FILE* f = std::fopen(cmd.imagePath.c_str(), "rb");
+				if (f) {
+					std::fseek(f, 0, SEEK_END);
+					const long sz = std::ftell(f);
+					std::fseek(f, 0, SEEK_SET);
+					if (sz > 0) {
+						std::vector<char> buf(static_cast<size_t>(sz));
+						if (std::fread(buf.data(), 1, buf.size(), f) ==
+							buf.size()) {
+							auto data = SkData::MakeWithCopy(buf.data(),
+															 buf.size());
+							auto codec = SkCodec::MakeFromData(data);
+							if (codec) {
+								const SkImageInfo info = codec->getInfo();
+								SkBitmap bmp;
+								if (bmp.tryAllocPixels(info) &&
+									codec->getPixels(info, bmp.getPixels(),
+													 bmp.rowBytes()) ==
+										SkCodec::kSuccess) {
+									img = SkImage::MakeFromBitmap(bmp);
+								}
+							}
+						}
+					}
+					std::fclose(f);
+				}
+				it = imageCache.emplace(cmd.imagePath, img).first;
+			}
+			if (it->second) {
+				skCanvas.save();
+				if (cmd.angleDeg != 0.0f) {
+					skCanvas.translate(cmd.pivotX, cmd.pivotY);
+					skCanvas.rotate(cmd.angleDeg * 3.14159265f / 180.0f);
+					skCanvas.translate(-cmd.pivotX, -cmd.pivotY);
+				}
+				skCanvas.drawImageRect(
+					it->second,
+					SkRect::MakeXYWH(0, 0, static_cast<float>(it->second.width()),
+									 static_cast<float>(it->second.height())),
+					SkRect::MakeXYWH(cmd.x0, cmd.y0, cmd.x1, cmd.y1),
+					SkSamplingOptions(), nullptr, SkCanvas::kStrict_SrcRectConstraint);
+				skCanvas.restore();
+			}
+			break;
+		}
+		}
+	}
+	out = cache;
+	return true;
+}
+#endif
 
 struct AeKnobHit {
 	float cx = 0.0f;
@@ -1881,7 +2030,27 @@ inline COLORREF AeToColorRef(AeColor c) {
 	return RGB(c.r, c.g, c.b);
 }
 
-inline void AeEditorReplayGdi(HDC dc, const AeEditorCanvas& canvas) {
+inline void AeEditorReplayGdi(HDC dc, const AeEditorCanvas& canvas, int w = 0,
+							  int h = 0) {
+#if defined(AE_GFX_HAS_SKIA)
+	// Skia path: render to an offscreen bitmap, blit to the HDC.
+	// Falls through to the native GDI replay on any failure.
+	if (w > 0 && h > 0) {
+		SkBitmap bmp;
+		if (AeEditorReplaySkia(canvas, w, h, bmp)) {
+			BITMAPINFO bmi{};
+			bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+			bmi.bmiHeader.biWidth = w;
+			bmi.bmiHeader.biHeight = -h; // top-down
+			bmi.bmiHeader.biPlanes = 1;
+			bmi.bmiHeader.biBitCount = 32;
+			bmi.bmiHeader.biCompression = BI_RGB;
+			StretchDIBits(dc, 0, 0, w, h, 0, 0, w, h, bmp.getPixels(), &bmi,
+						  DIB_RGB_COLORS, SRCCOPY);
+			return;
+		}
+	}
+#endif
 	for (const AeDrawCmd& cmd : canvas.cmds) {
 		if (cmd.color.a == 0) continue;
 		switch (cmd.kind) {
@@ -2047,7 +2216,7 @@ inline LRESULT CALLBACK AeEditorWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 			if (st->memDC && st->memBitmap) {
 				HGDIOBJ oldBmp = SelectObject(st->memDC, st->memBitmap);
 				AeEditorRecordPaint(*st, w, h);
-				AeEditorReplayGdi(st->memDC, st->canvas);
+				AeEditorReplayGdi(st->memDC, st->canvas, w, h);
 				BitBlt(hdc, 0, 0, w, h, st->memDC, 0, 0, SRCCOPY);
 				SelectObject(st->memDC, oldBmp);
 			}
@@ -2187,7 +2356,7 @@ inline bool AeEditorRenderOffscreen(AeEditorState& st, const char* path) {
 	}
 	HGDIOBJ old = SelectObject(mem, bmp);
 	AeEditorRecordPaint(st, st.width, st.height);
-	AeEditorReplayGdi(mem, st.canvas);
+	AeEditorReplayGdi(mem, st.canvas, st.width, st.height);
 	SelectObject(mem, old);
 	static ULONG_PTR token = 0;
 	if (!token) {
@@ -2253,7 +2422,44 @@ inline CGImageRef AeCgLoadImage(const std::string& path) {
 }
 
 inline void AeEditorReplayCg(CGContextRef ctx, const AeEditorCanvas& canvas,
-							 int height) {
+							 int height, int width = 0) {
+#if defined(AE_GFX_HAS_SKIA)
+	// Skia path: render to an offscreen bitmap, draw it into the CG
+	// context. Falls through to the native CG replay on any failure.
+	if (width > 0 && height > 0) {
+		SkBitmap bmp;
+		if (AeEditorReplaySkia(canvas, width, height, bmp)) {
+			CGDataProviderRef provider = CGDataProviderCreateWithData(
+				nullptr, bmp.getPixels(),
+				static_cast<size_t>(bmp.rowBytes()) *
+					static_cast<size_t>(height),
+				nullptr);
+			if (provider) {
+				CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+				CGImageRef img = CGImageCreate(
+					width, height, 8, 32, static_cast<size_t>(bmp.rowBytes()),
+					cs, kCGImageAlphaPremultipliedLast |
+							kCGBitmapByteOrder32Little,
+					nullptr, provider, nullptr, false,
+					kCGRenderingIntentDefault);
+				if (img) {
+					CGContextSaveGState(ctx);
+					CGContextTranslateCTM(ctx, 0, static_cast<CGFloat>(height));
+					CGContextScaleCTM(ctx, 1, -1);
+					CGContextDrawImage(ctx,
+									   CGRectMake(0, 0, static_cast<CGFloat>(width),
+												  static_cast<CGFloat>(height)),
+									   img);
+					CGContextRestoreGState(ctx);
+					CGImageRelease(img);
+				}
+				CGColorSpaceRelease(cs);
+				CGDataProviderRelease(provider);
+				if (img) return;
+			}
+		}
+	}
+#endif
 	const float H = static_cast<float>(height);
 	for (const AeDrawCmd& cmd : canvas.cmds) {
 		if (cmd.color.a == 0) continue;
@@ -2393,7 +2599,7 @@ inline void AeEditorReplayCg(CGContextRef ctx, const AeEditorCanvas& canvas,
 	if (!st) return;
 	AeEditorRecordPaint(*st, st->width, st->height);
 	CGContextRef cg = [[NSGraphicsContext currentContext] CGContext];
-	if (cg) AeEditorReplayCg(cg, st->canvas, st->height);
+	if (cg) AeEditorReplayCg(cg, st->canvas, st->height, st->width);
 }
 - (void)aeMouse:(NSEvent*)event moved:(BOOL)moved {
 	AeEditorState* st = static_cast<AeEditorState*>(_state);
@@ -2511,7 +2717,7 @@ inline bool AeEditorRenderOffscreen(AeEditorState& st, const char* path) {
 	CGColorSpaceRelease(cs);
 	if (!ctx) return false;
 	AeEditorRecordPaint(st, st.width, st.height);
-	AeEditorReplayCg(ctx, st.canvas, st.height);
+	AeEditorReplayCg(ctx, st.canvas, st.height, st.width);
 	CGImageRef img = CGBitmapContextCreateImage(ctx);
 	CGContextRelease(ctx);
 	if (!img) return false;
@@ -2552,6 +2758,34 @@ inline cairo_surface_t* AeCairoLoadImage(const std::string& path) {
 }
 
 inline void AeEditorReplayCairo(cairo_t* cr, const AeEditorCanvas& canvas) {
+#if defined(AE_GFX_HAS_SKIA)
+	// Skia path: render to an offscreen bitmap, paint it onto the
+	// Cairo surface. Falls through to the native Cairo replay on
+	// any failure.
+	{
+		cairo_surface_t* surf = cairo_get_target(cr);
+		if (surf) {
+			const int w = cairo_image_surface_get_width(surf);
+			const int h = cairo_image_surface_get_height(surf);
+			if (w > 0 && h > 0) {
+				SkBitmap bmp;
+				if (AeEditorReplaySkia(canvas, w, h, bmp)) {
+					cairo_surface_t* imgSurf = cairo_image_surface_create_for_data(
+						bmp.getPixels(), CAIRO_FORMAT_ARGB32, w, h,
+						static_cast<int>(bmp.rowBytes()));
+					if (imgSurf) {
+						cairo_save(cr);
+						cairo_set_source_surface(cr, imgSurf, 0, 0);
+						cairo_paint(cr);
+						cairo_restore(cr);
+						cairo_surface_destroy(imgSurf);
+						return;
+					}
+				}
+			}
+		}
+	}
+#endif
 	for (const AeDrawCmd& cmd : canvas.cmds) {
 		if (cmd.color.a == 0) continue;
 		cairo_set_source_rgba(cr, cmd.color.r / 255.0, cmd.color.g / 255.0,
