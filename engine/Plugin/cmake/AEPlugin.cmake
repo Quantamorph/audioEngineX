@@ -394,38 +394,65 @@ set(AE_SKIA_NEEDS_ZLIB_SHIM OFF)
 if(AE_SKIA_DIR AND EXISTS "${AE_SKIA_DIR}/include/core/SkCanvas.h")
 	set(AE_SKIA_INCLUDE_DIR "${AE_SKIA_DIR}")
 	set(AE_SKIA_RESOLVED ON)
+	# Locate libs: legacy lib/ or prebuilt out/Release-<arch>/.
+	set(_ae_skia_libdir "")
 	if(WIN32)
-		set(AE_SKIA_LIBRARIES
-			"${AE_SKIA_DIR}/lib/skia.lib"
-			"${AE_SKIA_DIR}/lib/skcms.lib"
-			"${AE_SKIA_DIR}/lib/zlib.lib"
-			"${AE_SKIA_DIR}/lib/libpng.lib"
-			"${AE_SKIA_DIR}/lib/libjpeg.lib"
-			"${AE_SKIA_DIR}/lib/libwebp.lib"
-			"${AE_SKIA_DIR}/lib/libwebp_sse41.lib"
-			"${AE_SKIA_DIR}/lib/freetype2.lib"
-			"${AE_SKIA_DIR}/lib/harfbuzz.lib"
-			"${AE_SKIA_DIR}/lib/icu.lib"
-			"${AE_SKIA_DIR}/lib/expat.lib"
-			"${AE_SKIA_DIR}/lib/wuffs.lib"
-			"${AE_SKIA_DIR}/lib/bentleyottmann.lib")
+		if(EXISTS "${AE_SKIA_DIR}/lib/skia.lib")
+			set(_ae_skia_libdir "${AE_SKIA_DIR}/lib")
+		elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$"
+				AND EXISTS "${AE_SKIA_DIR}/out/Release-x64/skia.lib")
+			set(_ae_skia_libdir "${AE_SKIA_DIR}/out/Release-x64")
+		elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|ARM64|aarch64)$"
+				AND EXISTS "${AE_SKIA_DIR}/out/Release-arm64/skia.lib")
+			set(_ae_skia_libdir "${AE_SKIA_DIR}/out/Release-arm64")
+		endif()
+		if(_ae_skia_libdir)
+			set(AE_SKIA_LIBRARIES
+				"${_ae_skia_libdir}/skia.lib"
+				"${_ae_skia_libdir}/skcms.lib"
+				"${_ae_skia_libdir}/zlib.lib"
+				"${_ae_skia_libdir}/libpng.lib"
+				"${_ae_skia_libdir}/libjpeg.lib"
+				"${_ae_skia_libdir}/libwebp.lib"
+				"${_ae_skia_libdir}/libwebp_sse41.lib"
+				"${_ae_skia_libdir}/freetype2.lib"
+				"${_ae_skia_libdir}/harfbuzz.lib"
+				"${_ae_skia_libdir}/icu.lib"
+				"${_ae_skia_libdir}/expat.lib"
+				"${_ae_skia_libdir}/wuffs.lib"
+				"${_ae_skia_libdir}/bentleyottmann.lib")
+		endif()
 	else()
-		set(AE_SKIA_LIBRARIES
-			"${AE_SKIA_DIR}/lib/libskia.a"
-			"${AE_SKIA_DIR}/lib/libskcms.a"
-			"${AE_SKIA_DIR}/lib/libzlib.a"
-			"${AE_SKIA_DIR}/lib/libpng.a"
-			"${AE_SKIA_DIR}/lib/libjpeg.a"
-			"${AE_SKIA_DIR}/lib/libwebp.a"
-			"${AE_SKIA_DIR}/lib/libwebp_sse41.a"
-			"${AE_SKIA_DIR}/lib/libfreetype2.a"
-			"${AE_SKIA_DIR}/lib/libharfbuzz.a"
-			"${AE_SKIA_DIR}/lib/libicu.a"
-			"${AE_SKIA_DIR}/lib/libexpat.a"
-			"${AE_SKIA_DIR}/lib/libwuffs.a"
-			"${AE_SKIA_DIR}/lib/libbentleyottmann.a"
-			"${AE_SKIA_DIR}/lib/libdng_sdk.a"
-			"${AE_SKIA_DIR}/lib/libpiex.a")
+		if(EXISTS "${AE_SKIA_DIR}/lib/libskia.a")
+			set(_ae_skia_libdir "${AE_SKIA_DIR}/lib")
+		elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$"
+				AND EXISTS "${AE_SKIA_DIR}/out/Release-arm64/libskia.a")
+			set(_ae_skia_libdir "${AE_SKIA_DIR}/out/Release-arm64")
+		elseif(EXISTS "${AE_SKIA_DIR}/out/Release-x64/libskia.a")
+			set(_ae_skia_libdir "${AE_SKIA_DIR}/out/Release-x64")
+		endif()
+		if(_ae_skia_libdir)
+			set(AE_SKIA_LIBRARIES
+				"${_ae_skia_libdir}/libskia.a"
+				"${_ae_skia_libdir}/libskcms.a"
+				"${_ae_skia_libdir}/libzlib.a"
+				"${_ae_skia_libdir}/libpng.a"
+				"${_ae_skia_libdir}/libjpeg.a"
+				"${_ae_skia_libdir}/libwebp.a"
+				"${_ae_skia_libdir}/libwebp_sse41.a"
+				"${_ae_skia_libdir}/libfreetype2.a"
+				"${_ae_skia_libdir}/libharfbuzz.a"
+				"${_ae_skia_libdir}/libicu.a"
+				"${_ae_skia_libdir}/libexpat.a"
+				"${_ae_skia_libdir}/libwuffs.a"
+				"${_ae_skia_libdir}/libbentleyottmann.a"
+				"${_ae_skia_libdir}/libdng_sdk.a"
+				"${_ae_skia_libdir}/libpiex.a")
+		endif()
+	endif()
+	if(NOT _ae_skia_libdir)
+		set(AE_SKIA_RESOLVED OFF)
+		message(WARNING "ae_add_plugin: Skia libs not found in ${AE_SKIA_DIR} - editor uses the native canvas")
 	endif()
 elseif(AE_SKIA_FETCH AND NOT WIN32)
 	set(_ae_skia_tag "m124-08a5439a6b")
@@ -462,22 +489,37 @@ elseif(AE_SKIA_FETCH AND NOT WIN32)
 			set(AE_SKIA_INCLUDE_DIR "${_ae_skia_root}")
 			set(AE_SKIA_RESOLVED ON)
 			set(AE_SKIA_NEEDS_ZLIB_SHIM ON)
-			set(AE_SKIA_LIBRARIES
-				"${_ae_skia_root}/lib/libskia.a"
-				"${_ae_skia_root}/lib/libskcms.a"
-				"${_ae_skia_root}/lib/libzlib.a"
-				"${_ae_skia_root}/lib/libpng.a"
-				"${_ae_skia_root}/lib/libjpeg.a"
-				"${_ae_skia_root}/lib/libwebp.a"
-				"${_ae_skia_root}/lib/libwebp_sse41.a"
-				"${_ae_skia_root}/lib/libfreetype2.a"
-				"${_ae_skia_root}/lib/libharfbuzz.a"
-				"${_ae_skia_root}/lib/libicu.a"
-				"${_ae_skia_root}/lib/libexpat.a"
-				"${_ae_skia_root}/lib/libwuffs.a"
-				"${_ae_skia_root}/lib/libbentleyottmann.a"
-				"${_ae_skia_root}/lib/libdng_sdk.a"
-				"${_ae_skia_root}/lib/libpiex.a")
+			# Locate libs: legacy lib/ or prebuilt out/Release-<arch>/.
+			set(_ae_skia_libdir "")
+			if(EXISTS "${_ae_skia_root}/lib/libskia.a")
+				set(_ae_skia_libdir "${_ae_skia_root}/lib")
+			elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$"
+					AND EXISTS "${_ae_skia_root}/out/Release-arm64/libskia.a")
+				set(_ae_skia_libdir "${_ae_skia_root}/out/Release-arm64")
+			elseif(EXISTS "${_ae_skia_root}/out/Release-x64/libskia.a")
+				set(_ae_skia_libdir "${_ae_skia_root}/out/Release-x64")
+			endif()
+			if(_ae_skia_libdir)
+				set(AE_SKIA_LIBRARIES
+					"${_ae_skia_libdir}/libskia.a"
+					"${_ae_skia_libdir}/libskcms.a"
+					"${_ae_skia_libdir}/libzlib.a"
+					"${_ae_skia_libdir}/libpng.a"
+					"${_ae_skia_libdir}/libjpeg.a"
+					"${_ae_skia_libdir}/libwebp.a"
+					"${_ae_skia_libdir}/libwebp_sse41.a"
+					"${_ae_skia_libdir}/libfreetype2.a"
+					"${_ae_skia_libdir}/libharfbuzz.a"
+					"${_ae_skia_libdir}/libicu.a"
+					"${_ae_skia_libdir}/libexpat.a"
+					"${_ae_skia_libdir}/libwuffs.a"
+					"${_ae_skia_libdir}/libbentleyottmann.a"
+					"${_ae_skia_libdir}/libdng_sdk.a"
+					"${_ae_skia_libdir}/libpiex.a")
+			else()
+				set(AE_SKIA_RESOLVED OFF)
+				message(WARNING "ae_add_plugin: Skia libs not found in ${_ae_skia_root} - editor uses the native canvas")
+			endif()
 		endif()
 	endif()
 endif()
@@ -492,6 +534,8 @@ if(AE_SKIA_RESOLVED)
 		file(WRITE "${_ae_shim_dir}/SkiaZlibShim.cpp"
 "// Forwards the inflate symbols freetype needs to the real zlib.\n"
 "#include <zlib.h>\n"
+"#undef inflateInit\n"
+"#undef inflateInit2\n"
 "extern \"C\" {\n"
 "int inflateInit_(z_streamp strm, const char* version, int stream_size) {\n"
 "	return inflateInit2_(strm, ZLIB_VERSION, stream_size);\n"
