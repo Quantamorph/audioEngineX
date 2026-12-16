@@ -1647,7 +1647,7 @@ inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 							buf.size()) {
 							auto data = SkData::MakeWithCopy(buf.data(),
 															 buf.size());
-							auto codec = SkCodec::MakeFromData(data);
+							auto codec = SkCodec::makeFromData(data);
 							if (codec) {
 								const SkImageInfo info = codec->getInfo();
 								SkBitmap bmp;
@@ -1655,7 +1655,7 @@ inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 									codec->getPixels(info, bmp.getPixels(),
 													 bmp.rowBytes()) ==
 										SkCodec::kSuccess) {
-									img = SkImage::MakeFromBitmap(bmp);
+									img = SkImage::makeFromBitmap(bmp);
 								}
 							}
 						}
