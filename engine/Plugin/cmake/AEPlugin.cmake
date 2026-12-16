@@ -529,9 +529,13 @@ if(AE_SKIA_RESOLVED)
 	# prebuilt zlib does not export; the shim forwards them to the real
 	# zlib. It must link AFTER libskia (static link order).
 	if(AE_SKIA_NEEDS_ZLIB_SHIM AND NOT TARGET ae_plugin_skia_zlib_shim)
+		# The shim is C; make sure C is enabled (the SDK is CXX-only, the
+		# ae_plugin_test_aeplugin mini-project is C-only).
+		if(NOT CMAKE_C_COMPILER)
+			enable_language(C)
+		endif()
 		set(_ae_shim_dir "${CMAKE_BINARY_DIR}/_deps/skia/zlib_shim")
 		file(MAKE_DIRECTORY "${_ae_shim_dir}")
-		# C (not C++): the shim must build even in C-only projects.
 		file(WRITE "${_ae_shim_dir}/SkiaZlibShim.c"
 "/* Forwards the inflate symbols freetype needs to the prebuilt zlib. */\n"
 "/* The pinned prebuilt bundles Chrome's zlib with Cr_z_-prefixed symbols; */\n"
