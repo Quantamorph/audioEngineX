@@ -979,6 +979,16 @@ String CMakePresetsJson(const String& buildType, const String& vst3SdkDir,
 	  "cacheVariables": {
 		@SDK_LINE@"CMAKE_BUILD_TYPE": "@CFG@"
 	  }
+	},
+	{
+	  "name": "xcode",
+	  "displayName": "Xcode",
+	  "description": "Build with the Xcode generator (macOS)",
+	  "generator": "Xcode",
+	  "binaryDir": "${sourceDir}/out/build/xcode",
+	  "cacheVariables": {
+		@SDK_ONLY@
+	  }
 	}
   ],
   "buildPresets": [
@@ -1000,6 +1010,21 @@ String CMakePresetsJson(const String& buildType, const String& vst3SdkDir,
 	{
 	  "name": "vscode-ninja",
 	  "configurePreset": "vscode-ninja"
+	},
+	{
+	  "name": "xcode",
+	  "configurePreset": "xcode",
+	  "configuration": "@CFG@"
+	},
+	{
+	  "name": "xcode-debug",
+	  "configurePreset": "xcode",
+	  "configuration": "Debug"
+	},
+	{
+	  "name": "xcode-release",
+	  "configurePreset": "xcode",
+	  "configuration": "Release"
 	}
   ]
 }
@@ -1026,17 +1051,25 @@ String ReadmeBuildMd(const ExportRequest& req) {
 	s += "`" + d.name.Std() + ".aeproj` (single source of truth).\n\n";
 	s += "## Build\n\n";
 	s += "### Visual Studio 2026\n\n";
-	s += "Open this folder in Visual Studio 2026 (File > Open > Folder). VS\n";
-	s += "detects `CMakeLists.txt` and the `vs2026-x64` preset in\n";
-	s += "`CMakePresets.json`, configures automatically, and builds with F7.\n\n";
+	s += "Open the generated solution in `out/build/vs2026-x64/` (run\n";
+	s += "`cmake --preset vs2026-x64` first if it does not exist yet), or\n";
+	s += "open this folder - VS offers the `vs2026-x64` preset from\n";
+	s += "`CMakePresets.json`. Build with F7.\n\n";
 	s += "### VS Code\n\n";
 	s += "Open this folder in VS Code. Install the recommended extensions\n";
 	s += "(see `.vscode/extensions.json`); CMake Tools then configures with\n";
 	s += "the `vscode-ninja` preset. Build with CMake: Build (F7).\n\n";
+	s += "### Xcode (macOS)\n\n";
+	s += "Open the generated project in `out/build/xcode/` (run\n";
+	s += "`cmake --preset xcode` first if it does not exist yet). Xcode\n";
+	s += "cannot open a bare CMake folder - it needs the `.xcodeproj`.\n";
+	s += "Build with Cmd+R.\n\n";
 	s += "### Command line\n\n";
 	s += "```\n";
 	s += "cmake --preset vs2026-x64\n";
 	s += "cmake --build --preset vs2026-x64\n";
+	s += "cmake --preset xcode        # macOS\n";
+	s += "cmake --build --preset xcode\n";
 	s += "```\n\n";
 	s += "## Formats\n\n";
 	s += "Formats selected in Plugin Setup: " + FormatTokens(d).Std() + ".\n\n";
@@ -5322,11 +5355,19 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& reqIn) {
 
 	// 3) Prepare the output directory tree.
 	const Path dir = req.outputDir;
+	// VS Code workspace files are only written for VS Code exports (or
+	// legacy exports without an IDE id). VS/Xcode open the CMake-generated
+	// .sln/.xcodeproj instead, so they get no .code-workspace/.vscode.
+	const bool wantVsCode =
+		req.ideId.Empty() || req.ideId.Std() == "vscode";
 	if (auto r = File::CreateDirectories(dir); !r) return Error(r.Error());
 	if (auto r = File::CreateDirectories(dir.Child("cmake")); !r) return Error(r.Error());
 	if (auto r = File::CreateDirectories(dir.Child("source")); !r) return Error(r.Error());
 	if (auto r = File::CreateDirectories(dir.Child("assets")); !r) return Error(r.Error());
-	if (auto r = File::CreateDirectories(dir.Child(".vscode")); !r) return Error(r.Error());
+	if (wantVsCode) {
+		if (auto r = File::CreateDirectories(dir.Child(".vscode")); !r)
+			return Error(r.Error());
+	}
 	if (auto r = File::CreateDirectories(dir.Child(".github")); !r) return Error(r.Error());
 
 	ExportManifest m;
@@ -5472,22 +5513,20 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& reqIn) {
 			plugin::PluginMetadataJson(req.project.description).Std());
 		!r)
 		return Error(r.Error());
-	if (auto r = File::WriteAllText(m.vscodeExtensionsFile,
-								   VsCodeExtensionsJson().Std());
-		!r)
-		return Error(r.Error());
-	if (auto r = File::WriteAllText(m.vscodeSettingsFile,
-								   VsCodeSettingsJson().Std());
-		!r)
-		return Error(r.Error());
-	if (auto r = File::WriteAllText(m.workspaceFile,
-								   VsCodeWorkspaceJson().Std());
-		!r)
-		return Error(r.Error());
-	if (auto r = File::WriteAllText(m.workspaceFile,
-								   VsCodeWorkspaceJson().Std());
-		!r)
-		return Error(r.Error());
+	if (wantVsCode) {
+		if (auto r = File::WriteAllText(m.vscodeExtensionsFile,
+									   VsCodeExtensionsJson().Std());
+			!r)
+			return Error(r.Error());
+		if (auto r = File::WriteAllText(m.vscodeSettingsFile,
+									   VsCodeSettingsJson().Std());
+			!r)
+			return Error(r.Error());
+		if (auto r = File::WriteAllText(m.workspaceFile,
+									   VsCodeWorkspaceJson().Std());
+			!r)
+			return Error(r.Error());
+	}
 
 	return m;
 }

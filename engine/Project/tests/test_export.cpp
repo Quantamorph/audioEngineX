@@ -142,6 +142,9 @@ void TestExportWritesBundle() {
 		const std::string& s = presets.Value().Std();
 		Check(s.find("Visual Studio 18 2026") != std::string::npos, "presets has VS2026");
 		Check(s.find("vscode-ninja") != std::string::npos, "presets has ninja");
+		Check(s.find("\"name\": \"xcode\"") != std::string::npos, "presets has xcode");
+		Check(s.find("\"generator\": \"Xcode\"") != std::string::npos,
+			  "presets has Xcode generator");
 		// Default buildType is Release: Ninja CMAKE_BUILD_TYPE + VS build
 		// preset configuration, with both explicit VS variants offered.
 		Check(s.find("\"CMAKE_BUILD_TYPE\": \"Release\"") != std::string::npos,
@@ -605,6 +608,62 @@ void TestExportCopiesUiAssets() {
 
 		} // namespace
 
+void TestIdeSpecificFiles() {
+	// VS Code export: workspace + .vscode files written.
+	{
+		Path dir = File::TempDirectory().Value().Child("ae_export_vscode");
+		File::RemoveAll(dir);
+		ExportRequest req = MakeRequest(dir);
+		req.ideId = "vscode";
+		auto r = ExportBundle::Export(req);
+		Check(r.HasValue(), "vscode export ok");
+		if (r) {
+			Check(File::Exists(r.Value().workspaceFile), "vscode workspace exists");
+			Check(File::Exists(r.Value().vscodeExtensionsFile),
+				  "vscode extensions exists");
+			Check(File::Exists(r.Value().vscodeSettingsFile),
+				  "vscode settings exists");
+		}
+		File::RemoveAll(dir);
+	}
+	// VS export: no VS Code files (VS opens the generated .sln instead).
+	{
+		Path dir = File::TempDirectory().Value().Child("ae_export_vs");
+		File::RemoveAll(dir);
+		ExportRequest req = MakeRequest(dir);
+		req.ideId = "vs2026";
+		auto r = ExportBundle::Export(req);
+		Check(r.HasValue(), "vs export ok");
+		if (r) {
+			Check(!File::Exists(r.Value().workspaceFile),
+				  "vs has no workspace file");
+			Check(!File::Exists(r.Value().vscodeExtensionsFile),
+				  "vs has no vscode extensions");
+			Check(!File::Exists(r.Value().vscodeSettingsFile),
+				  "vs has no vscode settings");
+			Check(!File::IsDirectory(dir.Child(".vscode")),
+				  "vs has no .vscode dir");
+		}
+		File::RemoveAll(dir);
+	}
+	// Xcode export: no VS Code files either (Xcode opens the .xcodeproj).
+	{
+		Path dir = File::TempDirectory().Value().Child("ae_export_xcode");
+		File::RemoveAll(dir);
+		ExportRequest req = MakeRequest(dir);
+		req.ideId = "xcode";
+		auto r = ExportBundle::Export(req);
+		Check(r.HasValue(), "xcode export ok");
+		if (r) {
+			Check(!File::Exists(r.Value().workspaceFile),
+				  "xcode has no workspace file");
+			Check(!File::IsDirectory(dir.Child(".vscode")),
+				  "xcode has no .vscode dir");
+		}
+		File::RemoveAll(dir);
+	}
+}
+
 int main() {
 	TestExportWritesBundle();
 	TestExportParamRanges();
@@ -613,6 +672,7 @@ int main() {
 	TestExportInstalledSdkLayout();
 	TestValidationGate();
 	TestDerivedIds();
+	TestIdeSpecificFiles();
 
 	if (g_failures != 0) {
 		std::printf("%d test(s) failed\n", g_failures);

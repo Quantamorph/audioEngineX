@@ -51,6 +51,12 @@ struct ExportRequest {
 	// assistants opened on this folder can slice UI elements without
 	// hunting for the tool next to the Designer app. Empty = skip.
 	Path sliceToolPath;
+	// Optional: the IDE this bundle is exported for ("vscode", "vs2026",
+	// "xcode"). When set, only that IDE's workspace files are written
+	// (.code-workspace + .vscode/ for VS Code; VS/Xcode open the
+	// CMake-generated .sln/.xcodeproj instead, so they get nothing
+	// extra). Empty = write everything (legacy behavior).
+	String ideId;
 };
 
 // Summary of what was written (paths relative to outputDir are FileName-only).

@@ -130,6 +130,27 @@ jobs:
           Get-ChildItem packaging\windows\stage\third_party\vst3sdk -Recurse -Force -File -Filter ".git*" | Remove-Item -Force
           Get-ChildItem packaging\windows\stage\third_party\vst3sdk | Select-Object Name
 
+      # Bundle CMake + Ninja so the Designer can run the pre-launch
+      # configure (cmake --preset) on user machines without a CMake
+      # install. The Designer probes tools/cmake/bin next to the install
+      # tree (see FindCMakeExe). CMake is BSD-licensed.
+      - name: Bundle CMake + Ninja
+        shell: pwsh
+        run: |
+          $cmakeVer = "4.5.0"
+          $zip = "cmake-$cmakeVer-windows-x86_64.zip"
+          Invoke-WebRequest -Uri "https://cmake.org/files/v4.5/$zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath cmake-dist
+          Invoke-WebRequest -Uri "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-win.zip" -OutFile ninja-win.zip
+          Expand-Archive ninja-win.zip -DestinationPath ninja-dist
+          $stage = "packaging\windows\stage\tools\cmake"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item -Recurse "cmake-dist\cmake-$cmakeVer-windows-x86_64\bin" "$stage\bin"
+          Copy-Item -Recurse "cmake-dist\cmake-$cmakeVer-windows-x86_64\share" "$stage\share"
+          Copy-Item "ninja-dist\ninja.exe" "$stage\bin\ninja.exe"
+          & "$stage\bin\cmake.exe" --version
+          & "$stage\bin\ninja.exe" --version
+
       - name: Download VC++ redistributable
         shell: bash
         run: curl -L -o packaging/windows/vc_redist.x64.exe "https://aka.ms/vs/17/release/vc_redist.x64.exe"
@@ -287,6 +308,23 @@ jobs:
           find AppDir/usr/third_party/vst3sdk -name '.git*' -type f -delete
           ls AppDir/usr/bin AppDir/usr/third_party/vst3sdk | head -20
 
+      # Bundle CMake + Ninja (see Windows job) so the Designer can run
+      # the pre-launch configure inside the AppImage.
+      - name: Bundle CMake + Ninja
+        shell: bash
+        run: |
+          CMAKE_VER=4.5.0
+          curl -fsSL -o cmake.tar.gz "https://cmake.org/files/v4.5/cmake-${CMAKE_VER}-linux-x86_64.tar.gz"
+          tar xzf cmake.tar.gz
+          curl -fsSL -o ninja.zip "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-linux.zip"
+          unzip -o ninja.zip -d ninja-dist
+          mkdir -p AppDir/usr/tools/cmake
+          cp -r "cmake-${CMAKE_VER}-linux-x86_64/bin" AppDir/usr/tools/cmake/bin
+          cp -r "cmake-${CMAKE_VER}-linux-x86_64/share" AppDir/usr/tools/cmake/share
+          cp ninja-dist/ninja AppDir/usr/tools/cmake/bin/ninja
+          chmod +x AppDir/usr/tools/cmake/bin/cmake AppDir/usr/tools/cmake/bin/ninja
+          AppDir/usr/tools/cmake/bin/cmake --version
+
       - name: Download linuxdeploy + Qt plugin
         shell: bash
         run: |
@@ -425,6 +463,21 @@ jobs:
           cp -r third_party/vst3sdk "$APP/Contents/third_party/vst3sdk"
           find "$APP/Contents/third_party/vst3sdk" -name .git -prune -exec rm -rf {} +
           find "$APP/Contents/third_party/vst3sdk" -name '.git*' -type f -delete
+          # Bundle CMake + Ninja inside the .app (see Windows job) so the
+          # Designer can run the pre-launch configure on user machines.
+          CMAKE_VER=4.5.0
+          curl -fsSL -o cmake.tar.gz "https://cmake.org/files/v4.5/cmake-${CMAKE_VER}-macos-universal.tar.gz"
+          tar xzf cmake.tar.gz
+          CMAKE_APP=$(find . -maxdepth 3 -name "CMake.app" -type d | head -n1)
+          echo "CMake.app: $CMAKE_APP"
+          curl -fsSL -o ninja.zip "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip"
+          unzip -o ninja.zip -d ninja-dist
+          mkdir -p "$APP/Contents/tools/cmake"
+          cp -r "$CMAKE_APP/Contents/bin" "$APP/Contents/tools/cmake/bin"
+          cp -r "$CMAKE_APP/Contents/share" "$APP/Contents/tools/cmake/share"
+          cp ninja-dist/ninja "$APP/Contents/tools/cmake/bin/ninja"
+          chmod +x "$APP/Contents/tools/cmake/bin/cmake" "$APP/Contents/tools/cmake/bin/ninja"
+          "$APP/Contents/tools/cmake/bin/cmake" --version
           ln -s /Applications stage/Applications
           hdiutil create -volname "audioEngine X" -srcfolder stage -ov -format UDZO "audioEngineX-$AE_VERSION-macos-arm64.dmg"
           ls -la *.dmg

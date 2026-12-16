@@ -1132,7 +1132,115 @@ static Path FindSliceToolPath() {
 	return Path();
 }
 
-Path MainWindow::ExportForIde(const Path& folder, QString* errorOut) {
+// Locate a CMake executable for the pre-launch configure step. Probes, in
+// order: the copy bundled with audioEngine X (tools/cmake/bin next to the
+// install tree - see release.yml), PATH, then platform locations (VS-bundled
+// CMake via vswhere on Windows, Xcode/CommandLineTools/Homebrew on macOS,
+// /usr/bin on Linux). Empty when no CMake is available (the launch then
+// falls back to opening the folder).
+static QString FindCMakeExe() {
+#if defined(Q_OS_WIN)
+	const QString exeName = QStringLiteral("cmake.exe");
+#else
+	const QString exeName = QStringLiteral("cmake");
+#endif
+	// Bundled copy: walk up from the executable like FindVst3SdkDir.
+	QDir dir(QCoreApplication::applicationDirPath());
+	for (int i = 0; i < 6; ++i) {
+		const QString cand =
+			dir.absoluteFilePath(QStringLiteral("tools/cmake/bin/") + exeName);
+		if (QFileInfo::exists(cand)) return QDir::cleanPath(cand);
+		if (!dir.cdUp()) break;
+	}
+	// PATH.
+	const QString onPath = QStandardPaths::findExecutable(QStringLiteral("cmake"));
+	if (!onPath.isEmpty()) return onPath;
+#if defined(Q_OS_WIN)
+	// VS-bundled CMake via vswhere (fixed installer path).
+	const QString vswhere = QStringLiteral(
+		"C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe");
+	if (QFileInfo::exists(vswhere)) {
+		QProcess proc;
+		proc.start(vswhere,
+				   {QStringLiteral("-latest"),
+					QStringLiteral("-requires"),
+					QStringLiteral("Microsoft.VisualStudio.Component.VSCMake"),
+					QStringLiteral("-property"),
+					QStringLiteral("installationPath")});
+		if (proc.waitForFinished(15000)) {
+			const QString install =
+				QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+			const QString cand = install +
+				QStringLiteral("/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe");
+			if (!install.isEmpty() && QFileInfo::exists(cand))
+				return QDir::cleanPath(cand);
+		}
+	}
+	const QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
+	for (const QString& cand :
+		 {QStringLiteral("C:/Program Files/CMake/bin/cmake.exe"),
+		  localAppData + QStringLiteral("/Programs/CMake/bin/cmake.exe")}) {
+		if (QFileInfo::exists(cand)) return QDir::cleanPath(cand);
+	}
+#else
+	for (const QString& cand :
+		 {QStringLiteral("/Applications/Xcode.app/Contents/Developer/usr/bin/cmake"),
+		  QStringLiteral("/Library/Developer/CommandLineTools/usr/bin/cmake"),
+		  QStringLiteral("/opt/homebrew/bin/cmake"),
+		  QStringLiteral("/usr/local/bin/cmake"),
+		  QStringLiteral("/usr/bin/cmake")}) {
+		if (QFileInfo::exists(cand)) return QDir::cleanPath(cand);
+	}
+#endif
+	return QString();
+}
+
+// Run `cmake --preset <preset>` in the project folder (pre-launch configure
+// so VS/Xcode open a real .sln/.xcodeproj). Returns true on success; on
+// failure `errorOut` carries the first error line (or a generic message).
+static bool RunCMakeConfigure(const QString& dir, const QString& preset,
+							  QString* errorOut) {
+	const QString cmake = FindCMakeExe();
+	if (cmake.isEmpty()) {
+		if (errorOut) *errorOut = QStringLiteral("CMake not found");
+		return false;
+	}
+	QProcess proc;
+	proc.setProgram(cmake);
+	proc.setArguments({QStringLiteral("--preset"), preset});
+	proc.setWorkingDirectory(dir);
+	proc.start();
+	if (!proc.waitForStarted(15000)) {
+		if (errorOut) *errorOut = QStringLiteral("could not start CMake");
+		return false;
+	}
+	if (!proc.waitForFinished(300000)) {
+		proc.kill();
+		if (errorOut) *errorOut = QStringLiteral("CMake configure timed out");
+		return false;
+	}
+	if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+		const QString err = QString::fromUtf8(
+			proc.readAllStandardError() + proc.readAllStandardOutput());
+		QString first;
+		for (const QString& line : err.split(QLatin1Char('\n'))) {
+			const QString t = line.trimmed();
+			if (t.isEmpty()) continue;
+			if (first.isEmpty()) first = t;
+			if (t.contains(QStringLiteral("error"), Qt::CaseInsensitive)) {
+				first = t;
+				break;
+			}
+		}
+		if (first.isEmpty()) first = QStringLiteral("CMake configure failed");
+		if (errorOut) *errorOut = first;
+		return false;
+	}
+	return true;
+}
+
+Path MainWindow::ExportForIde(const Path& folder, const QString& ideId,
+							   QString* errorOut) {
 	// Export into the project folder without wiping it: generated files are
 	// overwritten, but user edits, extra sources and build dirs (out/) stay.
 	File::CreateDirectories(folder);
@@ -1145,6 +1253,7 @@ Path MainWindow::ExportForIde(const Path& folder, QString* errorOut) {
 	req.project = controller_.GetProject();
 	req.aeu = controller_.GetAeu();
 	req.outputDir = folder;
+	req.ideId = String(ideId.toStdString());
 	req.clapIncludeDir = FindClapIncludeDir();
 	req.uiGenerationDir = UiGenerationRoot();
 	req.sliceToolPath = FindSliceToolPath();
@@ -1685,7 +1794,7 @@ void MainWindow::OnLaunchIde() {
 	// 3) Export the bundle into the project folder (no wipe: IDE edits and
 	// build outputs in the folder survive re-launches).
 	QString exportError;
-	const Path outDir = ExportForIde(folder, &exportError);
+	const Path outDir = ExportForIde(folder, launchId, &exportError);
 	if (outDir.Empty()) {
 		SetStatus("Export failed - cannot launch IDE: " + exportError);
 		// Show the offending fields on the Plugin Setup page (same as OnExport).
@@ -1716,11 +1825,21 @@ void MainWindow::OnLaunchIde() {
 
 	bool started = false;
 	if (ide.id == QStringLiteral("vs2026")) {
-		// Prefer the preset-generated solution when a configure already ran;
-		// otherwise open the folder (VS offers the CMake presets from there).
+		// Prefer the preset-generated solution; configure first when no
+		// configure has run yet so VS opens a real .sln, not the folder.
 		const QDir buildDir(dir + QStringLiteral("/out/build/vs2026-x64"));
-		const QStringList slns =
+		QStringList slns =
 			buildDir.entryList(QStringList() << QStringLiteral("*.sln"), QDir::Files);
+		if (slns.isEmpty()) {
+			QString cfgErr;
+			if (RunCMakeConfigure(dir, QStringLiteral("vs2026-x64"), &cfgErr)) {
+				slns = buildDir.entryList(QStringList() << QStringLiteral("*.sln"),
+										  QDir::Files);
+			} else {
+				SetStatus(QStringLiteral("CMake configure failed (%1) - opening folder instead")
+							.arg(cfgErr));
+			}
+		}
 		const QString target =
 			!slns.isEmpty() ? buildDir.filePath(slns.first()) : dir;
 		started = QProcess::startDetached(exe, QStringList() << target);
@@ -1734,8 +1853,25 @@ void MainWindow::OnLaunchIde() {
 		started = QProcess::startDetached(
 			exe, QStringList() << (QFileInfo::exists(ws) ? ws : dir));
 	} else if (ide.id == QStringLiteral("xcode")) {
+		// Xcode cannot open a CMake folder: configure first so a real
+		// .xcodeproj exists, then open it.
+		const QDir buildDir(dir + QStringLiteral("/out/build/xcode"));
+		QStringList projs = buildDir.entryList(
+			QStringList() << QStringLiteral("*.xcodeproj"), QDir::Dirs);
+		if (projs.isEmpty()) {
+			QString cfgErr;
+			if (RunCMakeConfigure(dir, QStringLiteral("xcode"), &cfgErr)) {
+				projs = buildDir.entryList(
+					QStringList() << QStringLiteral("*.xcodeproj"), QDir::Dirs);
+			} else {
+				SetStatus(QStringLiteral("CMake configure failed (%1) - opening folder instead")
+							.arg(cfgErr));
+			}
+		}
+		const QString target =
+			!projs.isEmpty() ? buildDir.filePath(projs.first()) : dir;
 		started = QProcess::startDetached(QStringLiteral("open"),
-										  QStringList() << QStringLiteral("-a") << exe << dir);
+									  QStringList() << QStringLiteral("-a") << exe << target);
 	}
 	if (started)
 		SetStatus("Exported to " + dir + " and launched " + ide.name);
@@ -2733,6 +2869,8 @@ void MainWindow::OnExport() {
 	req.project = controller_.GetProject();
 	req.aeu = controller_.GetAeu();
 	req.outputDir = work;
+	if (const ExporterPage::IdeChoice* sel = exporterPage_->SelectedIde())
+		req.ideId = String(sel->id.toStdString());
 	req.clapIncludeDir = FindClapIncludeDir();
 	req.uiGenerationDir = UiGenerationRoot();
 	req.sliceToolPath = FindSliceToolPath();
