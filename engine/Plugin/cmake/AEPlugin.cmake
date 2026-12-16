@@ -531,25 +531,23 @@ if(AE_SKIA_RESOLVED)
 	if(AE_SKIA_NEEDS_ZLIB_SHIM AND NOT TARGET ae_plugin_skia_zlib_shim)
 		set(_ae_shim_dir "${CMAKE_BINARY_DIR}/_deps/skia/zlib_shim")
 		file(MAKE_DIRECTORY "${_ae_shim_dir}")
-		file(WRITE "${_ae_shim_dir}/SkiaZlibShim.cpp"
-"// Forwards the inflate symbols freetype needs to the prebuilt zlib.\n"
-"// The pinned prebuilt bundles Chrome's zlib with Cr_z_-prefixed symbols;\n"
-"// freetype references unprefixed symbols. These forwards bridge the gap.\n"
-"extern \"C\" {\n"
+		# C (not C++): the shim must build even in C-only projects.
+		file(WRITE "${_ae_shim_dir}/SkiaZlibShim.c"
+"/* Forwards the inflate symbols freetype needs to the prebuilt zlib. */\n"
+"/* The pinned prebuilt bundles Chrome's zlib with Cr_z_-prefixed symbols; */\n"
+"/* freetype references unprefixed symbols. These forwards bridge the gap. */\n"
 "int Cr_z_inflateInit2_(void* strm, int windowBits, const char* version, int stream_size);\n"
 "int Cr_z_inflateEnd(void* strm);\n"
 "int Cr_z_inflateReset(void* strm);\n"
 "int Cr_z_inflate(void* strm, int flush);\n"
-"}\n"
-"extern \"C\" int inflateInit2_(void* strm, int windowBits, const char* version, int stream_size) {\n"
+"int inflateInit2_(void* strm, int windowBits, const char* version, int stream_size) {\n"
 "	return Cr_z_inflateInit2_(strm, windowBits, version, stream_size);\n"
 "}\n"
-"extern \"C\" int inflateEnd(void* strm) { return Cr_z_inflateEnd(strm); }\n"
-"extern \"C\" int inflateReset(void* strm) { return Cr_z_inflateReset(strm); }\n"
-"extern \"C\" int inflate(void* strm, int flush) { return Cr_z_inflate(strm, flush); }\n")
-		if(EXISTS "${_ae_shim_dir}/SkiaZlibShim.cpp")
-			add_library(ae_plugin_skia_zlib_shim STATIC "${_ae_shim_dir}/SkiaZlibShim.cpp")
-			set_target_properties(ae_plugin_skia_zlib_shim PROPERTIES LINKER_LANGUAGE CXX)
+"int inflateEnd(void* strm) { return Cr_z_inflateEnd(strm); }\n"
+"int inflateReset(void* strm) { return Cr_z_inflateReset(strm); }\n"
+"int inflate(void* strm, int flush) { return Cr_z_inflate(strm, flush); }\n")
+		if(EXISTS "${_ae_shim_dir}/SkiaZlibShim.c")
+			add_library(ae_plugin_skia_zlib_shim STATIC "${_ae_shim_dir}/SkiaZlibShim.c")
 		endif()
 	endif()
 endif()
