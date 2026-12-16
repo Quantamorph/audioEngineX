@@ -547,7 +547,10 @@ if(AE_SKIA_RESOLVED)
 "extern \"C\" int inflateEnd(void* strm) { return Cr_z_inflateEnd(strm); }\n"
 "extern \"C\" int inflateReset(void* strm) { return Cr_z_inflateReset(strm); }\n"
 "extern \"C\" int inflate(void* strm, int flush) { return Cr_z_inflate(strm, flush); }\n")
-		add_library(ae_plugin_skia_zlib_shim STATIC "${_ae_shim_dir}/SkiaZlibShim.cpp")
+		if(EXISTS "${_ae_shim_dir}/SkiaZlibShim.cpp")
+			add_library(ae_plugin_skia_zlib_shim STATIC "${_ae_shim_dir}/SkiaZlibShim.cpp")
+			set_target_properties(ae_plugin_skia_zlib_shim PROPERTIES LINKER_LANGUAGE CXX)
+		endif()
 	endif()
 endif()
 

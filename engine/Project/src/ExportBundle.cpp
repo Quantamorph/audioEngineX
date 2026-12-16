@@ -1436,6 +1436,7 @@ struct TemplateSynth {
 #include <include/core/SkPaint.h>
 #include <include/core/SkPath.h>
 #include <include/core/SkRRect.h>
+#include <include/core/SkRefCnt.h>
 #include <include/codec/SkCodec.h>
 #include <include/codec/SkEncodedImageFormat.h>
 #include <include/core/SkData.h>
@@ -1587,7 +1588,7 @@ inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 	}
 	SkCanvas skCanvas(cache);
 	skCanvas.clear(SkColorSetARGB(0, 0, 0, 0));
-	static std::map<std::string, SkImage> imageCache;
+	static std::map<std::string, sk_sp<SkImage>> imageCache;
 	for (const AeDrawCmd& cmd : canvas.cmds) {
 		if (cmd.color.a == 0) continue;
 		SkPaint paint;
@@ -1634,7 +1635,7 @@ inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 		case AeCmdKind::Image: {
 			auto it = imageCache.find(cmd.imagePath);
 			if (it == imageCache.end()) {
-				SkImage img;
+				sk_sp<SkImage> img;
 				FILE* f = std::fopen(cmd.imagePath.c_str(), "rb");
 				if (f) {
 					std::fseek(f, 0, SEEK_END);
@@ -1671,9 +1672,9 @@ inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 					skCanvas.translate(-cmd.pivotX, -cmd.pivotY);
 				}
 				skCanvas.drawImageRect(
-					it->second,
-					SkRect::MakeXYWH(0, 0, static_cast<float>(it->second.width()),
-									 static_cast<float>(it->second.height())),
+					*it->second,
+					SkRect::MakeXYWH(0, 0, static_cast<float>(it->second->width()),
+									 static_cast<float>(it->second->height())),
 					SkRect::MakeXYWH(cmd.x0, cmd.y0, cmd.x1, cmd.y1),
 					SkSamplingOptions(), nullptr, SkCanvas::kStrict_SrcRectConstraint);
 				skCanvas.restore();
@@ -2443,10 +2444,11 @@ inline void AeEditorReplayCg(CGContextRef ctx, const AeEditorCanvas& canvas,
 			if (provider) {
 				CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
 				CGImageRef img = CGImageCreate(
-					width, height, 8, 32, static_cast<size_t>(bmp.rowBytes()),
+					static_cast<size_t>(width), static_cast<size_t>(height),
+					8, 32, static_cast<size_t>(bmp.rowBytes()),
 					cs, kCGImageAlphaPremultipliedLast |
 							kCGBitmapByteOrder32Little,
-					nullptr, provider, nullptr, false,
+					provider, nullptr, false,
 					kCGRenderingIntentDefault);
 				if (img) {
 					CGContextSaveGState(ctx);
