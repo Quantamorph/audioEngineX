@@ -1647,7 +1647,7 @@ inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 							buf.size()) {
 							auto data = SkData::MakeWithCopy(buf.data(),
 															 buf.size());
-							auto codec = SkCodec::makeFromData(data);
+							auto codec = SkCodec::MakeFromData(data);
 							if (codec) {
 								const SkImageInfo info = codec->getInfo();
 								SkBitmap bmp;
@@ -1655,7 +1655,7 @@ inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 									codec->getPixels(info, bmp.getPixels(),
 													 bmp.rowBytes()) ==
 										SkCodec::kSuccess) {
-									img = SkImage::makeFromBitmap(bmp);
+									img = SkImage::MakeFromBitmap(bmp);
 								}
 							}
 						}
@@ -1672,7 +1672,7 @@ inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 					skCanvas.translate(-cmd.pivotX, -cmd.pivotY);
 				}
 				skCanvas.drawImageRect(
-					*it->second,
+					it->second,
 					SkRect::MakeXYWH(0, 0, static_cast<float>(it->second->width()),
 									 static_cast<float>(it->second->height())),
 					SkRect::MakeXYWH(cmd.x0, cmd.y0, cmd.x1, cmd.y1),
@@ -2779,7 +2779,7 @@ inline void AeEditorReplayCairo(cairo_t* cr, const AeEditorCanvas& canvas) {
 				SkBitmap bmp;
 				if (AeEditorReplaySkia(canvas, w, h, bmp)) {
 					cairo_surface_t* imgSurf = cairo_image_surface_create_for_data(
-						bmp.getPixels(), CAIRO_FORMAT_ARGB32, w, h,
+						static_cast<unsigned char*>(bmp.getPixels()), CAIRO_FORMAT_ARGB32, w, h,
 						static_cast<int>(bmp.rowBytes()));
 					if (imgSurf) {
 						cairo_save(cr);
