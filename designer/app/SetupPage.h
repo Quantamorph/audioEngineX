@@ -47,22 +47,6 @@ public:
 	// Plain setter for the VST3 SDK dir (used after a successful download).
 	void SetVst3SdkDirText(const QString& text);
 
-	// One knob/slider parameter row (mirrors a UI-tree Knob/Slider node).
-	// defaultValue is a REAL-WORLD value inside [minValue, maxValue]; the
-	// node stores it normalized and MainWindow converts on apply.
-	struct ParameterEdit {
-		QString name;
-		double minValue = 0.0;
-		double maxValue = 1.0;
-		double defaultValue = 0.0;
-		QString unit;
-	};
-	// Rebuild the Parameters section rows from the UI tree (knob/slider
-	// nodes in tree order, matching the export parameter collection).
-	void SetParameters(const ae::AeuTree& tree);
-	// Current row values, in tree order, for MainWindow::OnSettingsChanged.
-	[[nodiscard]] std::vector<ParameterEdit> ParameterEdits() const;
-
 	// Autosave suppression while fields are loaded programmatically.
 	void SetLoading(bool loading) { loading_ = loading; }
 	[[nodiscard]] bool Loading() const { return loading_; }
@@ -176,18 +160,6 @@ private:
 	QList<QCheckBox*> aaxCatChecks_;
 	QLabel* validationLabel_ = nullptr;
 	bool loading_ = false; // guard: suppress auto-save while loading fields
-
-	// Parameters section: one editable row per knob/slider node.
-	struct ParamRow {
-		QLineEdit* nameEdit = nullptr;
-		QDoubleSpinBox* minSpin = nullptr;
-		QDoubleSpinBox* maxSpin = nullptr;
-		QDoubleSpinBox* defaultSpin = nullptr;
-		QLineEdit* unitEdit = nullptr;
-	};
-	std::vector<ParamRow> paramRows_;
-	QVBoxLayout* paramRowsLayout_ = nullptr;
-	QLabel* paramEmptyLabel_ = nullptr;
 };
 
 } // namespace ae::designer

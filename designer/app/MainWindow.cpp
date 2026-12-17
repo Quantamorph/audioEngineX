@@ -891,7 +891,6 @@ void MainWindow::SelectVariation(int row) {
 	if (!var) return;
 	session_->Select(var->id);
 	controller_.SetAeu(var->tree);
-	if (setupPage_) setupPage_->SetParameters(controller_.GetAeu());
 	// Restore the size preset this variation was created with so the next
 	// generation defaults to the same preset/custom size (the user can still
 	// pick a different one).
@@ -982,7 +981,6 @@ void MainWindow::BuildAssetsPage() {
 							  Qs(r.Error().Message()));
 					return;
 				}
-				if (setupPage_) setupPage_->SetParameters(controller_.GetAeu());
 				// Auto-save so the imported layout survives without a
 				// manual Save step (only possible once the project has
 				// a file path; unsaved projects stay dirty).
@@ -1932,7 +1930,6 @@ void MainWindow::RefreshSetup() {
 	UpdateProjectFileWatcher();
 	if (!setupPage_) return;
 	setupPage_->LoadFromProject(controller_.GetProject());
-	setupPage_->SetParameters(controller_.GetAeu());
 
 	// Restore the launcher selection from the project's saved IDE so a
 	// project set up for VS Code shows "Launch Visual Studio Code" on open
@@ -2793,41 +2790,6 @@ void MainWindow::OnSettingsChanged() {
 
 	// Keep the Identity "Formats" summary label in sync with the checkboxes.
 	setupPage_->SetFormatsSummary(desc);
-
-	// Parameter ranges: write the SetupPage edits back into the knob/slider
-	// nodes (tree order, mirroring the export collection). Default is a
-	// real-world value in the UI; the node stores it normalized.
-	if (setupPage_) {
-		const auto edits = setupPage_->ParameterEdits();
-		if (!edits.empty()) {
-			std::vector<ae::AeuNode*> order;
-			std::vector<ae::AeuNode*> stack{&controller_.GetAeu().root};
-			while (!stack.empty()) {
-				ae::AeuNode* n = stack.back();
-				stack.pop_back();
-				order.push_back(n);
-				for (auto it = n->children.rbegin(); it != n->children.rend();
-					 ++it)
-					stack.push_back(&*it);
-			}
-			std::size_t idx = 0;
-			for (ae::AeuNode* n : order) {
-				if (idx >= edits.size()) break;
-				if (n->kind != ae::AeuNodeKind::Knob &&
-					n->kind != ae::AeuNodeKind::Slider)
-					continue;
-				const auto& e = edits[idx++];
-				n->text = ae::String(e.name.toStdString());
-				n->minValue = static_cast<ae::f32>(e.minValue);
-				n->maxValue = static_cast<ae::f32>(e.maxValue);
-				n->unit = ae::String(e.unit.toStdString());
-				const double norm =
-					n->ToNormalized(static_cast<ae::f32>(e.defaultValue));
-				n->defaultValue = static_cast<ae::f32>(
-					norm < 0.0 ? 0.0 : (norm > 1.0 ? 1.0 : norm));
-			}
-		}
-	}
 
 	// The library file is keyed by project name; retarget it and re-save so the
 	// history stays with the project after a rename.

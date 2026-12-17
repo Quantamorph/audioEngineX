@@ -288,6 +288,8 @@ void TestExportWritesBundle() {
 			  "AGENTS.md has project folder rule");
 		Check(s.find("NEVER create them on the Desktop") != std::string::npos,
 			  "AGENTS.md forbids Desktop output");
+		Check(s.find("You define the real") != std::string::npos,
+			  "AGENTS.md tells Copilot to define parameter ranges");
 	}
 	auto copilot = File::ReadAllText(r.Value().copilotInstructionsFile);
 	Check(copilot.HasValue() &&
