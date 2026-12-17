@@ -23,6 +23,8 @@ CMakeUserPresets.json
 third_party/vst3sdk/
 third_party/aaxsdk/
 third_party/_dl/
+# Local Skia /MD build (built from source, ~700 MB - never commit)
+tools/skia/
 
 # Install/package test output + VS intermediate artifacts
 # (VS drops <SolutionName>/x64/... next to the .slnx)

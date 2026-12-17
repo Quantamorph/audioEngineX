@@ -152,6 +152,8 @@ function(ae_plugin_skia_deps _tgt)
 	if(NOT AE_SKIA_RESOLVED)
 		return()
 	endif()
+	# Skia m124 headers need C++20 (std::remove_cvref_t, concepts).
+	target_compile_features(${_tgt} PRIVATE cxx_std_20)
 	target_compile_definitions(${_tgt} PRIVATE AE_GFX_HAS_SKIA)
 	target_include_directories(${_tgt} PRIVATE ${AE_SKIA_INCLUDE_DIR})
 	target_link_libraries(${_tgt} PRIVATE ${AE_SKIA_LIBRARIES})

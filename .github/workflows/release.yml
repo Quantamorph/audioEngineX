@@ -160,11 +160,17 @@ jobs:
         run: |
           # Install gn (Google's build config tool)
           pip install gn
-          # Clone Skia (shallow, pinned commit for reproducibility)
-          git clone --depth 1 https://github.com/google/skia.git skia-src
+          # Clone Skia pinned to the m124 milestone branch to match the
+          # macOS/Linux prebuilt and the template's Skia API (SkPath::moveTo etc.).
+          git clone --depth 1 --branch chrome/m124 https://github.com/google/skia.git skia-src
           Set-Location skia-src
-          # Generate build files with /MD (is_official_build=true uses /MD on Windows)
-          gn gen out/Release-x64 --args='is_debug=false is_official_build=true skia_use_vulkan=false skia_use_gl=false skia_use_angle=false skia_use_harfbuzz=true skia_use_freetype=true skia_use_fontconfig=false skia_use_libpng=true skia_use_libjpeg=true skia_use_libwebp=true skia_use_expat=true skia_use_icu=true skia_use_zlib=true skia_use_wuffs=true skia_use_piex=true skia_use_dng_sdk=true skia_use_bentleyottmann=true skia_use_skcms=true'
+          # Fetch third_party/externals sources (wuffs, zlib, expat, freetype, ...)
+          # A plain clone misses them; git-sync-deps pulls the pinned revisions.
+          python tools/git-sync-deps
+          # Generate build files with /MD. is_official_build=false + bundled
+          # freetype/expat: the official build expects system libs that the
+          # runner does not have. dng_sdk is disabled (DNG format only).
+          gn gen out/Release-x64 --args='is_debug=false is_official_build=false skia_use_system_freetype2=false skia_use_vulkan=false skia_use_gl=false skia_use_angle=false skia_use_harfbuzz=true skia_use_freetype=true skia_use_fontconfig=false skia_use_libpng=true skia_use_libjpeg=true skia_use_libwebp=true skia_use_expat=true skia_use_icu=true skia_use_zlib=true skia_use_wuffs=true skia_use_piex=true skia_use_dng_sdk=false skia_use_bentleyottmann=true skia_use_skcms=true'
           # Build Skia
           ninja -C out/Release-x64 skia
           Set-Location ..
@@ -172,6 +178,7 @@ jobs:
           $stage = "packaging\windows\stage\tools\skia"
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item -Recurse "skia-src\include" "$stage\include"
+          Copy-Item -Recurse "skia-src\modules" "$stage\modules"
           New-Item -ItemType Directory -Force "$stage\lib" | Out-Null
           Copy-Item "skia-src\out\Release-x64\*.lib" "$stage\lib\"
           # Copy third_party headers (zlib, etc.)
