@@ -284,6 +284,10 @@ void TestExportWritesBundle() {
 			  "AGENTS.md points at assets index");
 		Check(s.find("Ui Backgrounds") != std::string::npos,
 			  "AGENTS.md maps backgrounds");
+		Check(s.find("Project folder rule") != std::string::npos,
+			  "AGENTS.md has project folder rule");
+		Check(s.find("NEVER create them on the Desktop") != std::string::npos,
+			  "AGENTS.md forbids Desktop output");
 	}
 	auto copilot = File::ReadAllText(r.Value().copilotInstructionsFile);
 	Check(copilot.HasValue() &&

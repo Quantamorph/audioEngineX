@@ -652,6 +652,15 @@ String AiInstructionsMd(const ExportRequest& req,
 	s += "source template (CLAP/VST3/AAX/AU/Standalone entry points); build\n";
 	s += "instructions and CMake presets are in `README-BUILD.md` and\n";
 	s += "`CMakePresets.json`.\n\n";
+	s += "**Project folder rule**: the project folder is the folder\n";
+	s += "containing this `AGENTS.md` (the workspace root). ALL files you\n";
+	s += "create for this plugin - UI elements, sliced PNGs, generated\n";
+	s += "images, manifests - go INSIDE this project folder, under\n";
+	s += "`UI Generation/Custom Ui Elements/` (or the other `UI Generation/`\n";
+	s += "subfolders listed below). NEVER create them on the Desktop, in\n";
+	s += "the home directory, or anywhere outside this project folder.\n";
+	s += "If you need an absolute path, it is `<project-folder>/UI\n";
+	s += "Generation/Custom Ui Elements/`.\n\n";
 	s += "## Code layout (`source/PluginEntry.cpp`)\n\n";
 	s += "The generated entry point is organized in sections, in order:\n\n";
 	s += "- **Identity + parameters** (top): plugin name/ID/version constants\n";
