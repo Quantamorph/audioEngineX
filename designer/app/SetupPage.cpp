@@ -528,6 +528,44 @@ SetupPage::SetupPage(QWidget* parent)
 	wire(layoutCombo_);
 	wire(buildTypeCombo_);
 
+	// Keep Layout and Audio Outputs in sync so export validation never
+	// fails with LayoutMismatch. Changing the layout updates the output
+	// count; changing outputs to a known layout value updates the layout.
+	auto layoutChannels = [](const QString& layout) -> int {
+		if (layout == QStringLiteral("Mono")) return 1;
+		if (layout == QStringLiteral("Stereo")) return 2;
+		if (layout == QStringLiteral("2.1")) return 3;
+		if (layout == QStringLiteral("5.0")) return 5;
+		if (layout == QStringLiteral("5.1")) return 6;
+		if (layout == QStringLiteral("7.1")) return 8;
+		if (layout == QStringLiteral("7.1.4")) return 12;
+		return 0;
+	};
+	auto channelsLayout = [](int ch) -> QString {
+		if (ch == 1) return QStringLiteral("Mono");
+		if (ch == 2) return QStringLiteral("Stereo");
+		if (ch == 3) return QStringLiteral("2.1");
+		if (ch == 5) return QStringLiteral("5.0");
+		if (ch == 6) return QStringLiteral("5.1");
+		if (ch == 8) return QStringLiteral("7.1");
+		if (ch == 12) return QStringLiteral("7.1.4");
+		return QString();
+	};
+	connect(layoutCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+			this, [this, layoutChannels](int) {
+				if (loading_) return;
+				const int ch = layoutChannels(layoutCombo_->currentText());
+				if (ch > 0 && numOutputsSpin_->value() != ch)
+					numOutputsSpin_->setValue(ch);
+			});
+	connect(numOutputsSpin_, QOverload<int>::of(&QSpinBox::valueChanged),
+			this, [this, channelsLayout](int v) {
+				if (loading_) return;
+				const QString layout = channelsLayout(v);
+				if (!layout.isEmpty() && layoutCombo_->currentText() != layout)
+					layoutCombo_->setCurrentText(layout);
+			});
+
 	contentV->addStretch();
 }
 
