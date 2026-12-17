@@ -158,8 +158,13 @@ jobs:
       - name: Build Skia (/MD)
         shell: pwsh
         run: |
-          # Install gn (Google's build config tool)
-          pip install gn
+          # Download gn (Google's build config tool) from Chromium CDN.
+          # pip install gn does not put the binary on PATH in this environment.
+          New-Item -ItemType Directory -Force "gn-bin" | Out-Null
+          Invoke-WebRequest -Uri "https://chrome-infra-packages.appspot.com/dl/gn/gn/windows-amd64/+/latest" -OutFile "gn-bin\gn.zip"
+          Expand-Archive "gn-bin\gn.zip" -DestinationPath "gn-bin" -Force
+          $env:PATH = "$PWD\gn-bin;$env:PATH"
+          gn --version
           # Clone Skia pinned to the m124 milestone branch to match the
           # macOS/Linux prebuilt and the template's Skia API (SkPath::moveTo etc.).
           git clone --depth 1 --branch chrome/m124 https://github.com/google/skia.git skia-src
