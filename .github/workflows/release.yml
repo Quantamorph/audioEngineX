@@ -177,7 +177,15 @@ jobs:
           Set-Content "gn\skia\BUILD.gn" $bg -NoNewline
           # Fetch third_party/externals sources (wuffs, zlib, expat, freetype, ...)
           # A plain clone misses them; git-sync-deps pulls the pinned revisions.
-          python tools/git-sync-deps
+          # Retry up to 3 times (transient network failures are common).
+          $syncOk = $false
+          for ($i = 1; $i -le 3; $i++) {
+            python tools/git-sync-deps
+            if ($LASTEXITCODE -eq 0) { $syncOk = $true; break }
+            Write-Host "git-sync-deps attempt $i failed, retrying..."
+            Start-Sleep -Seconds 5
+          }
+          if (-not $syncOk) { throw "git-sync-deps failed after 3 attempts" }
           # Generate build files with /MD. is_official_build=false + bundled
           # freetype/expat: the official build expects system libs that the
           # runner does not have. dng_sdk is disabled (DNG format only).
