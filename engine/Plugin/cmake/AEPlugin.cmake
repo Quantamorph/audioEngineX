@@ -526,6 +526,17 @@ elseif(AE_SKIA_FETCH AND NOT WIN32)
 	endif()
 endif()
 if(AE_SKIA_RESOLVED)
+	# Keep only libs that actually exist: a from-source build (ninja skia)
+	# compiles icu/bentleyottmann into skia.lib instead of shipping them as
+	# separate archives, while the prebuilt ships them separately. Mirrors
+	# the SDK's engine/Graphics/CMakeLists.txt EXISTS filter.
+	set(_ae_skia_existing "")
+	foreach(_ae_lib IN LISTS AE_SKIA_LIBRARIES)
+		if(EXISTS "${_ae_lib}")
+			list(APPEND _ae_skia_existing "${_ae_lib}")
+		endif()
+	endforeach()
+	set(AE_SKIA_LIBRARIES "${_ae_skia_existing}")
 	message(STATUS "ae_add_plugin: Skia enabled for the editor (AE_GFX_HAS_SKIA)")
 	# The fetched prebuilt's freetype needs 4 inflate symbols that the
 	# prebuilt zlib does not export; the shim forwards them to the real

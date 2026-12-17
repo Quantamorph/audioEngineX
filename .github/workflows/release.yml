@@ -169,6 +169,12 @@ jobs:
           # macOS/Linux prebuilt and the template's Skia API (SkPath::moveTo etc.).
           git clone --depth 1 --branch chrome/m124 https://github.com/google/skia.git skia-src
           Set-Location skia-src
+          # Patch BUILD.gn to use /MD (dynamic CRT). MSVC defaults to /MT
+          # when no flag is given; /MD is required to match Qt and the
+          # exported plugins' /MD CRT.
+          $bg = Get-Content "gn\skia\BUILD.gn" -Raw
+          $bg = $bg.Replace('  if (is_win && !is_clang) {' + "`r`n" + '    cflags += [' + "`r`n" + '      "/wd5030",', '  if (is_win && !is_clang) {' + "`r`n" + '    cflags += [' + "`r`n" + '      "/MD",  # Dynamic CRT to match Qt /MD builds' + "`r`n" + '      "/wd5030",')
+          Set-Content "gn\skia\BUILD.gn" $bg -NoNewline
           # Fetch third_party/externals sources (wuffs, zlib, expat, freetype, ...)
           # A plain clone misses them; git-sync-deps pulls the pinned revisions.
           python tools/git-sync-deps
