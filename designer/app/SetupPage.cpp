@@ -153,7 +153,7 @@ SetupPage::SetupPage(QWidget* parent)
 		s->setStyleSheet(
 			QStringLiteral(
 				"QSpinBox { background:#ffffff; border:1px solid #c2c2c8; border-radius:8px;"
-				" padding:6px 20px 6px 8px; color:#202123; font-size:14px; }"
+				" padding:8px 20px 8px 8px; color:#202123; font-size:14px; }"
 				"QSpinBox:focus { border:1px solid #10a37f; }"
 				"QSpinBox::up-button { subcontrol-origin:padding;"
 				" subcontrol-position:top right; width:18px; border:none;"
