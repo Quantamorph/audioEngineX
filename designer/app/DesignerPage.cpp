@@ -81,9 +81,9 @@ class VariationStrip final : public QWidget {
 public:
 	explicit VariationStrip(QWidget* parent)
 		: QWidget(parent) {
-		// Hard cap: ~6 tiles visible (6 * 120 + 5 * 10 = 770). Beyond that the
+		// Hard cap: ~6 tiles visible (6 * 120 + 5 * 20 = 820). Beyond that the
 		// strip scrolls horizontally instead of pushing the dimension card.
-		kMaxWidth_ = 770;
+		kMaxWidth_ = 820;
 
 		auto* outer = new QVBoxLayout(this);
 		outer->setContentsMargins(0, 0, 0, 0);
@@ -110,7 +110,7 @@ public:
 		content_->setStyleSheet("QWidget { background:transparent; }");
 		layout_ = new QHBoxLayout(content_);
 		layout_->setContentsMargins(0, 0, 0, 0);
-		layout_->setSpacing(10);
+		layout_->setSpacing(20);
 		layout_->setAlignment(Qt::AlignLeft);
 
 		scroll_->setWidget(content_);
@@ -354,7 +354,7 @@ DesignerPage::DesignerPage(QWidget* parent)
 	// Push the thumbnail strip down so it sits clearly below the preview.
 	slotScroll->setContentsMargins(0, 60, 0, 0);
 	// Cap the strip width so it never pushes the dimension card sideways.
-	slotScroll->setMaximumWidth(770);
+	slotScroll->setMaximumWidth(820);
 	leftColLayout->addWidget(slotScroll, 0, Qt::AlignHCenter);
 
 	centerRow->addWidget(leftCol, 1, Qt::AlignVCenter);
@@ -975,7 +975,11 @@ void DesignerPage::RebuildVariationList(
 	// a plain row of child widgets so no viewport background can appear.
 	variationList_->clear();
 	while (QLayoutItem* item = slotRow_->takeAt(0)) {
-		if (QWidget* w = item->widget()) w->deleteLater();
+		// Delete immediately (not deleteLater): deferred deletion leaves the
+		// old tiles painted at their old positions until the event loop runs,
+		// so the previous placeholders show through above the new tiles
+		// during loading.
+		if (QWidget* w = item->widget()) delete w;
 		delete item;
 	}
 
@@ -1054,6 +1058,10 @@ QWidget* DesignerPage::MakeSlot(const QString& caption, const QString& tip,
 
 	auto* tile = new QWidget(slotStrip_);
 	tile->setStyleSheet("QWidget { background:transparent; }");
+	// Fixed tile width so the gap between thumbnails is consistent regardless
+	// of each image's aspect ratio (portrait images would otherwise make
+	// narrow tiles and appear to crowd their neighbours).
+	tile->setFixedWidth(thumbW);
 	auto* v = new QVBoxLayout(tile);
 	// Reserve room at the top of the tile for the hover buttons so they sit
 	// above the image without being clipped by the scroll viewport.
@@ -1099,10 +1107,10 @@ QWidget* DesignerPage::MakeSlot(const QString& caption, const QString& tip,
 		extractBtn->setProperty("extractRow", row);
 		extractBtn->setCursor(Qt::PointingHandCursor);
 		extractBtn->setStyleSheet(
-			"QPushButton { background:rgba(32,33,35,0.85); color:#ffffff;"
+			"QPushButton { background:#97e35d; color:#202123;"
 			" border:none; border-radius:11px; padding:4px 14px; font-size:10px;"
 			" font-weight:700; }"
-			"QPushButton:hover { background:rgba(14,142,109,0.95); }");
+			"QPushButton:hover { background:#80c14f; }");
 		extractBtn->adjustSize();
 		// Centered over the image, inside the tile's reserved top band,
 		// 8px above the image.
@@ -1121,10 +1129,10 @@ QWidget* DesignerPage::MakeSlot(const QString& caption, const QString& tip,
 		elementsBtn->setProperty("elementsRow", row);
 		elementsBtn->setCursor(Qt::PointingHandCursor);
 		elementsBtn->setStyleSheet(
-			"QPushButton { background:rgba(32,33,35,0.85); color:#ffffff;"
+			"QPushButton { background:#5dcae3; color:#202123;"
 			" border:none; border-radius:11px; padding:4px 14px; font-size:10px;"
 			" font-weight:700; }"
-			"QPushButton:hover { background:rgba(14,142,109,0.95); }");
+			"QPushButton:hover { background:#4facc1; }");
 		elementsBtn->adjustSize();
 		elementsBtn->move((thumbW - elementsBtn->width()) / 2,
 						  extractBtn->y() - elementsBtn->height() - 4);
