@@ -150,6 +150,7 @@ SetupPage::SetupPage(QWidget* parent)
 	auto mkSpin = [host, upArrowUrl, downArrowUrl](int maxv) {
 		auto* s = new QSpinBox(host);
 		s->setRange(0, maxv);
+		s->setMinimumHeight(38);
 		s->setStyleSheet(
 			QStringLiteral(
 				"QSpinBox { background:#ffffff; border:1px solid #c2c2c8; border-radius:8px;"
