@@ -834,6 +834,40 @@ void TestSplitPluginEntry() {
 					  "migration removes CLAP entry point marker");
 			}
 		}
+		// CRLF migration test: same as above but with CRLF line endings
+		// (Copilot/VS Code on Windows may save with CRLF). The migration
+		// must still detect the old layout and extract the scaffold.
+		if (File::Exists(scaffold)) {
+			auto text = File::ReadAllText(scaffold);
+			Check(text.HasValue(), "scaffold readable for CRLF migration test");
+			if (text) {
+				std::string crlfLayout;
+				const std::string& src = text.Value().Std();
+				for (char c : src) {
+					if (c == '\n') crlfLayout += "\r\n";
+					else crlfLayout += c;
+				}
+				crlfLayout +=
+					"#if defined(AE_FORMAT_CLAP)\r\n// ---------------------------------------------------------------------------\r\n// CLAP entry point\r\n// old CRLF format section\r\n#endif // AE_FORMAT_CLAP\r\n";
+				auto wr = File::WriteAllText(scaffold, crlfLayout);
+				Check(wr.HasValue(), "scaffold converted to CRLF old layout");
+			}
+		}
+		auto r4 = ExportBundle::Export(req);
+		Check(r4.HasValue(), "CRLF migration re-export ok");
+		if (File::Exists(scaffold)) {
+			auto text = File::ReadAllText(scaffold);
+			Check(text.HasValue(), "scaffold readable after CRLF migration");
+			if (text) {
+				const std::string& s = text.Value().Std();
+				Check(s.find("Copilot customization marker") != std::string::npos,
+					  "CRLF migration preserves Copilot work");
+				Check(s.find("old CRLF format section") == std::string::npos,
+					  "CRLF migration discards old format section");
+				Check(s.find("// CLAP entry point") == std::string::npos,
+					  "CRLF migration removes CLAP entry point marker");
+			}
+		}
 	}
 	File::RemoveAll(dir);
 }

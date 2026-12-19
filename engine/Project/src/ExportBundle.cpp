@@ -5509,18 +5509,33 @@ int main(int argc, char** argv) {
 	return String(s);
 }
 
+// Normalize CRLF to LF so marker searches work regardless of the line
+// endings in the file (Copilot/VS Code may save with CRLF on Windows).
+std::string NormalizeLineEndings(const std::string& text) {
+	std::string result;
+	result.reserve(text.size());
+	for (size_t i = 0; i < text.size(); ++i) {
+		if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n')
+			continue;
+		result += text[i];
+	}
+	return result;
+}
+
 // Extract the scaffold (parameter tables, DSP, editor, AeAssetPathImpl) from
 // the full generated source. The scaffold ends before the first format section.
 String ExtractScaffold(const std::string& fullSource) {
+	const std::string normalized = NormalizeLineEndings(fullSource);
 	// The CLAP section starts with this specific comment after the #if.
 	const std::string marker = "#if defined(AE_FORMAT_CLAP)\n// ---------------------------------------------------------------------------\n// CLAP entry point";
-	const size_t pos = fullSource.find(marker);
-	if (pos == std::string::npos) return String(fullSource);
-	return String(fullSource.substr(0, pos));
+	const size_t pos = normalized.find(marker);
+	if (pos == std::string::npos) return String(normalized);
+	return String(normalized.substr(0, pos));
 }
 
 // Extract a format section from the full generated source.
-String ExtractFormatSection(const std::string& fullSource, const std::string& format) {
+String ExtractFormatSection(const std::string& fullSourceIn, const std::string& format) {
+	const std::string fullSource = NormalizeLineEndings(fullSourceIn);
 	std::string startMarker, endMarker;
 	if (format == "CLAP") {
 		startMarker = "#if defined(AE_FORMAT_CLAP)\n// ---------------------------------------------------------------------------\n// CLAP entry point";
@@ -5751,7 +5766,7 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& reqIn) {
 		} else {
 			// Existing file: check if it's old single-file layout.
 			if (auto r = File::ReadAllText(m.pluginSourceFile); r) {
-				const std::string existing = r.Value().Std();
+				const std::string existing = NormalizeLineEndings(r.Value().Std());
 				const std::string clapMarker =
 					"#if defined(AE_FORMAT_CLAP)\n// ---------------------------------------------------------------------------\n// CLAP entry point";
 				if (existing.find(clapMarker) != std::string::npos) {
