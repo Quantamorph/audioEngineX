@@ -5738,13 +5738,33 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& reqIn) {
 	// Generate the full plugin source, then split into scaffold + format wrappers.
 	// The scaffold (PluginEntry.cpp) is only written if it doesn't exist, to
 	// preserve Copilot's customizations. Format wrappers are always regenerated.
+	// Migration: if the existing PluginEntry.cpp is the old single-file layout
+	// (scaffold + inline format sections), extract just the scaffold from it
+	// so Copilot's work is preserved but the old format sections are discarded
+	// (they'll be regenerated as wrappers).
 	{
 		const std::string fullSource = PluginEntrySource(req).Std();
 		const std::string scaffold = ExtractScaffold(fullSource).Std();
-		// Write scaffold only if it doesn't exist (preserve Copilot's work).
 		if (!File::Exists(m.pluginSourceFile)) {
 			if (auto r = File::WriteAllText(m.pluginSourceFile, scaffold); !r)
 				return Error(r.Error());
+		} else {
+			// Existing file: check if it's old single-file layout.
+			if (auto r = File::ReadAllText(m.pluginSourceFile); r) {
+				const std::string existing = r.Value().Std();
+				const std::string clapMarker =
+					"#if defined(AE_FORMAT_CLAP)\n// ---------------------------------------------------------------------------\n// CLAP entry point";
+				if (existing.find(clapMarker) != std::string::npos) {
+					// Old layout: extract scaffold from existing file.
+					const std::string migratedScaffold =
+						ExtractScaffold(existing).Std();
+					if (auto wr = File::WriteAllText(m.pluginSourceFile,
+													 migratedScaffold);
+						!wr)
+						return Error(wr.Error());
+				}
+				// Else: already scaffold-only (new layout) - leave untouched.
+			}
 		}
 		// Write format wrappers (always overwrite - they're boilerplate).
 		const std::string clapSection = ExtractFormatSection(fullSource, "CLAP").Std();

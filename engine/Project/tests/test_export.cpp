@@ -804,6 +804,36 @@ void TestSplitPluginEntry() {
 					  "scaffold preserved on re-export (Copilot work safe)");
 			}
 		}
+		// Migration test: simulate old single-file layout by appending a
+		// format section to the scaffold, then re-export. The migration
+		// should extract the scaffold (preserving the marker) and discard
+		// the old format section.
+		if (File::Exists(scaffold)) {
+			auto text = File::ReadAllText(scaffold);
+			Check(text.HasValue(), "scaffold readable for migration test");
+			if (text) {
+				std::string oldLayout = text.Value().Std();
+				oldLayout +=
+					"\n#if defined(AE_FORMAT_CLAP)\n// ---------------------------------------------------------------------------\n// CLAP entry point\n// old format section\n#endif // AE_FORMAT_CLAP\n";
+				auto wr = File::WriteAllText(scaffold, oldLayout);
+				Check(wr.HasValue(), "scaffold converted to old layout");
+			}
+		}
+		auto r3 = ExportBundle::Export(req);
+		Check(r3.HasValue(), "migration re-export ok");
+		if (File::Exists(scaffold)) {
+			auto text = File::ReadAllText(scaffold);
+			Check(text.HasValue(), "scaffold readable after migration");
+			if (text) {
+				const std::string& s = text.Value().Std();
+				Check(s.find("Copilot customization marker") != std::string::npos,
+					  "migration preserves Copilot work");
+				Check(s.find("old format section") == std::string::npos,
+					  "migration discards old format section");
+				Check(s.find("// CLAP entry point") == std::string::npos,
+					  "migration removes CLAP entry point marker");
+			}
+		}
 	}
 	File::RemoveAll(dir);
 }
