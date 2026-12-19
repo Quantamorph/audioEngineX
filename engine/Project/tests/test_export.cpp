@@ -321,6 +321,10 @@ void TestExportWritesBundle() {
 			  "AGENTS.md forbids Desktop output");
 		Check(s.find("You define the real") != std::string::npos,
 			  "AGENTS.md tells Copilot to define parameter ranges");
+		Check(s.find("Generated files rule") != std::string::npos,
+			  "AGENTS.md has generated files rule");
+		Check(s.find("NEVER edit it by hand") != std::string::npos,
+			  "AGENTS.md forbids editing CMakeLists.txt");
 	}
 	auto copilot = File::ReadAllText(r.Value().copilotInstructionsFile);
 	Check(copilot.HasValue() &&
