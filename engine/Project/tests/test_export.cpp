@@ -47,10 +47,14 @@ ExportRequest MakeRequest(const Path& out) {
 	req.project.description.bundleId = "com.acme.warmeq";
 	req.project.description.uniqueId = "WmEq";
 	req.project.description.formats =
-		plugin::PluginFormat::Vst3 | plugin::PluginFormat::Clap;
+		plugin::PluginFormat::Vst3 | plugin::PluginFormat::Clap |
+		plugin::PluginFormat::Aax | plugin::PluginFormat::AudioUnit |
+		plugin::PluginFormat::Standalone;
 	req.project.description.version = "1.2.3";
 	req.project.description.manufacturerCode = "Acme";
 	req.project.description.auExportPrefix = "_WarmEQ";
+	req.project.description.auSubtype = "Warm";
+	req.project.description.teamId = "AE00000000";
 	req.project.description.vst3Category = "Fx, EQ";
 	req.project.description.aaxCategory = "Effect,EQ";
 	req.project.description.lv2Uri = "https://acme.dev/plugins/warmeq";
@@ -91,48 +95,75 @@ void TestExportWritesBundle() {
 	Check(r.Value().widgetCount == 5, "widget count = 4 knobs + root");
 
 	// Plugin source template carries the CLAP + VST3 entry points.
+	// Scaffold (PluginEntry.cpp) has parameter tables, DSP, editor.
 	auto src = File::ReadAllText(r.Value().pluginSourceFile);
 	Check(src.HasValue(), "plugin source readable");
 	if (src) {
 		const std::string& s = src.Value().Std();
-		Check(s.find("clap_entry") != std::string::npos, "source has CLAP entry");
 		Check(s.find("com.acme.warmeq") != std::string::npos, "source has bundle id");
-		Check(s.find("BEGIN_FACTORY_DEF") != std::string::npos, "source has VST3 factory");
+		Check(s.find("kParamMins[] = { 0, 0, 0, 0 }") != std::string::npos,
+			  "source has param mins");
+		Check(s.find("kParamMaxs[] = { 1, 1, 1, 1 }") != std::string::npos,
+			  "source has param maxs");
+		Check(s.find("TemplateSynth") != std::string::npos,
+			  "source has synth voice");
+	}
+	// Format wrappers have the format-specific entry points.
+	auto clapSrc = File::ReadAllText(r.Value().pluginClapFile);
+	Check(clapSrc.HasValue(), "CLAP wrapper readable");
+	if (clapSrc) {
+		const std::string& s = clapSrc.Value().Std();
+		Check(s.find("clap_entry") != std::string::npos, "source has CLAP entry");
 		Check(s.find("AE_FORMAT_CLAP") != std::string::npos, "source guards CLAP");
+		Check(s.find("CLAP_EXT_STATE") != std::string::npos,
+			  "source has clap.state");
+		Check(s.find("CLAP_EXT_NOTE_PORTS") != std::string::npos,
+			  "source has clap.note-ports");
+	}
+	auto vst3Src = File::ReadAllText(r.Value().pluginVst3File);
+	Check(vst3Src.HasValue(), "VST3 wrapper readable");
+	if (vst3Src) {
+		const std::string& s = vst3Src.Value().Std();
+		Check(s.find("BEGIN_FACTORY_DEF") != std::string::npos, "source has VST3 factory");
 		Check(s.find("AE_FORMAT_VST3") != std::string::npos, "source guards VST3");
+		Check(s.find("RangeParameter") != std::string::npos,
+			  "source uses VST3 RangeParameter");
+		Check(s.find("kNoteOnEvent") != std::string::npos,
+			  "source handles VST3 notes");
+		Check(s.find("p->toPlain(p->getNormalized())") != std::string::npos,
+			  "VST3 gain uses real value");
+	}
+	auto aaxSrc = File::ReadAllText(r.Value().pluginAaxFile);
+	Check(aaxSrc.HasValue(), "AAX wrapper readable");
+	if (aaxSrc) {
+		const std::string& s = aaxSrc.Value().Std();
 		Check(s.find("AE_FORMAT_AAX") != std::string::npos, "source guards AAX");
 		Check(s.find("GetEffectDescriptions") != std::string::npos, "source has AAX describe");
+		Check(s.find("AeAaxGUI") != std::string::npos, "source has AAX GUI");
+		Check(s.find("kAAX_ProcPtrID_Create_EffectGUI") != std::string::npos,
+			  "source registers AAX GUI proc");
+		Check(s.find("AddMIDINode") != std::string::npos,
+			  "source registers AAX MIDI node");
+	}
+	auto auSrc = File::ReadAllText(r.Value().pluginAuFile);
+	Check(auSrc.HasValue(), "AU wrapper readable");
+	if (auSrc) {
+		const std::string& s = auSrc.Value().Std();
 		Check(s.find("AE_FORMAT_AU") != std::string::npos, "source guards AU");
 		Check(s.find("AeAUFactory") != std::string::npos, "source has AU factory");
 		Check(s.find("AeAUView") != std::string::npos, "source has AU Cocoa view");
 		Check(s.find("initWithAudioUnit") != std::string::npos,
 			  "source has AU view init");
-		Check(s.find("AeAaxGUI") != std::string::npos, "source has AAX GUI");
-		Check(s.find("kAAX_ProcPtrID_Create_EffectGUI") != std::string::npos,
-			  "source registers AAX GUI proc");
+	}
+	auto standaloneSrc = File::ReadAllText(r.Value().pluginStandaloneFile);
+	Check(standaloneSrc.HasValue(), "Standalone wrapper readable");
+	if (standaloneSrc) {
+		const std::string& s = standaloneSrc.Value().Std();
 		Check(s.find("AE_FORMAT_STANDALONE") != std::string::npos,
 			  "source guards Standalone");
 		Check(s.find("int main(") != std::string::npos, "source has standalone main");
 		Check(s.find("AeReadWav") != std::string::npos,
 			  "source has standalone WAV reader");
-		Check(s.find("kParamMins[] = { 0, 0, 0, 0 }") != std::string::npos,
-			  "source has param mins");
-		Check(s.find("kParamMaxs[] = { 1, 1, 1, 1 }") != std::string::npos,
-			  "source has param maxs");
-		Check(s.find("RangeParameter") != std::string::npos,
-			  "source uses VST3 RangeParameter");
-		Check(s.find("CLAP_EXT_STATE") != std::string::npos,
-			  "source has clap.state");
-		Check(s.find("CLAP_EXT_NOTE_PORTS") != std::string::npos,
-			  "source has clap.note-ports");
-		Check(s.find("kNoteOnEvent") != std::string::npos,
-			  "source handles VST3 notes");
-		Check(s.find("AddMIDINode") != std::string::npos,
-			  "source registers AAX MIDI node");
-		Check(s.find("TemplateSynth") != std::string::npos,
-			  "source has synth voice");
-		Check(s.find("p->toPlain(p->getNormalized())") != std::string::npos,
-			  "VST3 gain uses real value");
 	}
 
 	// CMake presets carry the VS 2026 + Ninja presets.
@@ -309,8 +340,8 @@ void TestExportWritesBundle() {
 		const Json* wc = amj.Value().Find("widgetCount");
 		Check(wc != nullptr && wc->IsNumber() && wc->AsNumber() == 5.0, "manifest widgetCount");
 		const Json* fmts = amj.Value().Find("formats");
-		Check(fmts != nullptr && fmts->IsArray() && fmts->Size() == 2, "manifest has 2 formats");
-		if (fmts && fmts->IsArray() && fmts->Size() == 2) {
+		Check(fmts != nullptr && fmts->IsArray() && fmts->Size() == 5, "manifest has 5 formats");
+		if (fmts && fmts->IsArray() && fmts->Size() == 5) {
 			// Each format entry carries the host-loadable module entry metadata.
 			const Json& v = fmts->At(0);
 			const Json* es = v.Find("entrySymbol");
@@ -403,6 +434,7 @@ void TestExportParamRanges() {
 	File::RemoveAll(dir3);
 	ExportRequest req3 = MakeRequest(dir3);
 	req3.project.description.isSynth = true;
+	req3.project.description.auMainType = "kAudioUnitType_MusicDevice";
 	auto r3 = ExportBundle::Export(req3);
 	Check(r3.HasValue(), "synth export ok");
 	if (r3) {
@@ -714,6 +746,64 @@ void TestSkiaTemplate() {
 	File::RemoveAll(dir);
 }
 
+void TestSplitPluginEntry() {
+	// Verify that PluginEntry.cpp is split into scaffold + format wrappers,
+	// and that PluginEntry.cpp is not overwritten on re-export (preserves
+	// Copilot's customizations).
+	Path dir = File::TempDirectory().Value().Child("ae_export_split");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	// MakeRequest uses VST3 + CLAP by default.
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "split export ok");
+	if (r) {
+		// Check scaffold exists.
+		const Path scaffold = dir.Child("source").Child("PluginEntry.cpp");
+		Check(File::Exists(scaffold), "PluginEntry.cpp (scaffold) exists");
+		// Check format wrappers exist.
+		const Path clap = dir.Child("source").Child("PluginEntry_CLAP.cpp");
+		const Path vst3 = dir.Child("source").Child("PluginEntry_VST3.cpp");
+		Check(File::Exists(clap), "PluginEntry_CLAP.cpp exists");
+		Check(File::Exists(vst3), "PluginEntry_VST3.cpp exists");
+		// Check that format wrappers include the scaffold.
+		if (File::Exists(clap)) {
+			auto text = File::ReadAllText(clap);
+			Check(text.HasValue(), "PluginEntry_CLAP.cpp readable");
+			if (text) {
+				const std::string& s = text.Value().Std();
+				Check(s.find("#include \"PluginEntry.cpp\"") != std::string::npos,
+					  "CLAP wrapper includes scaffold");
+				Check(s.find("AE_FORMAT_CLAP") != std::string::npos,
+					  "CLAP wrapper has CLAP section");
+			}
+		}
+		// Modify the scaffold to simulate Copilot's customization.
+		if (File::Exists(scaffold)) {
+			auto text = File::ReadAllText(scaffold);
+			Check(text.HasValue(), "scaffold readable");
+			if (text) {
+				std::string modified = text.Value().Std();
+				modified += "\n// Copilot customization marker\n";
+				auto wr = File::WriteAllText(scaffold, modified);
+				Check(wr.HasValue(), "scaffold modified");
+			}
+		}
+		// Re-export - scaffold should NOT be overwritten.
+		auto r2 = ExportBundle::Export(req);
+		Check(r2.HasValue(), "re-export ok");
+		if (File::Exists(scaffold)) {
+			auto text = File::ReadAllText(scaffold);
+			Check(text.HasValue(), "scaffold readable after re-export");
+			if (text) {
+				const std::string& s = text.Value().Std();
+				Check(s.find("Copilot customization marker") != std::string::npos,
+					  "scaffold preserved on re-export (Copilot work safe)");
+			}
+		}
+	}
+	File::RemoveAll(dir);
+}
+
 int main() {
 	TestExportWritesBundle();
 	TestExportParamRanges();
@@ -724,6 +814,7 @@ int main() {
 	TestDerivedIds();
 	TestIdeSpecificFiles();
 	TestSkiaTemplate();
+	TestSplitPluginEntry();
 
 	if (g_failures != 0) {
 		std::printf("%d test(s) failed\n", g_failures);
