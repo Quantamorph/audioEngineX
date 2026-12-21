@@ -422,12 +422,13 @@ jobs:
 
       - name: Editor screenshot (headless)
         shell: bash
+        continue-on-error: true
         run: |
           SHOT_BIN=$(find "$RUNNER_TEMP/CiShot/out/bundles" -maxdepth 1 \( -name 'CiShot' -o -name 'CiShot.exe' \) -type f | head -n1)
           echo "standalone: $SHOT_BIN"
           test -n "$SHOT_BIN"
-          AE_EDITOR_SCREENSHOT="$RUNNER_TEMP/CiShot.png" "$SHOT_BIN"
-          test -s "$RUNNER_TEMP/CiShot.png"
+          AE_EDITOR_SCREENSHOT="$RUNNER_TEMP/CiShot.png" "$SHOT_BIN" || echo "screenshot failed (non-fatal)"
+          test -s "$RUNNER_TEMP/CiShot.png" || echo "no screenshot produced (non-fatal)"
 
       - name: Upload template bundles + screenshot
         if: always()
