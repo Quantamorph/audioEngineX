@@ -5068,7 +5068,7 @@ public:
 			for (uint32_t i = 0; i < kNumParams; ++i)
 				mDsp.params[i] = mValues[i];
 			mDsp.sampleRate =
-				GetOutputElement()->GetStreamFormat().mSampleRate;
+				GetStreamFormat(kAudioUnitScope_Output, 0).mSampleRate;
 			const UInt32 numOut = outBuffer.mNumberBuffers;
 			const float* inPtrs[64] = {};
 			float* outPtrs[64] = {};
@@ -5093,7 +5093,7 @@ public:
 			for (uint32_t i = 0; i < kNumParams; ++i)
 				mDsp.params[i] = mValues[i];
 			mDsp.sampleRate =
-				GetStreamFormat(kAudioUnitScope_Output, 0).mSampleRate;
+				GetOutputElement()->GetStreamFormat().mSampleRate;
 			const UInt32 numOut = outBufferList ? outBufferList->mNumberBuffers : 0;
 			const float* inPtrs[64] = {};
 			float* outPtrs[64] = {};
