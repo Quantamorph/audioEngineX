@@ -872,6 +872,110 @@ void TestSplitPluginEntry() {
 	File::RemoveAll(dir);
 }
 
+void TestScaffoldIdentityPatch() {
+	// Verify that Plugin Setup identity changes patch the scaffold's 10
+	// constants on re-export without touching Copilot's DSP/editor work.
+	Path dir = File::TempDirectory().Value().Child("ae_export_patch");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	// MakeRequest: name=WarmEQ, vendor=Acme, bundleId=com.acme.warmeq,
+	// version=1.2.3, numInputs/Outputs default 2, isSynth=false,
+	// midiInput=true, website/pluginDescription empty.
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "patch test initial export ok");
+	if (!r) {
+		File::RemoveAll(dir);
+		return;
+	}
+	const Path scaffold = dir.Child("source").Child("PluginEntry.cpp");
+	Check(File::Exists(scaffold), "patch test scaffold exists");
+	if (!File::Exists(scaffold)) {
+		File::RemoveAll(dir);
+		return;
+	}
+	// Simulate Copilot customization: append marker + custom DSP function.
+	{
+		auto text = File::ReadAllText(scaffold);
+		Check(text.HasValue(), "patch test scaffold readable");
+		if (!text) {
+			File::RemoveAll(dir);
+			return;
+		}
+		std::string modified = text.Value().Std();
+		modified += "\n// Copilot DSP customization - must survive patch\n";
+		modified += "float CopilotCustomDsp(float x) { return x * 2.0f; }\n";
+		// Also corrupt the identity constants to simulate stale values
+		// (as if user changed Plugin Setup but scaffold wasn't updated).
+		// Replace kNumInputs = 2u with kNumInputs = 99u to prove patching.
+		size_t pos = modified.find("kNumInputs = ");
+		if (pos != std::string::npos) {
+			size_t numStart = modified.find_first_of("0123456789", pos);
+			size_t numEnd = modified.find_first_not_of("0123456789", numStart);
+			modified.replace(numStart, numEnd - numStart, "99");
+		}
+		auto wr = File::WriteAllText(scaffold, modified);
+		Check(wr.HasValue(), "patch test scaffold modified");
+	}
+	// Change Plugin Setup: new identity + channels + synth flags.
+	ExportRequest req2 = req;
+	req2.project.description.name = "WarmEQ2";
+	req2.project.description.vendor = "Acme2";
+	req2.project.description.bundleId = "com.acme.warmeq2";
+	req2.project.description.version = "2.0.0";
+	req2.project.description.website = "acme2.dev";
+	req2.project.description.pluginDescription = "New desc";
+	req2.project.description.numInputs = 4;
+	req2.project.description.numOutputs = 6;
+	req2.project.description.channelLayout = "5.1"; // must match numOutputs
+	req2.project.description.isSynth = true;
+	req2.project.description.auMainType = "kAudioUnitType_MusicDevice";
+	req2.project.description.midiInput = false;
+	// Note: name change means new .aeproj filename, but scaffold path is
+	// fixed (source/PluginEntry.cpp), so patching still applies.
+	auto r2 = ExportBundle::Export(req2);
+	Check(r2.HasValue(), "patch test re-export ok");
+	if (File::Exists(scaffold)) {
+		auto text = File::ReadAllText(scaffold);
+		Check(text.HasValue(), "patch test scaffold readable after re-export");
+		if (text) {
+			const std::string& s = text.Value().Std();
+			// Copilot work preserved.
+			Check(s.find("Copilot DSP customization") != std::string::npos,
+				  "patch preserves Copilot DSP marker");
+			Check(s.find("CopilotCustomDsp") != std::string::npos,
+				  "patch preserves Copilot DSP function");
+			// Identity patched to new Plugin Setup values.
+			Check(s.find("kPluginId = \"com.acme.warmeq2\"") != std::string::npos,
+				  "patch updates kPluginId (Bundle Id)");
+			Check(s.find("kPluginName = \"WarmEQ2\"") != std::string::npos,
+				  "patch updates kPluginName");
+			Check(s.find("kPluginVendor = \"Acme2\"") != std::string::npos,
+				  "patch updates kPluginVendor");
+			Check(s.find("kPluginVersion = \"2.0.0\"") != std::string::npos,
+				  "patch updates kPluginVersion");
+			Check(s.find("kPluginUrl = \"acme2.dev\"") != std::string::npos,
+				  "patch updates kPluginUrl (Website)");
+			Check(s.find("kPluginDescription = \"New desc\"") != std::string::npos,
+				  "patch updates kPluginDescription");
+			Check(s.find("kNumInputs = 4u") != std::string::npos,
+				  "patch updates kNumInputs (Channels)");
+			Check(s.find("kNumOutputs = 6u") != std::string::npos,
+				  "patch updates kNumOutputs (Channels)");
+			Check(s.find("kIsSynth = true") != std::string::npos,
+				  "patch updates kIsSynth");
+			Check(s.find("kMidiInput = false") != std::string::npos,
+				  "patch updates kMidiInput");
+			// Stale value gone.
+			Check(s.find("kNumInputs = 99u") == std::string::npos,
+				  "patch removes stale kNumInputs");
+			// Param tables untouched (still 4 params from MakeAeu(4)).
+			Check(s.find("kNumParams = 4u") != std::string::npos,
+				  "patch preserves kNumParams (design, not Plugin Setup)");
+		}
+	}
+	File::RemoveAll(dir);
+}
+
 int main() {
 	TestExportWritesBundle();
 	TestExportParamRanges();
@@ -883,6 +987,7 @@ int main() {
 	TestIdeSpecificFiles();
 	TestSkiaTemplate();
 	TestSplitPluginEntry();
+	TestScaffoldIdentityPatch();
 
 	if (g_failures != 0) {
 		std::printf("%d test(s) failed\n", g_failures);
