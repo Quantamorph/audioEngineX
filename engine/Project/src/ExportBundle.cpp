@@ -1727,7 +1727,8 @@ inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 			font.setSize(cmd.fontSize);
 			font.setSubpixel(true);
 			const float tw = font.measureText(cmd.text.c_str(),
-											  cmd.text.size());
+											  cmd.text.size(),
+											  SkTextEncoding::kUTF8, nullptr);
 			skCanvas.drawString(cmd.text.c_str(), cmd.x0 - tw * 0.5f, cmd.y0,
 								font, paint);
 			break;
