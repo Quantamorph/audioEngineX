@@ -1053,6 +1053,54 @@ void TestEditorScaffoldFixes() {
 	File::RemoveAll(dir);
 }
 
+void TestDspInScaffold() {
+	// Regression checks for DSP-in-scaffold: the scaffold must define
+	// AeDspState + AeProcessAudio, and every wrapper must delegate to
+	// AeProcessAudio instead of containing inline DSP.
+	Path dir = File::TempDirectory().Value().Child("ae_export_dsp_scaffold");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "dsp-scaffold export ok");
+	if (r) {
+		const Path entry = dir.Child("source").Child("PluginEntry.cpp");
+		Check(File::Exists(entry), "PluginEntry.cpp exists (dsp scaffold)");
+		if (File::Exists(entry)) {
+			auto text = File::ReadAllText(entry);
+			Check(text.HasValue(), "PluginEntry.cpp readable (dsp scaffold)");
+			if (text) {
+				const std::string& s = text.Value().Std();
+				Check(s.find("struct AeDspState") != std::string::npos,
+					  "scaffold defines AeDspState");
+				Check(s.find("AeProcessAudio") != std::string::npos,
+					  "scaffold defines AeProcessAudio");
+				Check(s.find("inline void AeProcessAudio") != std::string::npos,
+					  "AeProcessAudio is inline (avoids LNK2005)");
+			}
+		}
+		// Every wrapper must call AeProcessAudio.
+		const char* wrappers[] = {
+			"PluginEntry_CLAP.cpp",
+			"PluginEntry_VST3.cpp",
+			"PluginEntry_AAX.cpp",
+			"PluginEntry_AU.cpp",
+			"PluginEntry_Standalone.cpp",
+		};
+		for (const char* w : wrappers) {
+			const Path wp = dir.Child("source").Child(w);
+			if (File::Exists(wp)) {
+				auto text = File::ReadAllText(wp);
+				if (text) {
+					Check(text.Value().Std().find("AeProcessAudio") !=
+							  std::string::npos,
+						  "wrapper delegates to AeProcessAudio");
+				}
+			}
+		}
+	}
+	File::RemoveAll(dir);
+}
+
 int main() {
 	TestExportWritesBundle();
 	TestExportParamRanges();
@@ -1066,6 +1114,7 @@ int main() {
 	TestSplitPluginEntry();
 	TestScaffoldIdentityPatch();
 	TestEditorScaffoldFixes();
+	TestDspInScaffold();
 
 	if (g_failures != 0) {
 		std::printf("%d test(s) failed\n", g_failures);

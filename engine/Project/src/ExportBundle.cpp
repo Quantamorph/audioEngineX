@@ -707,9 +707,15 @@ String AiInstructionsMd(const ExportRequest& req,
 	s += "  [0,1] default). The Designer preserves the parameter tables,\n";
 	s += "  DSP, and editor after the first export (only the 10 identity\n";
 	s += "  constants above are patched), so your edits here are safe.\n";
-	s += "- **Template DSP** (`TemplateSynth` + the `process()` bodies):\n";
+	s += "- **DSP** (`AeDspState` + `AeProcessAudio()`): scaffold-owned DSP\n";
+	s += "  state and processing. All format wrappers (CLAP/VST3/AAX/AU/\n";
+	s += "  Standalone) are thin adapters that gather buffers/params and\n";
+	s += "  call `AeProcessAudio()`. **Customize DSP here** - it is preserved\n";
+	s += "  across Designer re-exports. Do NOT put DSP code in the wrapper\n";
+	s += "  files (`PluginEntry_*.cpp`); they are regenerated from the\n";
+	s += "  template and your edits would be lost. The template DSP is a\n";
 	s += "  placeholder only - first parameter = linear gain, synths render\n";
-	s += "  a sine voice. Replace with real DSP. Keep `process()`\n";
+	s += "  a sine voice. Replace with real DSP. Keep `AeProcessAudio()`\n";
 	s += "  real-time safe: no allocation, locks, file or console I/O.\n";
 	s += "  This bundle is standalone (no audioEngine SDK linked): copy\n";
 	s += "  needed DSP code in, or link the SDK libraries explicitly.\n";
@@ -3444,6 +3450,64 @@ inline void AeFeedAnalysis(AeSpectrumAnalyzer& analyzer, AeLevelMeter& meter,
 	}
 }
 
+// ---------------------------------------------------------------------------
+// DSP state + processing (scaffold-owned, wrapper-agnostic)
+// ---------------------------------------------------------------------------
+// All format wrappers (CLAP/VST3/AAX/AU/Standalone) are thin adapters:
+// they gather format-specific audio buffers and parameter values, then
+// call AeProcessAudio(). Customize DSP by editing AeProcessAudio() here
+// in the scaffold — it is preserved across Designer re-exports, while
+// wrappers are regenerated from the template. Do NOT put DSP code in
+// the wrapper files (PluginEntry_*.cpp); it will be overwritten.
+struct AeDspState {
+	TemplateSynth synth;
+	AeSpectrumAnalyzer analyzer;
+	AeLevelMeter meter;
+	double sampleRate = 44100.0;
+	float params[kNumParams > 0 ? kNumParams : 1] = {};
+	bool bypass = false;
+};
+
+// Template DSP: first parameter = linear gain. Synths render the template
+// voice instead of the input. Replace with real DSP. Inputs/outputs are
+// non-interleaved float buffers (one pointer per channel). When bypass is
+// true, input passes through unprocessed (AAX master bypass).
+inline void AeProcessAudio(AeDspState& st,
+						   const float* const* inputs, int numInCh,
+						   float* const* outputs, int numOutCh,
+						   int numSamples) {
+	if (numSamples <= 0 || numOutCh <= 0 || !outputs) return;
+	const float gain = kNumParams > 0 ? st.params[0] : 1.0f;
+	std::vector<float> mono;
+	if (kIsSynth) {
+		mono.resize(static_cast<size_t>(numSamples));
+		for (int i = 0; i < numSamples; ++i)
+			mono[static_cast<size_t>(i)] =
+				st.synth.Next(st.sampleRate) * gain;
+	}
+	for (int ch = 0; ch < numOutCh; ++ch) {
+		float* outCh = outputs[ch];
+		if (!outCh) continue;
+		const float* inCh = (ch < numInCh) ? inputs[ch] : nullptr;
+		for (int i = 0; i < numSamples; ++i) {
+			if (kIsSynth)
+				outCh[i] = mono[static_cast<size_t>(i)];
+			else if (inCh)
+				outCh[i] = st.bypass ? inCh[i] : inCh[i] * gain;
+			else
+				outCh[i] = 0.0f;
+		}
+	}
+	// Feed the editor spectrum analyzer + meters from the rendered output.
+	if (numOutCh > 0 && outputs[0]) {
+		float* outs[2] = {outputs[0],
+						  numOutCh > 1 ? outputs[1] : nullptr};
+		AeFeedAnalysis(st.analyzer, st.meter, outs,
+					   outs[1] ? 2u : 1u,
+					   static_cast<uint32_t>(numSamples));
+	}
+}
+
 } // namespace
 
 #endif // AE_FORMAT_CLAP || AE_FORMAT_VST3 || AE_FORMAT_STANDALONE
@@ -3565,13 +3629,10 @@ const clap_plugin_descriptor_t kDescriptor = {
 
 struct Instance {
 	std::vector<double> values;
-	TemplateSynth synth;
-	double sampleRate = 44100.0;
+	AeDspState dsp; // scaffold-owned DSP state (synth, analysis, params)
 	const clap_host_t* host = nullptr;
 	AeEditorState* editor = nullptr;
 	std::vector<uint8_t> changed; // params edited from the GUI (flush events)
-	AeSpectrumAnalyzer analyzer; // fed from PluginProcess (audio thread)
-	AeLevelMeter meter;
 	Instance() : values(kNumParams, 0.5), changed(kNumParams, 0) {
 		for (uint32_t i = 0; i < kNumParams; ++i) values[i] = kParamDefaults[i];
 	}
@@ -3595,9 +3656,9 @@ void PluginDestroy(const clap_plugin_t* plugin) {
 
 bool PluginActivate(const clap_plugin_t* plugin, double sampleRate, uint32_t, uint32_t) {
 	Instance* inst = GetInstance(plugin);
-	inst->sampleRate = sampleRate;
-	inst->analyzer.Init(2048, sampleRate);
-	inst->meter.Reset();
+	inst->dsp.sampleRate = sampleRate;
+	inst->dsp.analyzer.Init(2048, sampleRate);
+	inst->dsp.meter.Reset();
 	return true;
 }
 void PluginDeactivate(const clap_plugin_t*) {}
@@ -3617,10 +3678,10 @@ void ApplyParamEvents(Instance* inst, const clap_input_events_t* in) {
 				inst->values[ev->param_id - 1] = ev->value;
 		} else if (hdr->type == CLAP_EVENT_NOTE_ON) {
 			const auto* ev = reinterpret_cast<const clap_event_note_t*>(hdr);
-			inst->synth.NoteOn(ev->key, static_cast<float>(ev->velocity));
+			inst->dsp.synth.NoteOn(ev->key, static_cast<float>(ev->velocity));
 		} else if (hdr->type == CLAP_EVENT_NOTE_OFF) {
 			const auto* ev = reinterpret_cast<const clap_event_note_t*>(hdr);
-			inst->synth.NoteOff(ev->key);
+			inst->dsp.synth.NoteOff(ev->key);
 		}
 	}
 }
@@ -3628,39 +3689,26 @@ void ApplyParamEvents(Instance* inst, const clap_input_events_t* in) {
 clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_process_t* process) {
 	Instance* inst = GetInstance(plugin);
 	ApplyParamEvents(inst, process->in_events);
-	// Template DSP: the first parameter is a linear gain. Synths render the
-	// template voice instead of the input.
-	const float gain = kNumParams > 0 ? static_cast<float>(inst->values[0]) : 1.0f;
-	std::vector<float> mono;
-	if (kIsSynth) {
-		mono.resize(process->frames_count);
-		for (uint32_t i = 0; i < process->frames_count; ++i)
-			mono[i] = inst->synth.Next(inst->sampleRate) * gain;
+	// Sync CLAP param values into the scaffold DSP state, then delegate
+	// to AeProcessAudio() (scaffold-owned DSP — see PluginEntry.cpp).
+	for (uint32_t i = 0; i < kNumParams; ++i)
+		inst->dsp.params[i] = static_cast<float>(inst->values[i]);
+	if (process->audio_outputs_count == 0 || !process->audio_outputs[0].data32)
+		return CLAP_PROCESS_CONTINUE;
+	const clap_audio_buffer_t* out = &process->audio_outputs[0];
+	const clap_audio_buffer_t* in =
+		(process->audio_inputs_count > 0) ? &process->audio_inputs[0] : nullptr;
+	const int numOutCh = static_cast<int>(out->channel_count);
+	const int numInCh = (in && in->data32) ? static_cast<int>(in->channel_count) : 0;
+	// Build float** views for AeProcessAudio (template is 32-bit only).
+	const float* inPtrs[64] = {};
+	float* outPtrs[64] = {};
+	for (int ch = 0; ch < numOutCh && ch < 64; ++ch) {
+		outPtrs[ch] = out->data32[ch];
+		inPtrs[ch] = (in && in->data32 && ch < numInCh) ? in->data32[ch] : nullptr;
 	}
-	for (uint32_t p = 0; p < process->audio_outputs_count; ++p) {
-		clap_audio_buffer_t* out = &process->audio_outputs[p];
-		if (!out->data32) return CLAP_PROCESS_ERROR; // template is 32-bit only
-		const clap_audio_buffer_t* in =
-			(p < process->audio_inputs_count) ? &process->audio_inputs[p] : nullptr;
-		for (uint32_t ch = 0; ch < out->channel_count; ++ch) {
-			float* outCh = out->data32[ch];
-			const float* inCh =
-				(in && in->data32 && ch < in->channel_count) ? in->data32[ch] : nullptr;
-			for (uint32_t i = 0; i < process->frames_count; ++i)
-				outCh[i] = kIsSynth ? mono[i] : (inCh ? inCh[i] * gain : 0.0f);
-		}
-	}
-	// Feed the editor spectrum analyzer + meters from the rendered output.
-	if (process->audio_outputs_count > 0 &&
-		process->audio_outputs[0].data32 &&
-		process->audio_outputs[0].channel_count > 0) {
-		float* outs[2] = {process->audio_outputs[0].data32[0],
-						  process->audio_outputs[0].channel_count > 1
-							  ? process->audio_outputs[0].data32[1]
-							  : nullptr};
-		AeFeedAnalysis(inst->analyzer, inst->meter, outs,
-					   outs[1] ? 2u : 1u, process->frames_count);
-	}
+	AeProcessAudio(inst->dsp, inPtrs, numInCh, outPtrs, numOutCh,
+				   static_cast<int>(process->frames_count));
 	return CLAP_PROCESS_CONTINUE;
 }
 
@@ -3840,20 +3888,20 @@ void EdSetValue(void* ctx, uint32_t i, double real) {
 }
 int EdSpectrum(void* ctx, float* outDb, int maxBands) {
 	Instance* inst = static_cast<Instance*>(ctx);
-	inst->analyzer.Process();
+	inst->dsp.analyzer.Process();
 	const int bands = maxBands < 48 ? maxBands : 48;
 	for (int i = 0; i < bands; ++i)
-		outDb[i] = inst->analyzer.BandLevelDb(i, bands);
+		outDb[i] = inst->dsp.analyzer.BandLevelDb(i, bands);
 	return bands;
 }
 void EdLevels(void* ctx, float* peakL, float* peakR, float* rmsL,
 			  float* rmsR) {
 	Instance* inst = static_cast<Instance*>(ctx);
-	inst->meter.Process();
-	*peakL = inst->meter.peakL;
-	*peakR = inst->meter.peakR;
-	*rmsL = inst->meter.rmsL;
-	*rmsR = inst->meter.rmsR;
+	inst->dsp.meter.Process();
+	*peakL = inst->dsp.meter.peakL;
+	*peakR = inst->dsp.meter.peakR;
+	*rmsL = inst->dsp.meter.rmsL;
+	*rmsR = inst->dsp.meter.rmsR;
 }
 
 bool GuiIsApiSupported(const clap_plugin_t*, const char* api, bool is_floating) {
@@ -4216,9 +4264,9 @@ public:
 	}
 
 	tresult PLUGIN_API setupProcessing(ProcessSetup& setup) SMTG_OVERRIDE {
-		sampleRate_ = setup.sampleRate;
-		analyzer_.Init(2048, setup.sampleRate);
-		meter_.Reset();
+		dsp_.sampleRate = setup.sampleRate;
+		dsp_.analyzer.Init(2048, setup.sampleRate);
+		dsp_.meter.Reset();
 		return kResultOk;
 	}
 
@@ -4230,52 +4278,38 @@ public:
 
 	tresult PLUGIN_API process(ProcessData& data) SMTG_OVERRIDE {
 		if (data.numSamples == 0 || data.numOutputs == 0) return kResultOk;
-		// MIDI note events -> template synth voice (sample offsets ignored).
+		// MIDI note events -> scaffold synth voice (sample offsets ignored).
 		if (data.inputEvents) {
 			const int32 count = data.inputEvents->getEventCount();
 			for (int32 i = 0; i < count; ++i) {
 				Event ev{};
 				if (data.inputEvents->getEvent(i, ev) != kResultOk) continue;
 				if (ev.type == Event::kNoteOnEvent)
-					synth_.NoteOn(ev.noteOn.pitch,
+					dsp_.synth.NoteOn(ev.noteOn.pitch,
 							   static_cast<float>(ev.noteOn.velocity));
 				else if (ev.type == Event::kNoteOffEvent)
-					synth_.NoteOff(ev.noteOff.pitch);
+					dsp_.synth.NoteOff(ev.noteOff.pitch);
 			}
 		}
-		// Template DSP: the first parameter is a linear gain (real value).
-		// Synths render the template voice instead of the input.
-		float gain = 1.0f;
-		if (kNumParams > 0) {
-			if (auto* p = parameters.getParameter(1))
-				gain = static_cast<float>(p->toPlain(p->getNormalized()));
-		}
-		std::vector<float> mono;
-		if (kIsSynth) {
-			mono.resize(static_cast<size_t>(data.numSamples));
-			for (int32 i = 0; i < data.numSamples; ++i)
-				mono[static_cast<size_t>(i)] = synth_.Next(sampleRate_) * gain;
+		// Sync VST3 param values into the scaffold DSP state, then delegate
+		// to AeProcessAudio() (scaffold-owned DSP — see PluginEntry.cpp).
+		for (uint32_t i = 0; i < kNumParams; ++i) {
+			if (auto* p = parameters.getParameter(static_cast<ParamID>(i + 1)))
+				dsp_.params[i] =
+					static_cast<float>(p->toPlain(p->getNormalized()));
 		}
 		const int32 numInCh = data.numInputs > 0 ? data.inputs[0].numChannels : 0;
 		const int32 numOutCh = data.outputs[0].numChannels;
-		for (int32 ch = 0; ch < numOutCh; ++ch) {
-			float* outCh = data.outputs[0].channelBuffers32[ch];
-			const float* inCh =
-				(ch < numInCh) ? data.inputs[0].channelBuffers32[ch] : nullptr;
-			for (int32 i = 0; i < data.numSamples; ++i)
-				outCh[i] = kIsSynth ? mono[static_cast<size_t>(i)]
-									: (inCh ? inCh[i] * gain : 0.0f);
+		const float* inPtrs[64] = {};
+		float* outPtrs[64] = {};
+		for (int32 ch = 0; ch < numOutCh && ch < 64; ++ch) {
+			outPtrs[ch] = data.outputs[0].channelBuffers32[ch];
+			inPtrs[ch] = (ch < numInCh)
+							 ? data.inputs[0].channelBuffers32[ch]
+							 : nullptr;
 		}
-		// Feed the editor spectrum analyzer + meters from the output.
-		if (numOutCh > 0) {
-			float* outs[2] = {data.outputs[0].channelBuffers32[0],
-							  numOutCh > 1
-								  ? data.outputs[0].channelBuffers32[1]
-								  : nullptr};
-			AeFeedAnalysis(analyzer_, meter_, outs,
-						   outs[1] ? 2u : 1u,
-						   static_cast<uint32_t>(data.numSamples));
-		}
+		AeProcessAudio(dsp_, inPtrs, numInCh, outPtrs, numOutCh,
+					   data.numSamples);
 		return kResultOk;
 	}
 
@@ -4329,28 +4363,25 @@ public:
 			handler->endEdit(static_cast<ParamID>(i + 1));
 	}
 	int EditorSpectrumBands(float* outDb, int maxBands) {
-		analyzer_.Process();
+		dsp_.analyzer.Process();
 		const int bands = maxBands < 48 ? maxBands : 48;
 		for (int i = 0; i < bands; ++i)
-			outDb[i] = analyzer_.BandLevelDb(i, bands);
+			outDb[i] = dsp_.analyzer.BandLevelDb(i, bands);
 		return bands;
 	}
 	void EditorLevels(float* peakL, float* peakR, float* rmsL, float* rmsR) {
-		meter_.Process();
-		*peakL = meter_.peakL;
-		*peakR = meter_.peakR;
-		*rmsL = meter_.rmsL;
-		*rmsR = meter_.rmsR;
+		dsp_.meter.Process();
+		*peakL = dsp_.meter.peakL;
+		*peakR = dsp_.meter.peakR;
+		*rmsL = dsp_.meter.rmsL;
+		*rmsR = dsp_.meter.rmsR;
 	}
 
 	OBJ_METHODS(AePlugin, SingleComponentEffect)
 	REFCOUNT_METHODS(SingleComponentEffect)
 
 private:
-	double sampleRate_ = 44100.0;
-	TemplateSynth synth_;
-	AeSpectrumAnalyzer analyzer_;
-	AeLevelMeter meter_;
+	AeDspState dsp_; // scaffold-owned DSP state (synth, analysis, params)
 };
 
 namespace {
@@ -4594,7 +4625,7 @@ struct AeAaxContext {
 	float** mOutputPP;
 	int32_t* mBufferSizeP;
 	AAX_IMIDINode* mMidiInP;
-	TemplateSynth* mSynthP;
+	AeDspState* mDspP;
 	float* mSampleRateP;
 };
 
@@ -4605,7 +4636,7 @@ enum AeAaxPort {
 	eFieldAudioOut = AAX_FIELD_INDEX(AeAaxContext, mOutputPP),
 	eFieldBufferSize = AAX_FIELD_INDEX(AeAaxContext, mBufferSizeP),
 	eFieldMidiIn = AAX_FIELD_INDEX(AeAaxContext, mMidiInP),
-	ePortSynth = AAX_FIELD_INDEX(AeAaxContext, mSynthP),
+	ePortDsp = AAX_FIELD_INDEX(AeAaxContext, mDspP),
 	eFieldSampleRate = AAX_FIELD_INDEX(AeAaxContext, mSampleRateP),
 };
 
@@ -4614,43 +4645,40 @@ void AAX_CALLBACK AeAaxProcess(AeAaxContext* const inInstancesBegin[],
 	for (AeAaxContext* const* walk = inInstancesBegin;
 		 walk < static_cast<AeAaxContext* const*>(inInstancesEnd); ++walk) {
 		AeAaxContext* inst = *walk;
-		const int32_t bypass = inst->mBypassP ? *inst->mBypassP : 0;
+		if (!inst->mDspP) continue;
+		AeDspState& dsp = *inst->mDspP;
 		const int32_t numSamples = inst->mBufferSizeP ? *inst->mBufferSizeP : 0;
-		float gain = 1.0f;
-		if (kNumParams > 0 && inst->mCoefsP)
-			gain = inst->mCoefsP->mValues[0];
-		// MIDI input -> template synth voice (AAX Native only).
-		if (inst->mMidiInP && inst->mSynthP) {
+		// Sync host state into scaffold DSP state.
+		dsp.bypass = inst->mBypassP ? (*inst->mBypassP != 0) : false;
+		dsp.sampleRate = inst->mSampleRateP ? *inst->mSampleRateP : 44100.0;
+		if (inst->mCoefsP) {
+			for (uint32_t i = 0; i < kNumParams; ++i)
+				dsp.params[i] = inst->mCoefsP->mValues[i];
+		}
+		// MIDI input -> scaffold synth voice (AAX Native only).
+		if (inst->mMidiInP) {
 			if (AAX_CMidiStream* stream = inst->mMidiInP->GetNodeBuffer()) {
 				for (uint32_t p = 0; p < stream->mBufferSize; ++p) {
 					const AAX_CMidiPacket& pkt = stream->mBuffer[p];
 					const unsigned status = pkt.mData[0] & 0xF0u;
 					if (status == 0x90u && pkt.mData[2] > 0)
-						inst->mSynthP->NoteOn(pkt.mData[1], pkt.mData[2] / 127.0f);
+						dsp.synth.NoteOn(pkt.mData[1], pkt.mData[2] / 127.0f);
 					else if (status == 0x80u || status == 0x90u)
-						inst->mSynthP->NoteOff(pkt.mData[1]);
+						dsp.synth.NoteOff(pkt.mData[1]);
 				}
 			}
 		}
-		const bool useSynth = kIsSynth && inst->mSynthP;
-		const double sampleRate = inst->mSampleRateP ? *inst->mSampleRateP : 44100.0;
-		std::vector<float> mono;
-		if (useSynth) {
-			mono.resize(numSamples > 0 ? static_cast<size_t>(numSamples) : 0);
-			for (int32_t i = 0; i < numSamples; ++i)
-				mono[static_cast<size_t>(i)] =
-					inst->mSynthP->Next(sampleRate) * gain;
+		// Delegate to scaffold DSP.
+		const float* inPtrs[64] = {};
+		float* outPtrs[64] = {};
+		for (uint32_t ch = 0; ch < kNumOutputs && ch < 64; ++ch) {
+			outPtrs[ch] = inst->mOutputPP ? inst->mOutputPP[ch] : nullptr;
+			inPtrs[ch] = (inst->mInputPP && ch < kNumInputs)
+							 ? inst->mInputPP[ch]
+							 : nullptr;
 		}
-		for (uint32_t ch = 0; ch < kNumOutputs; ++ch) {
-			float* outCh = inst->mOutputPP ? inst->mOutputPP[ch] : nullptr;
-			if (!outCh) continue;
-			const float* inCh =
-				(inst->mInputPP && ch < kNumInputs) ? inst->mInputPP[ch] : nullptr;
-			for (int32_t i = 0; i < numSamples; ++i)
-				outCh[i] = useSynth ? mono[static_cast<size_t>(i)]
-									: ((inCh && !bypass) ? inCh[i] * gain
-													 : (inCh ? inCh[i] : 0.0f));
-		}
+		AeProcessAudio(dsp, inPtrs, kNumInputs, outPtrs, kNumOutputs,
+					   numSamples);
 	}
 }
 
@@ -4836,10 +4864,10 @@ void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc) {
 	err = outDesc->AddDataInPort(ePortBypass, sizeof(int32_t));
 	err = outDesc->AddDataInPort(ePortCoefs, sizeof(AeAaxCoefs));
 	err = outDesc->AddSampleRate(eFieldSampleRate);
+	err = outDesc->AddDataInPort(ePortDsp, sizeof(AeDspState));
 	if (kIsSynth || kMidiInput) {
 		err = outDesc->AddMIDINode(eFieldMidiIn, AAX_eMIDINodeType_LocalInput,
 								   "MIDI In", 0xFFFFu);
-		err = outDesc->AddDataInPort(ePortSynth, sizeof(TemplateSynth));
 	}
 
 	AAX_IPropertyMap* const properties = outDesc->NewPropertyMap();
@@ -4964,7 +4992,16 @@ public:
 	}
 
 	OSStatus Initialize() override {
-		return AUEffectBase::Initialize();
+		OSStatus err = AUEffectBase::Initialize();
+		if (err == noErr) {
+			Float64 sr = 44100.0;
+			if (GetCurrentSampleRate(sr) == noErr) {
+				mDsp.sampleRate = sr;
+				mDsp.analyzer.Init(2048, sr);
+				mDsp.meter.Reset();
+			}
+		}
+		return err;
 	}
 
 	bool SupportsTail() AE_AU_RTSAFE override { return true; }
@@ -5028,20 +5065,22 @@ public:
 									const AudioBufferList& inBuffer,
 									AudioBufferList& outBuffer,
 									UInt32 inNumFrames) AE_AU_RTSAFE override {
-			const float gain = kNumParams > 0 ? mValues[0] : 1.0f;
+			for (uint32_t i = 0; i < kNumParams; ++i)
+				mDsp.params[i] = mValues[i];
 			const UInt32 numOut = outBuffer.mNumberBuffers;
-			for (UInt32 ch = 0; ch < numOut; ++ch) {
-				float* outCh = outBuffer.mBuffers[ch].mData
+			const float* inPtrs[64] = {};
+			float* outPtrs[64] = {};
+			for (UInt32 ch = 0; ch < numOut && ch < 64; ++ch) {
+				outPtrs[ch] = outBuffer.mBuffers[ch].mData
 					? static_cast<float*>(outBuffer.mBuffers[ch].mData)
 					: nullptr;
-				if (!outCh) continue;
-				const float* inCh =
+				inPtrs[ch] =
 					(ch < inBuffer.mNumberBuffers && inBuffer.mBuffers[ch].mData)
 						? static_cast<const float*>(inBuffer.mBuffers[ch].mData)
 						: nullptr;
-				for (UInt32 i = 0; i < inNumFrames; ++i)
-					outCh[i] = inCh ? inCh[i] * gain : 0.0f;
 			}
+			AeProcessAudio(mDsp, inPtrs, inBuffer.mNumberBuffers, outPtrs,
+						   numOut, inNumFrames);
 			return noErr;
 		}
 	#else
@@ -5049,27 +5088,31 @@ public:
 										   AudioBufferList* outBufferList,
 										   UInt32 inNumFrames,
 										   UInt32 inStartIoCycle) override {
-			const float gain = kNumParams > 0 ? mValues[0] : 1.0f;
+			for (uint32_t i = 0; i < kNumParams; ++i)
+				mDsp.params[i] = mValues[i];
 			const UInt32 numOut = outBufferList ? outBufferList->mNumberBuffers : 0;
-		for (UInt32 ch = 0; ch < numOut; ++ch) {
-			float* outCh = outBufferList->mBuffers[ch].mData
-				? static_cast<float*>(outBufferList->mBuffers[ch].mData)
-				: nullptr;
-			if (!outCh) continue;
-			const float* inCh =
-				(inBufferList && ch < inBufferList->mNumberBuffers &&
-				 inBufferList->mBuffers[ch].mData)
-					? static_cast<const float*>(inBufferList->mBuffers[ch].mData)
+			const float* inPtrs[64] = {};
+			float* outPtrs[64] = {};
+			for (UInt32 ch = 0; ch < numOut && ch < 64; ++ch) {
+				outPtrs[ch] = outBufferList->mBuffers[ch].mData
+					? static_cast<float*>(outBufferList->mBuffers[ch].mData)
 					: nullptr;
-			for (UInt32 i = 0; i < inNumFrames; ++i)
-				outCh[i] = inCh ? inCh[i] * gain : 0.0f;
+				inPtrs[ch] =
+					(inBufferList && ch < inBufferList->mNumberBuffers &&
+					 inBufferList->mBuffers[ch].mData)
+						? static_cast<const float*>(inBufferList->mBuffers[ch].mData)
+						: nullptr;
+			}
+			AeProcessAudio(mDsp, inPtrs,
+						   inBufferList ? inBufferList->mNumberBuffers : 0,
+						   outPtrs, numOut, inNumFrames);
+			return noErr;
 		}
-		return noErr;
-	}
 #endif
 
 private:
 	float mValues[kNumParams > 0 ? kNumParams : 1];
+	AeDspState mDsp;
 };
 
 // Synth/MIDI-input AU: the music-device base receives host notes
@@ -5092,7 +5135,16 @@ public:
 	}
 
 	OSStatus Initialize() override {
-		return AE_AU_SYNTH_BASE::Initialize();
+		OSStatus err = AE_AU_SYNTH_BASE::Initialize();
+		if (err == noErr) {
+			Float64 sr = 44100.0;
+			if (GetCurrentSampleRate(sr) == noErr) {
+				mDsp.sampleRate = sr;
+				mDsp.analyzer.Init(2048, sr);
+				mDsp.meter.Reset();
+			}
+		}
+		return err;
 	}
 
 	bool SupportsTail() AE_AU_RTSAFE override { return true; }
@@ -5109,14 +5161,14 @@ public:
 
 	OSStatus HandleNoteOn(UInt8 /*inChannel*/, UInt8 inNoteNumber,
 							  UInt8 inVelocity, UInt32 /*inStartFrame*/) override {
-			mSynth.NoteOn(static_cast<int>(inNoteNumber),
+			mDsp.synth.NoteOn(static_cast<int>(inNoteNumber),
 						  static_cast<float>(inVelocity) / 127.0f);
 			return noErr;
 		}
 
 		OSStatus HandleNoteOff(UInt8 /*inChannel*/, UInt8 inNoteNumber,
 							   UInt8 /*inVelocity*/, UInt32 /*inStartFrame*/) override {
-			mSynth.NoteOff(static_cast<int>(inNoteNumber));
+			mDsp.synth.NoteOff(static_cast<int>(inNoteNumber));
 			return noErr;
 		}
 	#else
@@ -5126,14 +5178,14 @@ public:
 					   UInt32 /*inChannel*/,
 					   MusicTimeStamp /*inNoteDuration*/,
 					   MusicTimeStamp /*inNoteOffset*/) override {
-			mSynth.NoteOn(static_cast<int>(inNoteNumber),
+			mDsp.synth.NoteOn(static_cast<int>(inNoteNumber),
 						  static_cast<float>(inVelocity) / 127.0f);
 		}
 
 		void StopNote(MusicNoteNumber inNoteNumber,
 					  UInt32 /*inChannel*/,
 					  MusicTimeStamp /*inNoteOffset*/) override {
-			mSynth.NoteOff(static_cast<int>(inNoteNumber));
+			mDsp.synth.NoteOff(static_cast<int>(inNoteNumber));
 		}
 	#endif
 
@@ -5195,28 +5247,24 @@ public:
 								const AudioBufferList& inBuffer,
 								AudioBufferList& outBuffer,
 								UInt32 inNumFrames) AE_AU_RTSAFE override {
-		const float gain = kNumParams > 0 ? mValues[0] : 1.0f;
-		const double sampleRate =
+		for (uint32_t i = 0; i < kNumParams; ++i)
+			mDsp.params[i] = mValues[i];
+		mDsp.sampleRate =
 			GetStreamFormat(kAudioUnitScope_Output, 0).mSampleRate;
-		std::vector<float> mono;
-		if (kIsSynth) {
-			mono.resize(inNumFrames);
-			for (UInt32 i = 0; i < inNumFrames; ++i)
-				mono[i] = mSynth.Next(sampleRate) * gain;
-		}
 		const UInt32 numOut = outBuffer.mNumberBuffers;
-		for (UInt32 ch = 0; ch < numOut; ++ch) {
-			float* outCh = outBuffer.mBuffers[ch].mData
+		const float* inPtrs[64] = {};
+		float* outPtrs[64] = {};
+		for (UInt32 ch = 0; ch < numOut && ch < 64; ++ch) {
+			outPtrs[ch] = outBuffer.mBuffers[ch].mData
 				? static_cast<float*>(outBuffer.mBuffers[ch].mData)
 				: nullptr;
-			if (!outCh) continue;
-			const float* inCh =
+			inPtrs[ch] =
 				(ch < inBuffer.mNumberBuffers && inBuffer.mBuffers[ch].mData)
 					? static_cast<const float*>(inBuffer.mBuffers[ch].mData)
 					: nullptr;
-			for (UInt32 i = 0; i < inNumFrames; ++i)
-				outCh[i] = kIsSynth ? mono[i] : (inCh ? inCh[i] * gain : 0.0f);
 		}
+		AeProcessAudio(mDsp, inPtrs, inBuffer.mNumberBuffers, outPtrs,
+					   numOut, inNumFrames);
 		return noErr;
 	}
 #else
@@ -5224,36 +5272,33 @@ public:
 									   AudioBufferList* outBufferList,
 									   UInt32 inNumFrames,
 									   UInt32 inStartIoCycle) override {
-		const float gain = kNumParams > 0 ? mValues[0] : 1.0f;
-		const double sampleRate =
+		for (uint32_t i = 0; i < kNumParams; ++i)
+			mDsp.params[i] = mValues[i];
+		mDsp.sampleRate =
 			GetOutputElement()->GetStreamFormat().mSampleRate;
-		std::vector<float> mono;
-		if (kIsSynth) {
-			mono.resize(inNumFrames);
-			for (UInt32 i = 0; i < inNumFrames; ++i)
-				mono[i] = mSynth.Next(sampleRate) * gain;
-		}
 		const UInt32 numOut = outBufferList ? outBufferList->mNumberBuffers : 0;
-		for (UInt32 ch = 0; ch < numOut; ++ch) {
-			float* outCh = outBufferList->mBuffers[ch].mData
+		const float* inPtrs[64] = {};
+		float* outPtrs[64] = {};
+		for (UInt32 ch = 0; ch < numOut && ch < 64; ++ch) {
+			outPtrs[ch] = outBufferList->mBuffers[ch].mData
 				? static_cast<float*>(outBufferList->mBuffers[ch].mData)
 				: nullptr;
-			if (!outCh) continue;
-			const float* inCh =
+			inPtrs[ch] =
 				(inBufferList && ch < inBufferList->mNumberBuffers &&
 				 inBufferList->mBuffers[ch].mData)
 					? static_cast<const float*>(inBufferList->mBuffers[ch].mData)
 					: nullptr;
-			for (UInt32 i = 0; i < inNumFrames; ++i)
-				outCh[i] = kIsSynth ? mono[i] : (inCh ? inCh[i] * gain : 0.0f);
 		}
+		AeProcessAudio(mDsp, inPtrs,
+					   inBufferList ? inBufferList->mNumberBuffers : 0,
+					   outPtrs, numOut, inNumFrames);
 		return noErr;
 	}
 #endif
 
 private:
 	float mValues[kNumParams > 0 ? kNumParams : 1];
-	TemplateSynth mSynth;
+	AeDspState mDsp;
 };
 
 // Editor parameter bridge for the AU Cocoa view (AeAUView below):
@@ -5545,30 +5590,80 @@ int main(int argc, char** argv) {
 	if (channels == 0) channels = 2;
 	if (channels > 16) channels = 16;
 
-	const float gain = kNumParams > 0 ? static_cast<float>(kParamDefaults[0]) : 1.0f;
+	// Scaffold DSP state (same AeProcessAudio as the other formats).
+	AeDspState dsp;
+	dsp.sampleRate = static_cast<double>(sampleRate);
+	dsp.analyzer.Init(2048, static_cast<double>(sampleRate));
+	dsp.meter.Reset();
+	for (uint32_t i = 0; i < kNumParams; ++i)
+		dsp.params[i] = static_cast<float>(kParamDefaults[i]);
 
 	AeWavData out;
 	out.sampleRate = sampleRate;
 	out.channels = channels;
 
 	if (kIsSynth) {
-		// Demo melody (C4 E4 G4 C5, 0.4 s per note) through the template synth.
+		// Demo melody (C4 E4 G4 C5, 0.4 s per note) through the scaffold synth.
 		const uint32_t noteLen = sampleRate * 2 / 5;
 		const int notes[4] = {60, 64, 67, 72};
 		out.samples.assign(static_cast<size_t>(noteLen) * 4 * channels, 0.0f);
-		TemplateSynth synth;
 		for (uint32_t n = 0; n < 4; ++n) {
-			synth.NoteOn(notes[n], 0.9f);
-			for (uint32_t i = 0; i < noteLen; ++i) {
-				const float v = synth.Next(static_cast<double>(sampleRate)) * gain;
-				const size_t base = (static_cast<size_t>(n) * noteLen + i) * channels;
-				for (uint32_t c = 0; c < channels; ++c) out.samples[base + c] = v;
+			dsp.synth.NoteOn(notes[n], 0.9f);
+			// Process one note in blocks via AeProcessAudio.
+			std::vector<float> inBlock(noteLen * channels, 0.0f);
+			std::vector<float> outBlock(noteLen * channels, 0.0f);
+			const float* inPtrs[16] = {};
+			float* outPtrs[16] = {};
+			for (uint32_t c = 0; c < channels; ++c) {
+				inPtrs[c] = inBlock.data() + c * noteLen;
+				outPtrs[c] = outBlock.data() + c * noteLen;
 			}
-			synth.NoteOff(notes[n]);
+			AeProcessAudio(dsp, inPtrs, 0, outPtrs, channels, noteLen);
+			for (uint32_t i = 0; i < noteLen; ++i) {
+				const size_t base = (static_cast<size_t>(n) * noteLen + i) * channels;
+				for (uint32_t c = 0; c < channels; ++c)
+					out.samples[base + c] = outBlock[c * noteLen + i];
+			}
+			dsp.synth.NoteOff(notes[n]);
 		}
 	} else if (haveInput) {
 		out.samples = in.samples;
-		for (float& s : out.samples) s *= gain;
+		// Process in blocks via AeProcessAudio.
+		const uint32_t frames = static_cast<uint32_t>(in.samples.size() / channels);
+		const uint32_t blockSize = 4096;
+		for (uint32_t start = 0; start < frames; start += blockSize) {
+			const uint32_t len = (start + blockSize <= frames)
+									 ? blockSize
+									 : (frames - start);
+			const float* inPtrs[16] = {};
+			float* outPtrs[16] = {};
+			for (uint32_t c = 0; c < channels; ++c) {
+				inPtrs[c] = in.samples.data() + static_cast<size_t>(start) * channels + c;
+				outPtrs[c] = out.samples.data() + static_cast<size_t>(start) * channels + c;
+			}
+			// AeProcessAudio expects non-interleaved; deinterleave block.
+			std::vector<float> inDeint(len * channels);
+			std::vector<float> outDeint(len * channels);
+			for (uint32_t i = 0; i < len; ++i) {
+				for (uint32_t c = 0; c < channels; ++c) {
+					inDeint[c * len + i] =
+						in.samples[static_cast<size_t>(start + i) * channels + c];
+				}
+			}
+			const float* deintIn[16] = {};
+			float* deintOut[16] = {};
+			for (uint32_t c = 0; c < channels; ++c) {
+				deintIn[c] = inDeint.data() + c * len;
+				deintOut[c] = outDeint.data() + c * len;
+			}
+			AeProcessAudio(dsp, deintIn, channels, deintOut, channels, len);
+			for (uint32_t i = 0; i < len; ++i) {
+				for (uint32_t c = 0; c < channels; ++c) {
+					out.samples[static_cast<size_t>(start + i) * channels + c] =
+						outDeint[c * len + i];
+				}
+			}
+		}
 	} else {
 		// Demo signal: 1 s of 440 Hz sine at -6 dB.
 		out.samples.assign(static_cast<size_t>(sampleRate) * channels, 0.0f);
@@ -5579,7 +5674,35 @@ int main(int argc, char** argv) {
 			for (uint32_t c = 0; c < channels; ++c)
 				out.samples[static_cast<size_t>(i) * channels + c] = v;
 		}
-		for (float& s : out.samples) s *= gain;
+		// Process via AeProcessAudio.
+		const uint32_t frames = sampleRate;
+		const uint32_t blockSize = 4096;
+		for (uint32_t start = 0; start < frames; start += blockSize) {
+			const uint32_t len = (start + blockSize <= frames)
+									 ? blockSize
+									 : (frames - start);
+			std::vector<float> inDeint(len * channels);
+			std::vector<float> outDeint(len * channels);
+			for (uint32_t i = 0; i < len; ++i) {
+				for (uint32_t c = 0; c < channels; ++c) {
+					inDeint[c * len + i] =
+						out.samples[static_cast<size_t>(start + i) * channels + c];
+				}
+			}
+			const float* deintIn[16] = {};
+			float* deintOut[16] = {};
+			for (uint32_t c = 0; c < channels; ++c) {
+				deintIn[c] = inDeint.data() + c * len;
+				deintOut[c] = outDeint.data() + c * len;
+			}
+			AeProcessAudio(dsp, deintIn, channels, deintOut, channels, len);
+			for (uint32_t i = 0; i < len; ++i) {
+				for (uint32_t c = 0; c < channels; ++c) {
+					out.samples[static_cast<size_t>(start + i) * channels + c] =
+						outDeint[c * len + i];
+				}
+			}
+		}
 	}
 
 	if (!AeWriteWav(outPath, out)) {
