@@ -2699,8 +2699,10 @@ inline void AeEditorReplayCg(CGContextRef ctx, const AeEditorCanvas& canvas,
 				// the baseline at the text position (Y flipped here).
 				float tx = cmd.x0;
 				if (cmd.kind == AeCmdKind::TextCentered) {
-					const CGRect bounds = CTLineGetBounds(line);
-					tx = cmd.x0 - static_cast<float>(bounds.size.width) * 0.5f;
+					CGFloat ascent = 0, descent = 0, leading = 0;
+					const CGFloat tw = CTLineGetTypographicBounds(
+						line, &ascent, &descent, &leading);
+					tx = cmd.x0 - static_cast<float>(tw) * 0.5f;
 				}
 				CGContextSetTextPosition(ctx, tx, H - cmd.y0);
 				CTLineDraw(line, ctx);
@@ -4996,12 +4998,8 @@ public:
 	OSStatus Initialize() override {
 		OSStatus err = AUEffectBase::Initialize();
 		if (err == noErr) {
-			Float64 sr = 44100.0;
-			if (GetCurrentSampleRate(sr) == noErr) {
-				mDsp.sampleRate = sr;
-				mDsp.analyzer.Init(2048, sr);
-				mDsp.meter.Reset();
-			}
+			mDsp.analyzer.Init(2048, mDsp.sampleRate);
+			mDsp.meter.Reset();
 		}
 		return err;
 	}
@@ -5069,6 +5067,8 @@ public:
 									UInt32 inNumFrames) AE_AU_RTSAFE override {
 			for (uint32_t i = 0; i < kNumParams; ++i)
 				mDsp.params[i] = mValues[i];
+			mDsp.sampleRate =
+				GetOutputElement()->GetStreamFormat().mSampleRate;
 			const UInt32 numOut = outBuffer.mNumberBuffers;
 			const float* inPtrs[64] = {};
 			float* outPtrs[64] = {};
@@ -5092,6 +5092,8 @@ public:
 										   UInt32 inStartIoCycle) override {
 			for (uint32_t i = 0; i < kNumParams; ++i)
 				mDsp.params[i] = mValues[i];
+			mDsp.sampleRate =
+				GetStreamFormat(kAudioUnitScope_Output, 0).mSampleRate;
 			const UInt32 numOut = outBufferList ? outBufferList->mNumberBuffers : 0;
 			const float* inPtrs[64] = {};
 			float* outPtrs[64] = {};
@@ -5139,12 +5141,8 @@ public:
 	OSStatus Initialize() override {
 		OSStatus err = AE_AU_SYNTH_BASE::Initialize();
 		if (err == noErr) {
-			Float64 sr = 44100.0;
-			if (GetCurrentSampleRate(sr) == noErr) {
-				mDsp.sampleRate = sr;
-				mDsp.analyzer.Init(2048, sr);
-				mDsp.meter.Reset();
-			}
+			mDsp.analyzer.Init(2048, mDsp.sampleRate);
+			mDsp.meter.Reset();
 		}
 		return err;
 	}
