@@ -976,6 +976,83 @@ void TestScaffoldIdentityPatch() {
 	File::RemoveAll(dir);
 }
 
+void TestEditorScaffoldFixes() {
+	// Regression checks for the editor scaffold fixes (DPI scaling,
+	// text rendering, hit-testing): the generated PluginEntry.cpp must
+	// contain the corrected code paths.
+	Path dir = File::TempDirectory().Value().Child("ae_export_scaffold_fix");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "scaffold-fix export ok");
+	if (r) {
+		const Path entry = dir.Child("source").Child("PluginEntry.cpp");
+		Check(File::Exists(entry), "PluginEntry.cpp exists (scaffold fix)");
+		if (File::Exists(entry)) {
+			auto text = File::ReadAllText(entry);
+			Check(text.HasValue(), "PluginEntry.cpp readable (scaffold fix)");
+			if (text) {
+				const std::string& s = text.Value().Std();
+				// Wheel coordinates are screen-space: must convert.
+				Check(s.find("ScreenToClient") != std::string::npos,
+					  "wheel handler converts screen to client coords");
+				// GDI text: wide-char API + baseline offset.
+				Check(s.find("TextOutW") != std::string::npos,
+					  "GDI replay uses TextOutW (UTF-8 safe)");
+				Check(s.find("TextOutA") == std::string::npos,
+					  "GDI replay no longer uses TextOutA");
+				Check(s.find("tmAscent") != std::string::npos,
+					  "GDI replay offsets text by font ascent (baseline)");
+				// Measured centered text, no char-count estimates.
+				Check(s.find("DrawTextCentered") != std::string::npos,
+					  "template has DrawTextCentered command");
+				Check(s.find("7.2f") == std::string::npos &&
+						  s.find("6.6f") == std::string::npos,
+					  "no char-count width estimates remain");
+				// Skia: premultiplied, linear sampling, no static cache.
+				Check(s.find("kPremul_SkAlphaType") != std::string::npos,
+					  "Skia cache is premultiplied");
+				Check(s.find("kUnpremul_SkAlphaType") == std::string::npos,
+					  "no unpremultiplied Skia cache");
+				Check(s.find("SkFilterMode::kLinear") != std::string::npos,
+					  "Skia image sampling is linear");
+				Check(s.find("static SkBitmap cache") == std::string::npos,
+					  "no static shared Skia cache");
+				// Letterbox scaling for sliced-image UIs.
+				Check(s.find("letterbox") != std::string::npos,
+					  "image path letterbox-scales to client rect");
+				// AeAssetPathImpl must be static: every wrapper TU
+				// includes the scaffold, so external linkage collides
+				// at link time (LNK2005).
+				Check(s.find("static const char* AeAssetPathImpl") !=
+						  std::string::npos,
+					  "AeAssetPathImpl has internal linkage");
+				// AGENTS.md documents the text contract.
+				const Path agents = dir.Child("AGENTS.md");
+				if (File::Exists(agents)) {
+					auto at = File::ReadAllText(agents);
+					if (at) {
+						Check(at.Value().Std().find("BASELINE") !=
+								  std::string::npos,
+							  "AGENTS.md documents baseline text contract");
+					}
+				}
+			}
+		}
+		// CLAP set_scale must resize the editor.
+		const Path clap = dir.Child("source").Child("PluginEntry_CLAP.cpp");
+		if (File::Exists(clap)) {
+			auto text = File::ReadAllText(clap);
+			if (text) {
+				Check(text.Value().Std().find("AeEditorResize") !=
+						  std::string::npos,
+					  "CLAP set_scale resizes editor");
+			}
+		}
+	}
+	File::RemoveAll(dir);
+}
+
 int main() {
 	TestExportWritesBundle();
 	TestExportParamRanges();
@@ -988,6 +1065,7 @@ int main() {
 	TestSkiaTemplate();
 	TestSplitPluginEntry();
 	TestScaffoldIdentityPatch();
+	TestEditorScaffoldFixes();
 
 	if (g_failures != 0) {
 		std::printf("%d test(s) failed\n", g_failures);

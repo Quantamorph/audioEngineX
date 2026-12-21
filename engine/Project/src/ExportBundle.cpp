@@ -728,11 +728,24 @@ String AiInstructionsMd(const ExportRequest& req,
 	s += "`PaintAeEditor()` is the one function to replace for a custom\n";
 	s += "interface. It records drawing commands into `AeEditorCanvas`\n";
 	s += "(`FillRect`, `FillCircle`, `DrawLine`, `FillPath`, `StrokePath`,\n";
-	s += "`DrawText`) - the same display-list shape as the SDK's\n";
-	s += "`ae::gfx::Canvas` (including `Path` polygons/polylines for EQ\n";
-	s += "curves and analyzer traces). The scaffold draws a dark panel,\n";
-	s += "the plugin title, and one draggable knob per parameter; knob\n";
-	s += "hit-rects are recorded in `AeKnobHit` for mouse handling.\n\n";
+	s += "`DrawText`, `DrawTextCentered`, `DrawImage`) - the same\n";
+	s += "display-list shape as the SDK's `ae::gfx::Canvas` (including\n";
+	s += "`Path` polygons/polylines for EQ curves and analyzer traces).\n";
+	s += "The scaffold draws a dark panel, the plugin title, and one\n";
+	s += "draggable knob per parameter; knob hit-rects are recorded in\n";
+	s += "`AeKnobHit` for mouse handling.\n";
+	s += "- **Text contract**: `DrawText(x, y, ...)` - `y` is the text\n";
+	s += "  BASELINE (Skia semantics); `DrawTextCentered(cx, y, ...)` -\n";
+	s += "  `cx` is the horizontal center. Every backend (Skia, GDI,\n";
+	s += "  CoreGraphics, Cairo) honors this contract and measures the\n";
+	s += "  real string width for centered text - never estimate width\n";
+	s += "  from character count.\n";
+	s += "- **Scaling**: the design frame (`kDesignW` x `kDesignH`) is\n";
+	s += "  letterbox-scaled to the host client rect (uniform scale +\n";
+	s += "  centering) for sliced-image UIs, so the editor fills the\n";
+	s += "  window at any DPI scaling. Hit-rects live in the same\n";
+	s += "  client coordinate space as mouse input - do not add a\n";
+	s += "  second transform.\n\n";
 	s += "- **Spectrum analyzer + meters (included)**: the bottom strip\n";
 	s += "  shows a live spectrum (48 log bands, 20 Hz..20 kHz) and the\n";
 	s += "  right strip shows L/R peak+RMS meters. Audio thread feeds a\n";
@@ -1502,7 +1515,15 @@ struct AeColor {
 	uint8_t a = 255;
 };
 
-enum class AeCmdKind : uint8_t { Rect, Circle, Line, Path, Text, Image };
+enum class AeCmdKind : uint8_t {
+	Rect,
+	Circle,
+	Line,
+	Path,
+	Text,
+	TextCentered,
+	Image
+};
 
 struct AeDrawCmd {
 	AeCmdKind kind = AeCmdKind::Rect;
@@ -1582,12 +1603,27 @@ struct AeEditorCanvas {
 		cmd.filled = false;
 		cmds.push_back(std::move(cmd));
 	}
+	// Text contract (all backends): x,y is the text BASELINE origin
+	// (Skia drawString semantics). DrawTextCentered takes the horizontal
+	// CENTER (cx) instead of the left edge; each backend measures the
+	// real string width to position it.
 	void DrawText(float x, float y, const std::string& text, float fontSize,
 				  AeColor c) {
 		AeDrawCmd cmd;
 		cmd.kind = AeCmdKind::Text;
 		cmd.color = c;
 		cmd.x0 = x;
+		cmd.y0 = y;
+		cmd.text = text;
+		cmd.fontSize = fontSize;
+		cmds.push_back(std::move(cmd));
+	}
+	void DrawTextCentered(float cx, float y, const std::string& text,
+						  float fontSize, AeColor c) {
+		AeDrawCmd cmd;
+		cmd.kind = AeCmdKind::TextCentered;
+		cmd.color = c;
+		cmd.x0 = cx;
 		cmd.y0 = y;
 		cmd.text = text;
 		cmd.fontSize = fontSize;
@@ -1622,15 +1658,14 @@ struct AeEditorCanvas {
 inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 							   SkBitmap& out) {
 	if (w <= 0 || h <= 0) return false;
-	static SkBitmap cache;
-	static int cacheW = 0, cacheH = 0;
-	if (cacheW != w || cacheH != h || cache.empty()) {
-		if (!cache.tryAllocPixels(SkImageInfo::Make(w, h, kRGBA_8888_SkColorType,
-												   kUnpremul_SkAlphaType))) {
-			return false;
-		}
-		cacheW = w;
-		cacheH = h;
+	// Fresh premultiplied bitmap per call: a shared static cache aliases
+	// across passes/instances, and unpremultiplied pixels double-darken
+	// anti-aliased edges when composited with AlphaBlend/premultiplied
+	// consumers (e.g. the macOS CGImage path below).
+	SkBitmap cache;
+	if (!cache.tryAllocPixels(SkImageInfo::Make(w, h, kRGBA_8888_SkColorType,
+											   kPremul_SkAlphaType))) {
+		return false;
 	}
 	SkCanvas skCanvas(cache);
 	skCanvas.clear(SkColorSetARGB(0, 0, 0, 0));
@@ -1675,7 +1710,19 @@ inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 			SkFont font;
 			font.setEdging(SkFont::Edging::kAntiAlias);
 			font.setSize(cmd.fontSize);
+			font.setSubpixel(true);
 			skCanvas.drawString(cmd.text.c_str(), cmd.x0, cmd.y0, font, paint);
+			break;
+		}
+		case AeCmdKind::TextCentered: {
+			SkFont font;
+			font.setEdging(SkFont::Edging::kAntiAlias);
+			font.setSize(cmd.fontSize);
+			font.setSubpixel(true);
+			const float tw = font.measureText(cmd.text.c_str(),
+											  cmd.text.size());
+			skCanvas.drawString(cmd.text.c_str(), cmd.x0 - tw * 0.5f, cmd.y0,
+								font, paint);
 			break;
 		}
 		case AeCmdKind::Image: {
@@ -1722,7 +1769,9 @@ inline bool AeEditorReplaySkia(const AeEditorCanvas& canvas, int w, int h,
 					SkRect::MakeXYWH(0, 0, static_cast<float>(it->second->width()),
 									 static_cast<float>(it->second->height())),
 					SkRect::MakeXYWH(cmd.x0, cmd.y0, cmd.x1, cmd.y1),
-					SkSamplingOptions(), nullptr, SkCanvas::kStrict_SrcRectConstraint);
+					SkSamplingOptions(SkFilterMode::kLinear,
+									  SkMipmapMode::kLinear),
+					nullptr, SkCanvas::kStrict_SrcRectConstraint);
 				skCanvas.restore();
 			}
 			break;
@@ -1818,9 +1867,31 @@ inline void PaintAeEditor(AeEditorCanvas& c, int w, int h, const char* title,
 
 	// Sliced-image layout (manifest import): draw design images at their
 	// positions; knobs rotate around their pivots and stay draggable.
+	// The design frame is letterbox-scaled to the client rect (uniform
+	// scale + centering) so the UI fills the host window at any DPI
+	// scaling. Hits are recorded in the same scaled (client) space as
+	// mouse input, so no inverse transform is needed anywhere.
 	if (kNumUiImages > 0) {
+		const float dw =
+			kDesignW > 0 ? static_cast<float>(kDesignW) : 640.0f;
+		const float dh =
+			kDesignH > 0 ? static_cast<float>(kDesignH) : 360.0f;
+		const float sx = (dw > 0.0f && dh > 0.0f)
+							 ? std::min(static_cast<float>(w) / dw,
+										static_cast<float>(h) / dh)
+							 : 1.0f;
+		const float ox = (static_cast<float>(w) - dw * sx) * 0.5f;
+		const float oy = (static_cast<float>(h) - dh * sx) * 0.5f;
+		c.FillRect(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h),
+				   AeColor{26, 26, 30, 255});
 		for (uint32_t i = 0; i < kNumUiImages; ++i) {
 			const AeUiImageDef& im = kUiImages[i];
+			const float ix = ox + im.x * sx;
+			const float iy = oy + im.y * sx;
+			const float iw = im.w * sx;
+			const float ih = im.h * sx;
+			const float ipx = ox + (im.x + im.pivotX) * sx;
+			const float ipy = oy + (im.y + im.pivotY) * sx;
 			float angle = 0.0f;
 			if (im.kind == 1 && im.param >= 0 &&
 				static_cast<uint32_t>(im.param) < p.count) {
@@ -1829,12 +1900,11 @@ inline void PaintAeEditor(AeEditorCanvas& c, int w, int h, const char* title,
 				angle = static_cast<float>(-135.0 + norm * 270.0);
 				if (hits)
 					hits->push_back(AeKnobHit{
-						im.x + im.pivotX, im.y + im.pivotY,
-						(im.w < im.h ? im.w : im.h) * 0.5f,
+						ipx, ipy, (iw < ih ? iw : ih) * 0.5f,
 						static_cast<uint32_t>(im.param)});
 			}
-			c.DrawImage(AeResolveAsset(p, im.path), im.x, im.y, im.w, im.h,
-						angle, im.x + im.pivotX, im.y + im.pivotY);
+			c.DrawImage(AeResolveAsset(p, im.path), ix, iy, iw, ih, angle,
+						ipx, ipy);
 		}
 		if (p.overlay) p.overlay(p.ctx, c, w, h);
 		return;
@@ -1969,14 +2039,13 @@ inline void PaintAeEditor(AeEditorCanvas& c, int w, int h, const char* title,
 
 		const char* nm = p.name(p.ctx, i);
 		const std::string labelText = nm ? nm : "";
-		const float labelW = static_cast<float>(labelText.size()) * 7.2f;
-		c.DrawText(cx - labelW * 0.5f, cy + r + 18.0f, labelText, 12.0f,
-				   label);
+		// Centered text is measured by each backend (DrawTextCentered),
+		// never estimated from character count.
+		c.DrawTextCentered(cx, cy + r + 18.0f, labelText, 12.0f, label);
 		if (p.value) {
 			char buf[64];
 			std::snprintf(buf, sizeof(buf), "%.2f", p.value(p.ctx, i));
-			const float valueW = static_cast<float>(std::strlen(buf)) * 6.6f;
-			c.DrawText(cx - valueW * 0.5f, cy + r + 34.0f, buf, 11.0f, value);
+			c.DrawTextCentered(cx, cy + r + 34.0f, buf, 11.0f, value);
 		}
 	}
 }
@@ -2171,7 +2240,8 @@ inline void AeEditorReplayGdi(HDC dc, const AeEditorCanvas& canvas, int w = 0,
 			}
 			break;
 		}
-		case AeCmdKind::Text: {
+		case AeCmdKind::Text:
+		case AeCmdKind::TextCentered: {
 			if (cmd.text.empty()) break;
 			const int oldMode = SetBkMode(dc, TRANSPARENT);
 			const COLORREF oldColor = SetTextColor(dc, AeToColorRef(cmd.color));
@@ -2181,8 +2251,29 @@ inline void AeEditorReplayGdi(HDC dc, const AeEditorCanvas& canvas, int w = 0,
 				CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
 				DEFAULT_PITCH | FF_DONTCARE, "Segoe UI");
 			HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
-			TextOutA(dc, static_cast<int>(cmd.x0), static_cast<int>(cmd.y0),
-					 cmd.text.c_str(), static_cast<int>(cmd.text.size()));
+			// Display-list Y is a baseline (Skia semantics); TextOut
+			// expects the rect top, so offset by the font ascent.
+			// Text is UTF-8: convert to wide chars (the ANSI variant
+			// would render non-ASCII as mojibake).
+			TEXTMETRICW tm{};
+			if (font) GetTextMetricsW(dc, &tm);
+			const int ty = static_cast<int>(cmd.y0) - tm.tmAscent;
+			const int wn = MultiByteToWideChar(
+				CP_UTF8, 0, cmd.text.c_str(), -1, nullptr, 0);
+			if (wn > 1) {
+				std::wstring wide(static_cast<size_t>(wn - 1), L'\0');
+				MultiByteToWideChar(CP_UTF8, 0, cmd.text.c_str(), -1,
+									wide.data(), wn);
+				int tx = static_cast<int>(cmd.x0);
+				if (cmd.kind == AeCmdKind::TextCentered) {
+					SIZE ext{};
+					GetTextExtentPoint32W(dc, wide.c_str(),
+										  static_cast<int>(wide.size()), &ext);
+					tx = static_cast<int>(cmd.x0) - ext.cx / 2;
+				}
+				TextOutW(dc, tx, ty, wide.c_str(),
+						 static_cast<int>(wide.size()));
+			}
 			if (font) {
 				SelectObject(dc, oldFont);
 				DeleteObject(font);
@@ -2299,8 +2390,14 @@ inline LRESULT CALLBACK AeEditorWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		}
 		return 0;
 	case WM_MOUSEWHEEL: {
-		const float x = static_cast<float>(LOWORD(lParam));
-		const float y = static_cast<float>(HIWORD(lParam));
+		// Wheel lParam is in SCREEN coordinates (unlike mouse-move /
+		// button messages, which are client coordinates). Convert
+		// before hit-testing or wheel edits hit the wrong control.
+		POINT pt{static_cast<int>(LOWORD(lParam)),
+				 static_cast<int>(HIWORD(lParam))};
+		ScreenToClient(hwnd, &pt);
+		const float x = static_cast<float>(pt.x);
+		const float y = static_cast<float>(pt.y);
 		if (AeEditorMouseWheel(
 				*st, x, y,
 				static_cast<double>(GET_WHEEL_DELTA_WPARAM(wParam)) / 120.0 *
@@ -2569,7 +2666,8 @@ inline void AeEditorReplayCg(CGContextRef ctx, const AeEditorCanvas& canvas,
 			CGPathRelease(path);
 			break;
 		}
-		case AeCmdKind::Text: {
+		case AeCmdKind::Text:
+		case AeCmdKind::TextCentered: {
 			if (cmd.text.empty()) break;
 			CTFontRef font =
 				CTFontCreateWithName(CFSTR("Helvetica"), cmd.fontSize, nullptr);
@@ -2589,8 +2687,14 @@ inline void AeEditorReplayCg(CGContextRef ctx, const AeEditorCanvas& canvas,
 			CTLineRef line =
 				astr ? CTLineCreateWithAttributedString(astr) : nullptr;
 			if (line) {
-				CGContextSetTextPosition(ctx, cmd.x0,
-										 H - cmd.y0 - cmd.fontSize);
+				// Display-list Y is a baseline; CTLineDraw draws with
+				// the baseline at the text position (Y flipped here).
+				float tx = cmd.x0;
+				if (cmd.kind == AeCmdKind::TextCentered) {
+					const CGRect bounds = CTLineGetBounds(line);
+					tx = cmd.x0 - static_cast<float>(bounds.size.width) * 0.5f;
+				}
+				CGContextSetTextPosition(ctx, tx, H - cmd.y0);
 				CTLineDraw(line, ctx);
 				CFRelease(line);
 			}
@@ -2875,13 +2979,23 @@ inline void AeEditorReplayCairo(cairo_t* cr, const AeEditorCanvas& canvas) {
 			break;
 		}
 		case AeCmdKind::Text:
+		case AeCmdKind::TextCentered: {
 			if (cmd.text.empty()) break;
 			cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL,
 								   CAIRO_FONT_WEIGHT_NORMAL);
 			cairo_set_font_size(cr, cmd.fontSize);
-			cairo_move_to(cr, cmd.x0, cmd.y0 + cmd.fontSize);
+			// Display-list Y is a baseline; cairo_show_text draws with
+			// the baseline at the current point.
+			float tx = cmd.x0;
+			if (cmd.kind == AeCmdKind::TextCentered) {
+				cairo_text_extents_t ext{};
+				cairo_text_extents(cr, cmd.text.c_str(), &ext);
+				tx = cmd.x0 - static_cast<float>(ext.width) * 0.5f;
+			}
+			cairo_move_to(cr, tx, cmd.y0);
 			cairo_show_text(cr, cmd.text.c_str());
 			break;
+		}
 		case AeCmdKind::Image: {
 			if (cmd.imagePath.empty()) break;
 			cairo_surface_t* surf = AeCairoLoadImage(cmd.imagePath);
@@ -3341,7 +3455,9 @@ inline void AeFeedAnalysis(AeSpectrumAnalyzer& analyzer, AeLevelMeter& meter,
 // falling back to the path as-is (CWD-relative). The returned buffer is
 // reused on the next call - copy it immediately (AeResolveAsset does).
 // Shared by the CLAP and VST3 editors - keep it outside both sections.
-const char* AeAssetPathImpl(void*, const char* rel) {
+// static: every wrapper TU includes this scaffold, so external linkage
+// would collide at link time (LNK2005).
+static const char* AeAssetPathImpl(void*, const char* rel) {
 	static std::string resolved;
 	if (!rel) return nullptr;
 	char modulePath[MAX_PATH] = {};
@@ -3384,7 +3500,8 @@ const char* AeAssetPathImpl(void*, const char* rel) {
 // POSIX (macOS/Linux): same walk-up resolution via dladdr() on this
 // function, which yields the loaded module's path (.dylib/.so, or the
 // standalone executable for the screenshot mode).
-const char* AeAssetPathImpl(void*, const char* rel) {
+// static: see the Windows definition above (wrapper TUs share the scaffold).
+static const char* AeAssetPathImpl(void*, const char* rel) {
 	static std::string resolved;
 	if (!rel) return nullptr;
 	Dl_info info{};
@@ -3826,6 +3943,13 @@ bool GuiSetScale(const clap_plugin_t* plugin, double scale) {
 	Instance* inst = GetInstance(plugin);
 	if (!inst->editor) return false;
 	inst->editor->scale = scale;
+	// Resize to design x scale: hosts normally follow with set_size,
+	// but don't rely on it (some hosts never call set_size).
+	const int dw = kDesignW > 0 ? kDesignW : 640;
+	const int dh = kDesignH > 0 ? kDesignH : 360;
+	AeEditorResize(*inst->editor,
+				   static_cast<int>(dw * scale + 0.5),
+				   static_cast<int>(dh * scale + 0.5));
 	return true;
 }
 
