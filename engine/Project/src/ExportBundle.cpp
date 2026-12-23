@@ -4886,23 +4886,30 @@ private:
 				ep->ReleaseParameter(kParamNames[i]);
 		}
 	}
-	static void AeAaxEdLevels(void* ctx, float* out, uint32_t count) {
+	static void AeAaxEdLevels(void* ctx, float* peakL, float* peakR,
+							  float* rmsL, float* rmsR) {
 		(void)ctx;
-		if (!out) return;
-		for (uint32_t i = 0; i < count; ++i) out[i] = -60.0f;
 		if (sAeAaxActiveDsp) {
-			const uint32_t n = count < 64 ? count : 64;
-			for (uint32_t i = 0; i < n; ++i) out[i] = sAeAaxActiveDsp->meter.levels[i];
+			sAeAaxActiveDsp->meter.Process();
+			*peakL = sAeAaxActiveDsp->meter.peakL;
+			*peakR = sAeAaxActiveDsp->meter.peakR;
+			*rmsL = sAeAaxActiveDsp->meter.rmsL;
+			*rmsR = sAeAaxActiveDsp->meter.rmsR;
+		} else {
+			*peakL = *peakR = *rmsL = *rmsR = 0.0f;
 		}
 	}
-	static void AeAaxEdSpectrum(void* ctx, float* out, uint32_t count) {
+	static int AeAaxEdSpectrum(void* ctx, float* outDb, int maxBands) {
 		(void)ctx;
-		if (!out) return;
-		for (uint32_t i = 0; i < count; ++i) out[i] = 0.0f;
+		const int bands = maxBands < 48 ? maxBands : 48;
 		if (sAeAaxActiveDsp) {
-			const uint32_t n = count < 64 ? count : 64;
-			for (uint32_t i = 0; i < n; ++i) out[i] = sAeAaxActiveDsp->analyzer.bands[i];
+			sAeAaxActiveDsp->analyzer.Process();
+			for (int i = 0; i < bands; ++i)
+				outDb[i] = sAeAaxActiveDsp->analyzer.BandLevelDb(i, bands);
+		} else {
+			for (int i = 0; i < bands; ++i) outDb[i] = -90.0f;
 		}
+		return bands;
 	}
 
 	AeEditorState* state_ = nullptr;
@@ -5044,11 +5051,11 @@ public:
 #endif
 		for (uint32_t i = 0; i < kNumParams; ++i)
 			mValues[i] = static_cast<float>(kParamDefaults[i]);
-		sAeAuDspStates[static_cast<AudioUnit>(this)] = &mDsp;
+		sAeAuDspStates[reinterpret_cast<AudioUnit>(this)] = &mDsp;
 	}
 
 	~AeAU() override {
-		sAeAuDspStates.erase(static_cast<AudioUnit>(this));
+		sAeAuDspStates.erase(reinterpret_cast<AudioUnit>(this));
 	}
 
 	OSStatus Initialize() override {
@@ -5192,11 +5199,11 @@ public:
 #endif
 		for (uint32_t i = 0; i < kNumParams; ++i)
 			mValues[i] = static_cast<float>(kParamDefaults[i]);
-		sAeAuDspStates[static_cast<AudioUnit>(this)] = &mDsp;
+		sAeAuDspStates[reinterpret_cast<AudioUnit>(this)] = &mDsp;
 	}
 
 	~AeAUSynth() override {
-		sAeAuDspStates.erase(static_cast<AudioUnit>(this));
+		sAeAuDspStates.erase(reinterpret_cast<AudioUnit>(this));
 	}
 
 	OSStatus Initialize() override {
@@ -5404,30 +5411,37 @@ inline void AeAuEdSetValue(void* ctx, uint32_t i, double real) {
 							  static_cast<Float32>(real), 0);
 }
 
-inline void AeAuEdLevels(void* ctx, float* out, uint32_t count) {
-	if (!out) return;
-	for (uint32_t i = 0; i < count; ++i) out[i] = -60.0f;
+inline void AeAuEdLevels(void* ctx, float* peakL, float* peakR,
+						 float* rmsL, float* rmsR) {
 	auto* c = static_cast<AeAuViewCtx*>(ctx);
 	if (c && c->au) {
 		auto it = sAeAuDspStates.find(c->au);
 		if (it != sAeAuDspStates.end() && it->second) {
-			const uint32_t n = count < 64 ? count : 64;
-			for (uint32_t i = 0; i < n; ++i) out[i] = it->second->meter.levels[i];
+			it->second->meter.Process();
+			*peakL = it->second->meter.peakL;
+			*peakR = it->second->meter.peakR;
+			*rmsL = it->second->meter.rmsL;
+			*rmsR = it->second->meter.rmsR;
+			return;
 		}
 	}
+	*peakL = *peakR = *rmsL = *rmsR = 0.0f;
 }
 
-inline void AeAuEdSpectrum(void* ctx, float* out, uint32_t count) {
-	if (!out) return;
-	for (uint32_t i = 0; i < count; ++i) out[i] = 0.0f;
+inline int AeAuEdSpectrum(void* ctx, float* outDb, int maxBands) {
+	const int bands = maxBands < 48 ? maxBands : 48;
 	auto* c = static_cast<AeAuViewCtx*>(ctx);
 	if (c && c->au) {
 		auto it = sAeAuDspStates.find(c->au);
 		if (it != sAeAuDspStates.end() && it->second) {
-			const uint32_t n = count < 64 ? count : 64;
-			for (uint32_t i = 0; i < n; ++i) out[i] = it->second->analyzer.bands[i];
+			it->second->analyzer.Process();
+			for (int i = 0; i < bands; ++i)
+				outDb[i] = it->second->analyzer.BandLevelDb(i, bands);
+			return bands;
 		}
 	}
+	for (int i = 0; i < bands; ++i) outDb[i] = -90.0f;
+	return bands;
 }
 
 } // namespace
