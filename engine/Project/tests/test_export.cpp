@@ -1196,6 +1196,70 @@ void TestWrapperBackup() {
 	File::RemoveAll(dir);
 }
 
+void TestStandaloneInteractive() {
+	// Standalone wrapper must include miniaudio, CLI flags, and the
+	// interactive app structure.
+	Path dir = File::TempDirectory().Value().Child("ae_export_standalone_interactive");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "standalone-interactive export ok");
+	if (r) {
+		const Path standalone =
+			dir.Child("source").Child("PluginEntry_Standalone.cpp");
+		Check(File::Exists(standalone), "standalone wrapper exists");
+		if (File::Exists(standalone)) {
+			auto text = File::ReadAllText(standalone);
+			if (text) {
+				const std::string s = text.Value().Std();
+				Check(s.find("miniaudio.h") != std::string::npos,
+					  "standalone includes miniaudio.h");
+				Check(s.find("MINIAUDIO_IMPLEMENTATION") != std::string::npos,
+					  "standalone defines MINIAUDIO_IMPLEMENTATION");
+				Check(s.find("--offline") != std::string::npos,
+					  "standalone has --offline flag");
+				Check(s.find("--screenshot") != std::string::npos,
+					  "standalone has --screenshot flag");
+				Check(s.find("AE_EDITOR_SCREENSHOT") != std::string::npos,
+					  "standalone has AE_EDITOR_SCREENSHOT env");
+				Check(s.find("AeRunInteractive") != std::string::npos,
+					  "standalone has interactive runner");
+				Check(s.find("AeAudioEngine") != std::string::npos,
+					  "standalone has audio engine");
+				Check(s.find("AeStandaloneConfig") != std::string::npos,
+					  "standalone has config struct");
+				Check(s.find("AeSettingsBar") != std::string::npos,
+					  "standalone has settings bar");
+				Check(s.find("AeMidiStub") != std::string::npos,
+					  "standalone has MIDI stub");
+				Check(s.find("AeProcessAudio") != std::string::npos,
+					  "standalone calls AeProcessAudio");
+				Check(s.find("AeRunOffline") != std::string::npos,
+					  "standalone has offline runner");
+				Check(s.find("AeRunScreenshot") != std::string::npos,
+					  "standalone has screenshot runner");
+			}
+		}
+		// AGENTS.md must document the interactive app.
+		const Path agents = dir.Child("AGENTS.md");
+		if (File::Exists(agents)) {
+			auto text = File::ReadAllText(agents);
+			if (text) {
+				const std::string s = text.Value().Std();
+				Check(s.find("Standalone app") != std::string::npos,
+					  "AGENTS.md documents Standalone app");
+				Check(s.find("miniaudio") != std::string::npos,
+					  "AGENTS.md mentions miniaudio");
+				Check(s.find("--offline") != std::string::npos,
+					  "AGENTS.md documents --offline");
+				Check(s.find("--screenshot") != std::string::npos,
+					  "AGENTS.md documents --screenshot");
+			}
+		}
+	}
+	File::RemoveAll(dir);
+}
+
 int main() {
 	TestExportWritesBundle();
 	TestExportParamRanges();
@@ -1212,6 +1276,7 @@ int main() {
 	TestDspInScaffold();
 	TestAaxTemplateFixes();
 	TestWrapperBackup();
+	TestStandaloneInteractive();
 
 	if (g_failures != 0) {
 		std::printf("%d test(s) failed\n", g_failures);

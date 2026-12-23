@@ -81,6 +81,7 @@ struct ExportManifest {
 	Path readmeFile;           // README-BUILD.md (how to build the bundle)
 	Path workspaceFile;        // <name>.code-workspace (VS Code workspace)
 	Path clapIncludeDir;       // third_party/clap/include (empty if not copied)
+	Path miniaudioIncludeDir;  // third_party/miniaudio (empty if not copied)
 	Path aiInstructionsFile;   // AGENTS.md (AI assistants: VS Code/VS2026/Xcode)
 	Path copilotInstructionsFile; // .github/copilot-instructions.md (Copilot)
 	Path uiAssetsDir;          // UI Generation/ in the bundle (empty if none)

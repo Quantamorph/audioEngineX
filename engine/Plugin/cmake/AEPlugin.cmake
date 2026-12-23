@@ -991,9 +991,11 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 					endif()
 				endif()
 			elseif(fmt_l STREQUAL "standalone")
-				# Console standalone: the plugin sources provide main() (WAV
-				# render/process, no audio device). Needs no SDK, but does need
-				# SOURCES (binary mode) - without them there is nothing to link.
+				# Standalone: interactive desktop app (live audio via miniaudio,
+				# native window hosting the editor) + headless CLI modes
+				# (--offline WAV render, --screenshot editor PNG). Needs no
+				# SDK, but does need SOURCES (binary mode) - without them
+				# there is nothing to link.
 				if(NOT AE_SOURCES)
 					message(WARNING "ae_add_plugin: standalone format needs SOURCES (binary mode) - skipping standalone target for ${AE_PLUGIN_NAME}")
 				else()
@@ -1004,6 +1006,36 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 					ae_plugin_skia_deps(${target}_standalone)
 					target_compile_definitions(${target}_standalone PRIVATE AE_FORMAT_STANDALONE)
 					target_compile_features(${target}_standalone PRIVATE cxx_std_17)
+					# miniaudio (single-header, MIT): live audio I/O for the
+					# interactive standalone app. Vendored in
+					# third_party/miniaudio/ (copied into the bundle by the
+					# Designer export). MINIAUDIO_IMPLEMENTATION is defined
+					# in the standalone wrapper TU.
+					set(_ae_miniaudio_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio")
+					if(EXISTS "${_ae_miniaudio_dir}/miniaudio.h")
+						target_include_directories(${target}_standalone PRIVATE "${_ae_miniaudio_dir}")
+						if(WIN32)
+							target_link_libraries(${target}_standalone PRIVATE ole32 winmm)
+						elseif(APPLE)
+							find_library(_ae_coreaudio CoreAudio)
+							find_library(_ae_audiotoolbox AudioToolbox)
+							find_library(_ae_corefoundation CoreFoundation)
+							if(_ae_coreaudio)
+								target_link_libraries(${target}_standalone PRIVATE "${_ae_coreaudio}")
+							endif()
+							if(_ae_audiotoolbox)
+								target_link_libraries(${target}_standalone PRIVATE "${_ae_audiotoolbox}")
+							endif()
+							if(_ae_corefoundation)
+								target_link_libraries(${target}_standalone PRIVATE "${_ae_corefoundation}")
+							endif()
+						else()
+							find_package(Threads REQUIRED)
+							target_link_libraries(${target}_standalone PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m)
+						endif()
+					else()
+						message(WARNING "ae_add_plugin: miniaudio.h not found in ${_ae_miniaudio_dir} - standalone will build in headless-only mode (no live audio)")
+					endif()
 					set_target_properties(${target}_standalone PROPERTIES
 						OUTPUT_NAME "${AE_PLUGIN_NAME}"
 						RUNTIME_OUTPUT_DIRECTORY "${bundle_root}")

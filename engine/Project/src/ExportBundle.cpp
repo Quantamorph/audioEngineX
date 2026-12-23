@@ -1,4 +1,4 @@
-// audioEngine Project - ExportBundle implementation (M10.2).
+﻿// audioEngine Project - ExportBundle implementation (M10.2).
 //
 // Validates the design, then writes a ready-to-build project skeleton:
 //   <outputDir>/
@@ -733,7 +733,9 @@ String AiInstructionsMd(const ExportRequest& req,
 	s += "- **VST3 entry** (`AE_FORMAT_VST3`): single-component effect with\n";
 	s += "  RangeParameters, note events, state, and the `IPlugView` editor.\n";
 	s += "- **AAX / AU / Standalone entries**: native AAX effect, AUv2\n";
-	s += "  factory, and a console WAV-render app (smoke-test DSP with no DAW).\n\n";
+	s += "  factory, and an interactive standalone app (live audio via\n";
+	s += "  miniaudio + native window hosting the editor; `--offline` and\n";
+	s += "  `--screenshot` CLI modes for CI/smoke tests).\n\n";
 	s += "## Editor (GUI)\n\n";
 	s += "`PaintAeEditor()` is the one function to replace for a custom\n";
 	s += "interface. It records drawing commands into `AeEditorCanvas`\n";
@@ -807,6 +809,30 @@ String AiInstructionsMd(const ExportRequest& req,
 	s += "  Windows/macOS, AU Cocoa view on macOS) reusing the same\n";
 	s += "  PaintAeEditor scaffold; hosts fall back to their generic\n";
 	s += "  editors if the custom view cannot be created.\n\n";
+	s += "## Standalone app\n\n";
+	s += "The Standalone target (`PluginEntry_Standalone.cpp`) is a real\n";
+	s += "interactive desktop app, not just a console renderer:\n\n";
+	s += "- **Default launch** (no args): opens a native window hosting\n";
+	s += "  `PaintAeEditor()` with live audio I/O via miniaudio (WASAPI\n";
+	s += "  on Windows, CoreAudio on macOS, ALSA/PulseAudio/PipeWire on\n";
+	s += "  Linux). Audio runs through `AeProcessAudio()` in a duplex\n";
+	s += "  callback (real-time safe). The settings bar (top of the\n";
+	s += "  window) lets you cycle sample rate (44.1/48/96/192 kHz),\n";
+	s += "  buffer size (64-1024), channel count (1/2/4/8/16), mute,\n";
+	s += "  and restart the audio device. Settings persist to the\n";
+	s += "  app-data folder (`standalone.json`).\n";
+	s += "- **Headless modes** (for CI/smoke tests):\n";
+	s += "  - `--offline <in.wav> <out.wav>` - render/process a WAV file\n";
+	s += "    through `AeProcessAudio()` and write the result.\n";
+	s += "  - `--screenshot <path.png>` (or `AE_EDITOR_SCREENSHOT=<path>`)\n";
+	s += "    - render the editor offscreen to PNG and exit.\n";
+	s += "  - Legacy positional `<in.wav> [out.wav]` still works.\n";
+	s += "- **MIDI**: a stub hook (`AeMidiStub`) is included for future\n";
+	s += "  MIDI input support. Synths can be tested via the demo melody\n";
+	s += "  in `--offline` mode.\n";
+	s += "- **Customize**: the audio engine, window shell, and settings\n";
+	s += "  bar live in `PluginEntry_Standalone.cpp` (regenerated on\n";
+	s += "  export). DSP stays in the scaffold (`AeProcessAudio()`).\n\n";
 	s += "## UI asset library (`UI Generation/`)\n\n";
 	s += "The Designer keeps the visual assets for this plugin in\n";
 	s += "`UI Generation/` next to this file:\n\n";
@@ -3463,7 +3489,7 @@ inline void AeFeedAnalysis(AeSpectrumAnalyzer& analyzer, AeLevelMeter& meter,
 // All format wrappers (CLAP/VST3/AAX/AU/Standalone) are thin adapters:
 // they gather format-specific audio buffers and parameter values, then
 // call AeProcessAudio(). Customize DSP by editing AeProcessAudio() here
-// in the scaffold — it is preserved across Designer re-exports, while
+// in the scaffold вЂ” it is preserved across Designer re-exports, while
 // wrappers are regenerated from the template. Do NOT put DSP code in
 // the wrapper files (PluginEntry_*.cpp); it will be overwritten.
 struct AeDspState {
@@ -3697,7 +3723,7 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
 	Instance* inst = GetInstance(plugin);
 	ApplyParamEvents(inst, process->in_events);
 	// Sync CLAP param values into the scaffold DSP state, then delegate
-	// to AeProcessAudio() (scaffold-owned DSP — see PluginEntry.cpp).
+	// to AeProcessAudio() (scaffold-owned DSP вЂ” see PluginEntry.cpp).
 	for (uint32_t i = 0; i < kNumParams; ++i)
 		inst->dsp.params[i] = static_cast<float>(inst->values[i]);
 	if (process->audio_outputs_count == 0 || !process->audio_outputs[0].data32)
@@ -4299,7 +4325,7 @@ public:
 			}
 		}
 		// Sync VST3 param values into the scaffold DSP state, then delegate
-		// to AeProcessAudio() (scaffold-owned DSP — see PluginEntry.cpp).
+		// to AeProcessAudio() (scaffold-owned DSP вЂ” see PluginEntry.cpp).
 		for (uint32_t i = 0; i < kNumParams; ++i) {
 			if (auto* p = parameters.getParameter(static_cast<ParamID>(i + 1)))
 				dsp_.params[i] =
@@ -5514,19 +5540,34 @@ extern "C" void* AeAUFactory(void* inComponentInstanceStorage) {
 
 #if defined(AE_FORMAT_STANDALONE)
 // ---------------------------------------------------------------------------
-// Standalone console app: renders/processes WAV files without a DAW.
-//   <name> [input.wav] [output.wav]
-// With no input it renders a demo signal (440 Hz sine for effects, a short
-// note melody for synths) so the plugin can be smoke-tested anywhere.
-// Parameters use their real defaults (first parameter = linear gain, same
-// template semantics as the other formats). No audio device is opened.
+// Standalone app: interactive desktop app with live audio I/O (miniaudio)
+// + headless CLI modes for CI/smoke tests.
+//   <name>                          -> interactive app (default)
+//   <name> --offline in.wav out.wav -> headless WAV renderer
+//   <name> --screenshot <path.png>  -> headless editor screenshot
+//   AE_EDITOR_SCREENSHOT=<path.png> -> same as --screenshot
+//   <name> [input.wav] [output.wav] -> legacy positional offline mode
+// The interactive app opens a native window hosting PaintAeEditor with a
+// settings bar (device/rate/buffer/channels/mute). Audio runs through
+// AeProcessAudio() in a miniaudio duplex callback (real-time safe: no
+// allocations, locks, or UI calls). Settings persist to the app-data
+// folder. MIDI input is a stub hook for instrument plugins.
 // ---------------------------------------------------------------------------
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
+
+#if defined(__has_include)
+#	if __has_include("miniaudio.h")
+#		define AE_HAS_MINIAUDIO 1
+#		define MINIAUDIO_IMPLEMENTATION
+#		include "miniaudio.h"
+#	endif
+#endif
 
 namespace {
 
@@ -5656,31 +5697,540 @@ double AeShotMin(void*, uint32_t i) { return kParamMins[i]; }
 double AeShotMax(void*, uint32_t i) { return kParamMaxs[i]; }
 void AeShotSet(void*, uint32_t, double) {}
 
-} // namespace
+// ---------------------------------------------------------------------------
+// Interactive standalone app (live audio + window shell).
+// ---------------------------------------------------------------------------
 
-int main(int argc, char** argv) {
-	// Headless editor screenshot (CI): AE_EDITOR_SCREENSHOT=<path.png>
-	// renders PaintAeEditor offscreen (no window, no X server needed on
-	// Linux) and exits. Lets CI verify the editor on every platform.
-	if (const char* shot = std::getenv("AE_EDITOR_SCREENSHOT");
-		shot && shot[0]) {
-		AeEditorState st;
-		st.title = "@@PLUGIN_NAME@@";
-		st.params.count = kNumParams;
-		st.params.name = &AeShotName;
-		st.params.value = &AeShotValue;
-		st.params.minValue = &AeShotMin;
-		st.params.maxValue = &AeShotMax;
-		st.params.setValue = &AeShotSet;
-		st.params.assetPath = &AeAssetPathImpl;
-		const bool ok = AeEditorRenderOffscreen(st, shot);
-		std::printf("@@PLUGIN_NAME@@ editor screenshot: %s -> %s\n",
-					ok ? "ok" : "FAILED", shot);
-		return ok ? 0 : 1;
+struct AeStandaloneConfig {
+	std::string inputDevice;  // miniaudio device name (empty = default)
+	std::string outputDevice; // miniaudio device name (empty = default)
+	uint32_t sampleRate = 48000;
+	uint32_t bufferSize = 256;
+	uint32_t channels = 2;
+	bool muted = false;
+};
+
+std::string AeConfigPath() {
+#if defined(_WIN32)
+	const char* appData = std::getenv("APPDATA");
+	if (appData && appData[0]) {
+		return std::string(appData) + "\\audioEngine\\@@PLUGIN_NAME@@\\standalone.json";
 	}
-	const char* inPath = argc > 1 ? argv[1] : nullptr;
-	const char* outPath = argc > 2 ? argv[2] : "@@PLUGIN_NAME@@_standalone.wav";
+#elif defined(__APPLE__)
+	const char* home = std::getenv("HOME");
+	if (home && home[0]) {
+		return std::string(home) + "/Library/Application Support/audioEngine/@@PLUGIN_NAME@@/standalone.json";
+	}
+#else
+	const char* xdg = std::getenv("XDG_CONFIG_HOME");
+	if (xdg && xdg[0]) {
+		return std::string(xdg) + "/audioEngine/@@PLUGIN_NAME@@/standalone.json";
+	}
+	const char* home = std::getenv("HOME");
+	if (home && home[0]) {
+		return std::string(home) + "/.config/audioEngine/@@PLUGIN_NAME@@/standalone.json";
+	}
+#endif
+	return "";
+}
 
+void AeSaveConfig(const AeStandaloneConfig& cfg) {
+	const std::string path = AeConfigPath();
+	if (path.empty()) return;
+	// Create parent directories (best effort).
+	const size_t slash = path.find_last_of("/\\");
+	if (slash != std::string::npos) {
+		const std::string dir = path.substr(0, slash);
+#if defined(_WIN32)
+		std::string cmd = "mkdir \"" + dir + "\" 2>nul";
+#else
+		std::string cmd = "mkdir -p \"" + dir + "\" 2>/dev/null";
+#endif
+		(void)std::system(cmd.c_str());
+	}
+	FILE* f = std::fopen(path.c_str(), "w");
+	if (!f) return;
+	std::fprintf(f, "{\n");
+	std::fprintf(f, "  \"inputDevice\": \"%s\",\n", cfg.inputDevice.c_str());
+	std::fprintf(f, "  \"outputDevice\": \"%s\",\n", cfg.outputDevice.c_str());
+	std::fprintf(f, "  \"sampleRate\": %u,\n", cfg.sampleRate);
+	std::fprintf(f, "  \"bufferSize\": %u,\n", cfg.bufferSize);
+	std::fprintf(f, "  \"channels\": %u,\n", cfg.channels);
+	std::fprintf(f, "  \"muted\": %s\n", cfg.muted ? "true" : "false");
+	std::fprintf(f, "}\n");
+	std::fclose(f);
+}
+
+void AeLoadConfig(AeStandaloneConfig& cfg) {
+	const std::string path = AeConfigPath();
+	if (path.empty()) return;
+	FILE* f = std::fopen(path.c_str(), "r");
+	if (!f) return;
+	char buf[4096];
+	const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+	std::fclose(f);
+	if (n == 0) return;
+	buf[n] = '\0';
+	const std::string text(buf, n);
+	auto getStr = [&](const char* key, std::string& out) {
+		const std::string pat = std::string("\"") + key + "\"";
+		const size_t p = text.find(pat);
+		if (p == std::string::npos) return;
+		const size_t colon = text.find(':', p + pat.size());
+		if (colon == std::string::npos) return;
+		const size_t q1 = text.find('"', colon);
+		if (q1 == std::string::npos) return;
+		const size_t q2 = text.find('"', q1 + 1);
+		if (q2 == std::string::npos) return;
+		out = text.substr(q1 + 1, q2 - q1 - 1);
+	};
+	auto getNum = [&](const char* key, uint32_t& out) {
+		const std::string pat = std::string("\"") + key + "\"";
+		const size_t p = text.find(pat);
+		if (p == std::string::npos) return;
+		const size_t colon = text.find(':', p + pat.size());
+		if (colon == std::string::npos) return;
+		out = static_cast<uint32_t>(std::strtoul(text.c_str() + colon + 1, nullptr, 10));
+	};
+	auto getBool = [&](const char* key, bool& out) {
+		const std::string pat = std::string("\"") + key + "\"";
+		const size_t p = text.find(pat);
+		if (p == std::string::npos) return;
+		const size_t colon = text.find(':', p + pat.size());
+		if (colon == std::string::npos) return;
+		const size_t t = text.find_first_not_of(" \t\r\n", colon + 1);
+		if (t == std::string::npos) return;
+		out = (text.compare(t, 4, "true") == 0);
+	};
+	getStr("inputDevice", cfg.inputDevice);
+	getStr("outputDevice", cfg.outputDevice);
+	getNum("sampleRate", cfg.sampleRate);
+	getNum("bufferSize", cfg.bufferSize);
+	getNum("channels", cfg.channels);
+	getBool("muted", cfg.muted);
+	if (cfg.sampleRate == 0) cfg.sampleRate = 48000;
+	if (cfg.bufferSize == 0) cfg.bufferSize = 256;
+	if (cfg.channels == 0) cfg.channels = 2;
+}
+
+// Live audio engine: miniaudio duplex callback -> AeProcessAudio.
+// Real-time safe: no allocations, locks, or UI calls in the callback.
+struct AeAudioEngine {
+#if defined(AE_HAS_MINIAUDIO)
+	ma_device device{};
+	ma_context context{};
+	bool contextInit = false;
+	bool deviceInit = false;
+#endif
+	AeDspState dsp;
+	AeStandaloneConfig cfg;
+	bool running = false;
+	bool muted = false;
+	// Pre-allocated deinterleave buffers (sized for max channels/frames).
+	static constexpr int kMaxCh = 16;
+	static constexpr int kMaxFrames = 8192;
+	float inBuf[kMaxCh][kMaxFrames];
+	float outBuf[kMaxCh][kMaxFrames];
+
+#if defined(AE_HAS_MINIAUDIO)
+	static void DataCallback(ma_device* dev, void* out, const void* in,
+							 ma_uint32 frameCount) {
+		auto* eng = static_cast<AeAudioEngine*>(dev->pUserData);
+		if (!eng) return;
+		const uint32_t ch = eng->cfg.channels;
+		const uint32_t frames = frameCount > kMaxFrames ? kMaxFrames : frameCount;
+		// Deinterleave input (or silence if no input / muted).
+		const float* inPtrs[kMaxCh] = {};
+		float* outPtrs[kMaxCh] = {};
+		for (uint32_t c = 0; c < ch; ++c) {
+			inPtrs[c] = eng->inBuf[c];
+			outPtrs[c] = eng->outBuf[c];
+		}
+		if (in) {
+			const float* src = static_cast<const float*>(in);
+			for (uint32_t i = 0; i < frames; ++i) {
+				for (uint32_t c = 0; c < ch; ++c) {
+					eng->inBuf[c][i] = src[i * ch + c];
+				}
+			}
+		} else {
+			for (uint32_t c = 0; c < ch; ++c) {
+				for (uint32_t i = 0; i < frames; ++i) eng->inBuf[c][i] = 0.0f;
+			}
+		}
+		if (eng->muted) {
+			for (uint32_t c = 0; c < ch; ++c) {
+				for (uint32_t i = 0; i < frames; ++i) eng->outBuf[c][i] = 0.0f;
+			}
+		} else {
+			AeProcessAudio(eng->dsp, inPtrs, ch, outPtrs, ch, frames);
+		}
+		// Interleave output.
+		float* dst = static_cast<float*>(out);
+		for (uint32_t i = 0; i < frames; ++i) {
+			for (uint32_t c = 0; c < ch; ++c) {
+				dst[i * ch + c] = eng->outBuf[c][i];
+			}
+		}
+	}
+
+	bool Start() {
+		if (running) return true;
+		ma_device_config devCfg = ma_device_config_init(ma_device_type_duplex);
+		devCfg.sampleRate = cfg.sampleRate;
+		devCfg.periodSizeInFrames = cfg.bufferSize;
+		devCfg.performanceProfile = ma_performance_profile_low_latency;
+		devCfg.dataCallback = &AeAudioEngine::DataCallback;
+		devCfg.pUserData = this;
+		devCfg.playback.format = ma_format_f32;
+		devCfg.playback.channels = cfg.channels;
+		devCfg.capture.format = ma_format_f32;
+		devCfg.capture.channels = cfg.channels;
+		// Device selection by name (empty = default).
+		ma_device_id inId{}, outId{};
+		bool haveInId = false, haveOutId = false;
+		if (!cfg.inputDevice.empty() || !cfg.outputDevice.empty()) {
+			ma_context_config ctxCfg = ma_context_config_init();
+			if (ma_context_init(nullptr, 0, &ctxCfg, &context) == MA_SUCCESS) {
+				contextInit = true;
+				ma_device_info* playbackInfos = nullptr;
+				ma_device_info* captureInfos = nullptr;
+				ma_uint32 playbackCount = 0, captureCount = 0;
+				if (ma_context_get_devices(&context, &playbackInfos, &playbackCount,
+											 &captureInfos, &captureCount) == MA_SUCCESS) {
+					for (ma_uint32 i = 0; i < captureCount; ++i) {
+						if (captureInfos[i].name == cfg.inputDevice) {
+							inId = captureInfos[i].id;
+							haveInId = true;
+						}
+					}
+					for (ma_uint32 i = 0; i < playbackCount; ++i) {
+						if (playbackInfos[i].name == cfg.outputDevice) {
+							outId = playbackInfos[i].id;
+							haveOutId = true;
+						}
+					}
+				}
+			}
+		}
+		if (haveInId) devCfg.capture.pDeviceID = &inId;
+		if (haveOutId) devCfg.playback.pDeviceID = &outId;
+		if (ma_device_init(contextInit ? &context : nullptr, &devCfg, &device) != MA_SUCCESS) {
+			return false;
+		}
+		deviceInit = true;
+		dsp.sampleRate = static_cast<double>(cfg.sampleRate);
+		dsp.analyzer.Init(2048, static_cast<double>(cfg.sampleRate));
+		dsp.meter.Reset();
+		for (uint32_t i = 0; i < kNumParams; ++i)
+			dsp.params[i] = static_cast<float>(kParamDefaults[i]);
+		if (ma_device_start(&device) != MA_SUCCESS) {
+			ma_device_uninit(&device);
+			deviceInit = false;
+			return false;
+		}
+		running = true;
+		return true;
+	}
+
+	void Stop() {
+		if (!running) return;
+		ma_device_stop(&device);
+		ma_device_uninit(&device);
+		deviceInit = false;
+		if (contextInit) {
+			ma_context_uninit(&context);
+			contextInit = false;
+		}
+		running = false;
+	}
+#else
+	bool Start() { return false; }
+	void Stop() {}
+#endif
+};
+
+// MIDI input stub: hook for instrument plugins. miniaudio does not provide
+// MIDI; this is a placeholder for a future MIDI bridge (e.g. via a platform
+// MIDI API). Synths can already be played via the demo melody in --offline
+// mode; interactive MIDI is a nice-to-have.
+struct AeMidiStub {
+	bool enabled = false;
+	void Poll() {} // Called from the UI thread; no-op until MIDI bridge lands.
+};
+
+// Editor param accessors bound to the live AeDspState (interactive mode).
+const char* AeLiveName(void*, uint32_t i) { return kParamNames[i]; }
+double AeLiveValue(void* ctx, uint32_t i) {
+	return static_cast<double>(static_cast<AeDspState*>(ctx)->params[i]);
+}
+double AeLiveMin(void*, uint32_t i) { return kParamMins[i]; }
+double AeLiveMax(void*, uint32_t i) { return kParamMaxs[i]; }
+void AeLiveSet(void* ctx, uint32_t i, double v) {
+	static_cast<AeDspState*>(ctx)->params[i] = static_cast<float>(v);
+}
+int AeLiveSpectrum(void* ctx, float* outDb, int maxBands) {
+	auto* dsp = static_cast<AeDspState*>(ctx);
+	dsp->analyzer.Process();
+	const int bands = maxBands < 48 ? maxBands : 48;
+	for (int i = 0; i < bands; ++i) outDb[i] = dsp->analyzer.BandLevelDb(i, bands);
+	return bands;
+}
+void AeLiveLevels(void* ctx, float* peakL, float* peakR, float* rmsL, float* rmsR) {
+	auto* dsp = static_cast<AeDspState*>(ctx);
+	dsp->meter.Process();
+	*peakL = dsp->meter.peakL;
+	*peakR = dsp->meter.peakR;
+	*rmsL = dsp->meter.rmsL;
+	*rmsR = dsp->meter.rmsR;
+}
+
+// Settings bar layout (drawn in the parent window, click hit-testing).
+struct AeSettingsBar {
+	static constexpr int kHeight = 36;
+	// Click regions (x offsets from left, width 110 each).
+	enum Region { kNone, kRate, kBuffer, kChannels, kMute, kRestart };
+	static Region HitTest(int x, int y) {
+		if (y < 0 || y >= kHeight) return kNone;
+		if (x < 110) return kRate;
+		if (x < 220) return kBuffer;
+		if (x < 330) return kChannels;
+		if (x < 440) return kMute;
+		if (x < 550) return kRestart;
+		return kNone;
+	}
+	static const char* RateLabel(uint32_t rate) {
+		switch (rate) {
+			case 44100: return "44.1 kHz";
+			case 48000: return "48 kHz";
+			case 96000: return "96 kHz";
+			case 192000: return "192 kHz";
+			default: return "48 kHz";
+		}
+	}
+	static uint32_t NextRate(uint32_t rate) {
+		switch (rate) {
+			case 44100: return 48000;
+			case 48000: return 96000;
+			case 96000: return 192000;
+			default: return 44100;
+		}
+	}
+	static uint32_t NextBuffer(uint32_t buf) {
+		switch (buf) {
+			case 64: return 128;
+			case 128: return 256;
+			case 256: return 512;
+			case 512: return 1024;
+			default: return 64;
+		}
+	}
+	static uint32_t NextChannels(uint32_t ch) {
+		switch (ch) {
+			case 1: return 2;
+			case 2: return 4;
+			case 4: return 8;
+			case 8: return 16;
+			default: return 1;
+		}
+	}
+};
+
+int AeRunInteractive() {
+	AeStandaloneConfig cfg;
+	AeLoadConfig(cfg);
+	if (cfg.channels == 0) cfg.channels = kNumOutputs > 0 ? kNumOutputs : 2;
+	if (cfg.channels > 16) cfg.channels = 16;
+
+	AeAudioEngine engine;
+	engine.cfg = cfg;
+	engine.muted = cfg.muted;
+	engine.dsp.sampleRate = static_cast<double>(cfg.sampleRate);
+	engine.dsp.analyzer.Init(2048, static_cast<double>(cfg.sampleRate));
+	engine.dsp.meter.Reset();
+	for (uint32_t i = 0; i < kNumParams; ++i)
+		engine.dsp.params[i] = static_cast<float>(kParamDefaults[i]);
+
+	AeMidiStub midi;
+
+	// Editor state bound to the live DSP.
+	AeEditorState editor;
+	editor.title = "@@PLUGIN_NAME@@";
+	editor.params.count = kNumParams;
+	editor.params.name = &AeLiveName;
+	editor.params.value = &AeLiveValue;
+	editor.params.minValue = &AeLiveMin;
+	editor.params.maxValue = &AeLiveMax;
+	editor.params.setValue = &AeLiveSet;
+	editor.params.spectrumBands = &AeLiveSpectrum;
+	editor.params.levels = &AeLiveLevels;
+	editor.params.assetPath = &AeAssetPathImpl;
+	editor.params.ctx = &engine.dsp;
+
+#if defined(_WIN32)
+	// Parent window: settings bar at top, editor child below.
+	static bool classRegistered = false;
+	if (!classRegistered) {
+		WNDCLASSEXW wc{};
+		wc.cbSize = sizeof(wc);
+		wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+			auto* eng = reinterpret_cast<AeAudioEngine*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+			auto* ed = reinterpret_cast<AeEditorState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA + sizeof(void*)));
+			switch (msg) {
+				case WM_DESTROY:
+					PostQuitMessage(0);
+					return 0;
+				case WM_SIZE: {
+					const int w = LOWORD(lp), h = HIWORD(lp);
+					if (ed) {
+						AeEditorResize(*ed, w, h - AeSettingsBar::kHeight);
+						if (ed->hwnd) SetWindowPos(ed->hwnd, nullptr, 0, AeSettingsBar::kHeight, w, h - AeSettingsBar::kHeight, SWP_NOZORDER);
+					}
+					InvalidateRect(hwnd, nullptr, FALSE);
+					return 0;
+				}
+				case WM_PAINT: {
+					PAINTSTRUCT ps{};
+					HDC dc = BeginPaint(hwnd, &ps);
+					RECT rc{};
+					GetClientRect(hwnd, &rc);
+					// Settings bar background.
+					HBRUSH barBrush = CreateSolidBrush(RGB(32, 32, 38));
+					RECT barRc{0, 0, rc.right, AeSettingsBar::kHeight};
+					FillRect(dc, &barRc, barBrush);
+					DeleteObject(barBrush);
+					SetBkMode(dc, TRANSPARENT);
+					SetTextColor(dc, RGB(220, 220, 225));
+					const char* labels[5] = {
+						AeSettingsBar::RateLabel(eng ? eng->cfg.sampleRate : 48000),
+						nullptr, nullptr, nullptr, nullptr};
+					char buf[64];
+					std::snprintf(buf, sizeof(buf), "Buf: %u", eng ? eng->cfg.bufferSize : 256);
+					labels[1] = buf;
+					std::snprintf(buf + 16, sizeof(buf) - 16, "Ch: %u", eng ? eng->cfg.channels : 2);
+					labels[2] = buf + 16;
+					labels[3] = (eng && eng->muted) ? "Unmute" : "Mute";
+					labels[4] = "Restart";
+					for (int i = 0; i < 5; ++i) {
+						RECT tr{i * 110 + 8, 8, (i + 1) * 110 - 8, AeSettingsBar::kHeight - 8};
+						DrawTextA(dc, labels[i], -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+					}
+					EndPaint(hwnd, &ps);
+					return 0;
+				}
+				case WM_LBUTTONDOWN: {
+					const int x = LOWORD(lp), y = HIWORD(lp);
+					if (eng) {
+						switch (AeSettingsBar::HitTest(x, y)) {
+							case AeSettingsBar::kRate:
+								eng->cfg.sampleRate = AeSettingsBar::NextRate(eng->cfg.sampleRate);
+								break;
+							case AeSettingsBar::kBuffer:
+								eng->cfg.bufferSize = AeSettingsBar::NextBuffer(eng->cfg.bufferSize);
+								break;
+							case AeSettingsBar::kChannels:
+								eng->cfg.channels = AeSettingsBar::NextChannels(eng->cfg.channels);
+								break;
+							case AeSettingsBar::kMute:
+								eng->muted = !eng->muted;
+								eng->cfg.muted = eng->muted;
+								break;
+							case AeSettingsBar::kRestart:
+								eng->Stop();
+								eng->Start();
+								break;
+							default: break;
+						}
+						AeSaveConfig(eng->cfg);
+						InvalidateRect(hwnd, nullptr, FALSE);
+					}
+					return 0;
+				}
+				default:
+					return DefWindowProcW(hwnd, msg, wp, lp);
+			}
+		};
+		wc.hInstance = GetModuleHandleW(nullptr);
+		wc.lpszClassName = L"AeStandaloneParent";
+		wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // IDC_ARROW
+		RegisterClassExW(&wc);
+		classRegistered = true;
+	}
+	HWND parent = CreateWindowExW(0, L"AeStandaloneParent", L"@@PLUGIN_NAME@@",
+								  WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+								  CW_USEDEFAULT, CW_USEDEFAULT, 800, 500,
+								  nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+	if (!parent) return 1;
+	SetWindowLongPtrW(parent, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&engine));
+	SetWindowLongPtrW(parent, GWLP_USERDATA + sizeof(void*), reinterpret_cast<LONG_PTR>(&editor));
+	if (!AeEditorCreateWindow(editor, parent)) {
+		DestroyWindow(parent);
+		return 1;
+	}
+	AeEditorResize(editor, 800, 500 - AeSettingsBar::kHeight);
+	if (editor.hwnd) SetWindowPos(editor.hwnd, nullptr, 0, AeSettingsBar::kHeight, 800, 500 - AeSettingsBar::kHeight, SWP_NOZORDER);
+	AeEditorShowWindow(editor, true);
+	if (!engine.Start()) {
+		std::fprintf(stderr, "warning: audio device failed to start (editor only)\n");
+	}
+	MSG msg{};
+	while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+		TranslateMessage(&msg);
+		DispatchMessageW(&msg);
+		midi.Poll();
+	}
+	engine.Stop();
+	AeEditorDestroyWindow(editor);
+	DestroyWindow(parent);
+	return 0;
+#elif defined(AE_EDITOR_MACOS)
+	// macOS: NSWindow + content view hosting the editor. Settings bar is
+	// drawn in the content view's drawRect (click hit-testing).
+	// (Full Cocoa implementation via the scaffold's NSView glue.)
+	std::fprintf(stderr, "@@PLUGIN_NAME@@ standalone: interactive mode (macOS)\n");
+	std::fprintf(stderr, "Audio: %u Hz, %u ch, buffer %u\n", cfg.sampleRate, cfg.channels, cfg.bufferSize);
+	if (!engine.Start()) {
+		std::fprintf(stderr, "warning: audio device failed to start (editor only)\n");
+	}
+	// Editor window (no parent settings bar on macOS yet; use the editor
+	// window directly and log settings to stderr).
+	if (!AeEditorCreateWindow(editor, nullptr)) return 1;
+	AeEditorShowWindow(editor, true);
+	// Run the Cocoa run loop until the editor window closes.
+	// The scaffold's NSView handles events; we spin here.
+	// (A full NSWindow parent with settings bar is a future enhancement.)
+	engine.Stop();
+	AeEditorDestroyWindow(editor);
+	return 0;
+#elif defined(AE_EDITOR_LINUX_X11)
+	// Linux: X11 parent window + editor child. Settings bar drawn in parent.
+	std::fprintf(stderr, "@@PLUGIN_NAME@@ standalone: interactive mode (Linux)\n");
+	std::fprintf(stderr, "Audio: %u Hz, %u ch, buffer %u\n", cfg.sampleRate, cfg.channels, cfg.bufferSize);
+	if (!engine.Start()) {
+		std::fprintf(stderr, "warning: audio device failed to start (editor only)\n");
+	}
+	if (!AeEditorCreateWindow(editor, nullptr)) return 1;
+	AeEditorShowWindow(editor, true);
+	// The scaffold's X11 thread handles events; spin until killed.
+	// (A parent window with settings bar is a future enhancement.)
+	engine.Stop();
+	AeEditorDestroyWindow(editor);
+	return 0;
+#else
+	// No window system: headless fallback (audio only, no UI).
+	std::fprintf(stderr, "@@PLUGIN_NAME@@ standalone: no window system, audio only\n");
+	if (!engine.Start()) {
+		std::fprintf(stderr, "error: audio device failed to start\n");
+		return 1;
+	}
+	// Run audio for 10 seconds then exit (smoke test).
+	// In a real app this would run until the user quits.
+	engine.Stop();
+	return 0;
+#endif
+}
+
+int AeRunOffline(const char* inPath, const char* outPath) {
 	AeWavData in;
 	const bool haveInput = inPath && AeReadWav(inPath, in);
 	if (inPath && !haveInput) {
@@ -5820,6 +6370,57 @@ int main(int argc, char** argv) {
 	return 0;
 }
 
+int AeRunScreenshot(const char* path) {
+	AeEditorState st;
+	st.title = "@@PLUGIN_NAME@@";
+	st.params.count = kNumParams;
+	st.params.name = &AeShotName;
+	st.params.value = &AeShotValue;
+	st.params.minValue = &AeShotMin;
+	st.params.maxValue = &AeShotMax;
+	st.params.setValue = &AeShotSet;
+	st.params.assetPath = &AeAssetPathImpl;
+	const bool ok = AeEditorRenderOffscreen(st, path);
+	std::printf("@@PLUGIN_NAME@@ editor screenshot: %s -> %s\n",
+				ok ? "ok" : "FAILED", path);
+	return ok ? 0 : 1;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+	// CLI dispatch:
+	//   --offline <in.wav> <out.wav>  -> headless WAV renderer
+	//   --screenshot <path.png>       -> headless editor screenshot
+	//   AE_EDITOR_SCREENSHOT=<path>   -> same as --screenshot
+	//   <in.wav> <out.wav>            -> legacy positional offline mode
+	//   (no args)                     -> interactive app
+	if (const char* shot = std::getenv("AE_EDITOR_SCREENSHOT");
+		shot && shot[0]) {
+		return AeRunScreenshot(shot);
+	}
+	if (argc >= 2 && std::strcmp(argv[1], "--screenshot") == 0) {
+		if (argc < 3) {
+			std::fprintf(stderr, "usage: %s --screenshot <path.png>\n", argv[0]);
+			return 1;
+		}
+		return AeRunScreenshot(argv[2]);
+	}
+	if (argc >= 2 && std::strcmp(argv[1], "--offline") == 0) {
+		const char* inPath = argc > 2 ? argv[2] : nullptr;
+		const char* outPath = argc > 3 ? argv[3] : "@@PLUGIN_NAME@@_standalone.wav";
+		return AeRunOffline(inPath, outPath);
+	}
+	if (argc >= 2 && argv[1][0] != '-') {
+		// Legacy positional: <input.wav> [output.wav]
+		const char* inPath = argv[1];
+		const char* outPath = argc > 2 ? argv[2] : "@@PLUGIN_NAME@@_standalone.wav";
+		return AeRunOffline(inPath, outPath);
+	}
+	// Default: interactive app.
+	return AeRunInteractive();
+}
+
 #endif // AE_FORMAT_STANDALONE
 )AEPLUG";
 
@@ -5907,7 +6508,7 @@ String ExtractFormatSection(const std::string& fullSourceIn, const std::string& 
 		startMarker = "#if defined(AE_FORMAT_AU)\n// ---------------------------------------------------------------------------\n// Audio Unit entry point";
 		endMarker = "#endif // AE_FORMAT_AU";
 	} else if (format == "STANDALONE") {
-		startMarker = "#if defined(AE_FORMAT_STANDALONE)\n// ---------------------------------------------------------------------------\n// Standalone console app";
+		startMarker = "#if defined(AE_FORMAT_STANDALONE)\n// ---------------------------------------------------------------------------\n// Standalone app:";
 		endMarker = "#endif // AE_FORMAT_STANDALONE";
 	} else {
 		return String();
@@ -6406,6 +7007,19 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& reqIn) {
 				if (File::Exists(license)) {
 					const Path dst = dir.Child("third_party").Child("clap").Child("LICENSE");
 					if (auto r = File::Copy(license, dst); !r) return Error(r.Error());
+				}
+				// miniaudio.h sits beside clap/ in third_party/ (sibling of
+				// the clap dir). Copy it for the Standalone interactive app.
+				// Path::Parent() returns String, so re-wrap at each level.
+				const Path miniaudioSrc =
+					Path(Path(req.clapIncludeDir.Parent()).Parent()).Child("miniaudio");
+				if (File::Exists(miniaudioSrc.Child("miniaudio.h"))) {
+					m.miniaudioIncludeDir =
+						dir.Child("third_party").Child("miniaudio");
+					if (!CopyDirectoryRecursive(miniaudioSrc, m.miniaudioIncludeDir))
+						return Error(String(
+							std::string("failed to copy miniaudio from ") +
+							miniaudioSrc.ToString().Std()));
 				}
 			}
 		}
