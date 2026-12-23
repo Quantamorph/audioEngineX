@@ -217,13 +217,20 @@ include(\"\${CMAKE_CURRENT_LIST_DIR}/AEPlugin.cmake\" OPTIONAL)
 	# produces audioEngine-<version>-<platform>.{zip,tgz}. Driven by the
 	# ae_package_sdk ctest so packaging is verified automatically.
 	set(CPACK_PACKAGE_NAME "audioEngine")
-	set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+	# Use AE_VERSION env var (set by release workflow from git tag) if available,
+	# otherwise fall back to PROJECT_VERSION.
+	if(DEFINED ENV{AE_VERSION} AND NOT "$ENV{AE_VERSION}" STREQUAL "")
+		set(AE_CPACK_VERSION "$ENV{AE_VERSION}")
+	else()
+		set(AE_CPACK_VERSION "${PROJECT_VERSION}")
+	endif()
+	set(CPACK_PACKAGE_VERSION "${AE_CPACK_VERSION}")
 	set(CPACK_PACKAGE_VENDOR "audioEngine")
 	set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
 		"Independent audio development framework and AI-powered plugin creation environment")
 	set(CPACK_PACKAGE_INSTALL_DIRECTORY "audioEngine")
 	set(CPACK_GENERATOR "TGZ;ZIP")
-	set(CPACK_PACKAGE_FILE_NAME "audioEngine-${PROJECT_VERSION}-${CMAKE_SYSTEM_NAME}")
+	set(CPACK_PACKAGE_FILE_NAME "audioEngineX-${AE_CPACK_VERSION}-${CMAKE_SYSTEM_NAME}")
 	set(CPACK_INCLUDE_FILES
 		"${CMAKE_CURRENT_BINARY_DIR}/aeConfig.cmake"
 		"${CMAKE_CURRENT_BINARY_DIR}/aeConfigVersion.cmake")

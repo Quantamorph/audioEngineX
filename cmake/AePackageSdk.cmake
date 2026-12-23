@@ -37,6 +37,9 @@ endif()
 
 # Assert an archive was produced (search recursively; cpack may nest under _CPack).
 file(GLOB_RECURSE _archives
+	"${PKG_DIR}/audioEngineX-*.zip"
+	"${PKG_DIR}/audioEngineX-*.tgz"
+	"${PKG_DIR}/audioEngineX-*.tar.gz"
 	"${PKG_DIR}/audioEngine-*.zip"
 	"${PKG_DIR}/audioEngine-*.tgz"
 	"${PKG_DIR}/audioEngine-*.tar.gz")
