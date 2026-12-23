@@ -58,6 +58,13 @@ set_target_properties(ae_plugin PROPERTIES
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/clap/include/"
 	DESTINATION include)
 
+# Vendored miniaudio (MIT, see third_party/miniaudio/miniaudio.h header):
+# installed with the SDK so exported Standalone apps can build with live
+# audio I/O anywhere. ExportBundle derives this path as a sibling of the
+# CLAP include dir (include/miniaudio/ next to include/clap/).
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio/miniaudio.h"
+	DESTINATION include/miniaudio)
+
 # --- Tests ---
 if(AE_BUILD_TESTS)
 	add_executable(ae_plugin_test_plugin tests/test_plugin.cpp)

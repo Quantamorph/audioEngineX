@@ -7008,11 +7008,17 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& reqIn) {
 					const Path dst = dir.Child("third_party").Child("clap").Child("LICENSE");
 					if (auto r = File::Copy(license, dst); !r) return Error(r.Error());
 				}
-				// miniaudio.h sits beside clap/ in third_party/ (sibling of
-				// the clap dir). Copy it for the Standalone interactive app.
+				// miniaudio.h location depends on layout:
+				// - Source tree: clapIncludeDir = .../third_party/clap/include
+				//   -> miniaudio at .../third_party/miniaudio (Parent().Parent())
+				// - Installed: clapIncludeDir = <prefix>/include (contains clap/)
+				//   -> miniaudio at <prefix>/include/miniaudio (Child directly)
 				// Path::Parent() returns String, so re-wrap at each level.
-				const Path miniaudioSrc =
+				Path miniaudioSrc =
 					Path(Path(req.clapIncludeDir.Parent()).Parent()).Child("miniaudio");
+				if (!File::Exists(miniaudioSrc.Child("miniaudio.h"))) {
+					miniaudioSrc = req.clapIncludeDir.Child("miniaudio");
+				}
 				if (File::Exists(miniaudioSrc.Child("miniaudio.h"))) {
 					m.miniaudioIncludeDir =
 						dir.Child("third_party").Child("miniaudio");
