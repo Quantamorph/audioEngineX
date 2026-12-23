@@ -1101,6 +1101,101 @@ void TestDspInScaffold() {
 	File::RemoveAll(dir);
 }
 
+void TestAaxTemplateFixes() {
+	// Regression checks for AAX wrapper fixes: no UsesClientGUI (host GUI),
+	// MIDI gated by if constexpr, wrapper-owned DSP state (no data-in port),
+	// levels/spectrum wired in GUI.
+	Path dir = File::TempDirectory().Value().Child("ae_export_aax_fixes");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	req.project.description.formats =
+		plugin::PluginFormat::Aax | plugin::PluginFormat::Clap;
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "aax-fixes export ok");
+	if (r) {
+		const Path aax = dir.Child("source").Child("PluginEntry_AAX.cpp");
+		Check(File::Exists(aax), "PluginEntry_AAX.cpp exists (aax fixes)");
+		if (File::Exists(aax)) {
+			auto text = File::ReadAllText(aax);
+			Check(text.HasValue(), "PluginEntry_AAX.cpp readable (aax fixes)");
+			if (text) {
+				const std::string& s = text.Value().Std();
+				Check(s.find("AAX_eProperty_UsesClientGUI") == std::string::npos,
+					  "AAX: no UsesClientGUI (custom editor)");
+				Check(s.find("if constexpr (kIsSynth || kMidiInput)") !=
+						  std::string::npos,
+					  "AAX: MIDI gated by if constexpr");
+				Check(s.find("ePortDsp") == std::string::npos,
+					  "AAX: no ePortDsp (wrapper-owned state)");
+				Check(s.find("mDspP") == std::string::npos,
+					  "AAX: no mDspP field");
+				Check(s.find("AeAaxGetDspState") != std::string::npos,
+					  "AAX: wrapper-owned DSP state getter");
+				Check(s.find("sAeAaxDspStates") != std::string::npos,
+					  "AAX: per-instance DSP state map");
+				Check(s.find("params.levels") != std::string::npos,
+					  "AAX: levels wired in GUI");
+				Check(s.find("params.spectrumBands") != std::string::npos,
+					  "AAX: spectrum wired in GUI");
+			}
+		}
+		// Scaffold inputs-null guard.
+		const Path entry = dir.Child("source").Child("PluginEntry.cpp");
+		if (File::Exists(entry)) {
+			auto text = File::ReadAllText(entry);
+			if (text) {
+				Check(text.Value().Std().find("(inputs && ch < numInCh)") !=
+						  std::string::npos,
+					  "scaffold: inputs null guard in AeProcessAudio");
+			}
+		}
+	}
+	File::RemoveAll(dir);
+}
+
+void TestWrapperBackup() {
+	// Re-export with a hand-modified wrapper must back it up to
+	// .pre-export.bak and record it in the manifest.
+	Path dir = File::TempDirectory().Value().Child("ae_export_wrapper_backup");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	auto r1 = ExportBundle::Export(req);
+	Check(r1.HasValue(), "wrapper-backup first export ok");
+	if (r1) {
+		Check(r1.Value().backedUpFiles.empty(),
+			  "wrapper-backup: first export has no backups");
+		// Hand-modify the CLAP wrapper.
+		const Path clap = dir.Child("source").Child("PluginEntry_CLAP.cpp");
+		if (File::Exists(clap)) {
+			auto text = File::ReadAllText(clap);
+			if (text) {
+				const std::string modified =
+					text.Value().Std() + "\n// HAND-FIX-MARKER\n";
+				File::WriteAllText(clap, modified);
+			}
+		}
+		// Re-export: wrapper differs, must be backed up.
+		auto r2 = ExportBundle::Export(req);
+		Check(r2.HasValue(), "wrapper-backup re-export ok");
+		if (r2) {
+			Check(!r2.Value().backedUpFiles.empty(),
+				  "wrapper-backup: re-export records backup");
+			const Path bak = Path(clap.ToString().Std() + ".pre-export.bak");
+			Check(File::Exists(bak),
+				  "wrapper-backup: .pre-export.bak file exists");
+			if (File::Exists(bak)) {
+				auto bakText = File::ReadAllText(bak);
+				if (bakText) {
+					Check(bakText.Value().Std().find("HAND-FIX-MARKER") !=
+							  std::string::npos,
+						  "wrapper-backup: backup contains hand-fix");
+				}
+			}
+		}
+	}
+	File::RemoveAll(dir);
+}
+
 int main() {
 	TestExportWritesBundle();
 	TestExportParamRanges();
@@ -1115,6 +1210,8 @@ int main() {
 	TestScaffoldIdentityPatch();
 	TestEditorScaffoldFixes();
 	TestDspInScaffold();
+	TestAaxTemplateFixes();
+	TestWrapperBackup();
 
 	if (g_failures != 0) {
 		std::printf("%d test(s) failed\n", g_failures);

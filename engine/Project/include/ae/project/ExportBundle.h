@@ -25,6 +25,7 @@
 #include <ae/core/Types.h>
 #include <ae/project/AeuIS.h>
 #include <ae/project/Project.h>
+#include <vector>
 
 namespace ae {
 
@@ -84,6 +85,10 @@ struct ExportManifest {
 	Path copilotInstructionsFile; // .github/copilot-instructions.md (Copilot)
 	Path uiAssetsDir;          // UI Generation/ in the bundle (empty if none)
 	Path sliceToolFile;        // tools/ae_ui_slice.exe (empty if not copied)
+	// Files that existed with different content and were backed up to
+	// <file>.pre-export.bak before being overwritten (re-export safety).
+	// Empty on first export or when nothing changed.
+	std::vector<Path> backedUpFiles;
 	u32 widgetCount = 0;
 };
 

@@ -1285,6 +1285,15 @@ Path MainWindow::ExportForIde(const Path& folder, const QString& ideId,
 		if (errorOut) *errorOut = Qs(manifest.Error().Message());
 		return Path();
 	}
+	if (!manifest.Value().backedUpFiles.empty()) {
+		QStringList names;
+		for (const Path& bak : manifest.Value().backedUpFiles)
+			names << Qs(bak.Filename());
+		SetStatus(QStringLiteral("Exported. %1 file(s) had hand-fixes and were "
+								 "backed up to .pre-export.bak: %2")
+					  .arg(manifest.Value().backedUpFiles.size())
+					  .arg(names.join(", ")));
+	}
 	return folder;
 }
 
@@ -2867,7 +2876,23 @@ void MainWindow::OnExport() {
 		SetStatus("Export failed: " + Qs(manifest.Error().Message()));
 		return;
 	}
-	SetStatus("Exported build skeleton to " + Qs(work.ToString()));
+	if (!manifest.Value().backedUpFiles.empty()) {
+		QStringList names;
+		for (const Path& bak : manifest.Value().backedUpFiles)
+			names << Qs(bak.Filename());
+		QMessageBox::information(
+			this, QStringLiteral("Export complete"),
+			QStringLiteral("Exported build skeleton to %1.\n\n"
+						   "%2 file(s) had hand-fixes and were backed up to "
+						   ".pre-export.bak before being overwritten:\n%3\n\n"
+						   "Review the backups and re-apply any fixes you want "
+						   "to keep.")
+				.arg(Qs(work.ToString()))
+				.arg(manifest.Value().backedUpFiles.size())
+				.arg(names.join("\n")));
+	} else {
+		SetStatus("Exported build skeleton to " + Qs(work.ToString()));
+	}
 }
 
 void MainWindow::SetStatus(const QString& text) {

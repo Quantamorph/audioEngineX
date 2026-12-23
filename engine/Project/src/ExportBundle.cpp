@@ -694,7 +694,10 @@ String AiInstructionsMd(const ExportRequest& req,
 	s += "`PluginEntry_AAX.cpp`, `PluginEntry_AU.cpp`,\n";
 	s += "`PluginEntry_Standalone.cpp`) are also generated - do not edit\n";
 	s += "them; they only include the scaffold and add the format entry\n";
-	s += "point.\n\n";
+	s += "point. If you hand-fix a wrapper, the Designer backs it up to\n";
+	s += "`<file>.pre-export.bak` before overwriting it on the next\n";
+	s += "export, and tells you which files were backed up. Review the\n";
+	s += "backups and re-apply any fixes you want to keep.\n\n";
 	s += "## Code layout (`source/PluginEntry.cpp`)\n\n";
 	s += "The generated entry point is organized in sections, in order:\n\n";
 	s += "- **Identity + parameters** (top): plugin name/ID/version constants\n";
@@ -3492,7 +3495,7 @@ inline void AeProcessAudio(AeDspState& st,
 	for (int ch = 0; ch < numOutCh; ++ch) {
 		float* outCh = outputs[ch];
 		if (!outCh) continue;
-		const float* inCh = (ch < numInCh) ? inputs[ch] : nullptr;
+		const float* inCh = (inputs && ch < numInCh) ? inputs[ch] : nullptr;
 		for (int i = 0; i < numSamples; ++i) {
 			if (kIsSynth)
 				outCh[i] = mono[static_cast<size_t>(i)];
@@ -4604,7 +4607,9 @@ END_FACTORY
 #include "AAX_Errors.h"
 #include "AAX_Assert.h"
 
+#include <map>
 #include <memory>
+#include <mutex>
 
 namespace {
 
@@ -4629,7 +4634,6 @@ struct AeAaxContext {
 	float** mOutputPP;
 	int32_t* mBufferSizeP;
 	AAX_IMIDINode* mMidiInP;
-	AeDspState* mDspP;
 	float* mSampleRateP;
 };
 
@@ -4640,17 +4644,37 @@ enum AeAaxPort {
 	eFieldAudioOut = AAX_FIELD_INDEX(AeAaxContext, mOutputPP),
 	eFieldBufferSize = AAX_FIELD_INDEX(AeAaxContext, mBufferSizeP),
 	eFieldMidiIn = AAX_FIELD_INDEX(AeAaxContext, mMidiInP),
-	ePortDsp = AAX_FIELD_INDEX(AeAaxContext, mDspP),
 	eFieldSampleRate = AAX_FIELD_INDEX(AeAaxContext, mSampleRateP),
 };
+
+// Wrapper-owned DSP state: AAX data-in ports are destinations for packets
+// from other components, so the host never wires a state port. Each
+// instance owns its AeDspState here instead.
+static std::map<AeAaxContext*, AeDspState*> sAeAaxDspStates;
+static std::mutex sAeAaxDspMutex;
+static AeDspState* sAeAaxActiveDsp = nullptr;
+
+static AeDspState* AeAaxGetDspState(AeAaxContext* inst) {
+	std::lock_guard<std::mutex> lock(sAeAaxDspMutex);
+	auto it = sAeAaxDspStates.find(inst);
+	if (it != sAeAaxDspStates.end()) return it->second;
+	AeDspState* state = new AeDspState();
+	for (int i = 0; i < kNumParams; ++i) state->params[i] = kParamDefaults[i];
+	state->analyzer.init(64);
+	state->meter.init(64);
+	sAeAaxDspStates[inst] = state;
+	return state;
+}
 
 void AAX_CALLBACK AeAaxProcess(AeAaxContext* const inInstancesBegin[],
 							   const void* inInstancesEnd) {
 	for (AeAaxContext* const* walk = inInstancesBegin;
 		 walk < static_cast<AeAaxContext* const*>(inInstancesEnd); ++walk) {
 		AeAaxContext* inst = *walk;
-		if (!inst->mDspP) continue;
-		AeDspState& dsp = *inst->mDspP;
+		AeDspState* dspP = AeAaxGetDspState(inst);
+		if (!dspP) continue;
+		AeDspState& dsp = *dspP;
+		sAeAaxActiveDsp = dspP;
 		const int32_t numSamples = inst->mBufferSizeP ? *inst->mBufferSizeP : 0;
 		// Sync host state into scaffold DSP state.
 		dsp.bypass = inst->mBypassP ? (*inst->mBypassP != 0) : false;
@@ -4660,15 +4684,19 @@ void AAX_CALLBACK AeAaxProcess(AeAaxContext* const inInstancesBegin[],
 				dsp.params[i] = inst->mCoefsP->mValues[i];
 		}
 		// MIDI input -> scaffold synth voice (AAX Native only).
-		if (inst->mMidiInP) {
-			if (AAX_CMidiStream* stream = inst->mMidiInP->GetNodeBuffer()) {
-				for (uint32_t p = 0; p < stream->mBufferSize; ++p) {
-					const AAX_CMidiPacket& pkt = stream->mBuffer[p];
-					const unsigned status = pkt.mData[0] & 0xF0u;
-					if (status == 0x90u && pkt.mData[2] > 0)
-						dsp.synth.NoteOn(pkt.mData[1], pkt.mData[2] / 127.0f);
-					else if (status == 0x80u || status == 0x90u)
-						dsp.synth.NoteOff(pkt.mData[1]);
+		// Compile-time gated: on effects the MIDI node is never registered,
+		// so mMidiInP would hold garbage and the null check would pass.
+		if constexpr (kIsSynth || kMidiInput) {
+			if (inst->mMidiInP) {
+				if (AAX_CMidiStream* stream = inst->mMidiInP->GetNodeBuffer()) {
+					for (uint32_t p = 0; p < stream->mBufferSize; ++p) {
+						const AAX_CMidiPacket& pkt = stream->mBuffer[p];
+						const unsigned status = pkt.mData[0] & 0xF0u;
+						if (status == 0x90u && pkt.mData[2] > 0)
+							dsp.synth.NoteOn(pkt.mData[1], pkt.mData[2] / 127.0f);
+						else if (status == 0x80u || status == 0x90u)
+							dsp.synth.NoteOff(pkt.mData[1]);
+					}
 				}
 			}
 		}
@@ -4769,6 +4797,8 @@ public:
 		state_->params.setValue = &AeAaxEdSetValue;
 		state_->params.editBegin = &AeAaxEdBegin;
 		state_->params.editEnd = &AeAaxEdEnd;
+		state_->params.levels = &AeAaxEdLevels;
+		state_->params.spectrumBands = &AeAaxEdSpectrum;
 		state_->params.assetPath = &AeAssetPathImpl;
 		state_->params.ctx = this;
 	}
@@ -4856,6 +4886,24 @@ private:
 				ep->ReleaseParameter(kParamNames[i]);
 		}
 	}
+	static void AeAaxEdLevels(void* ctx, float* out, uint32_t count) {
+		(void)ctx;
+		if (!out) return;
+		for (uint32_t i = 0; i < count; ++i) out[i] = -60.0f;
+		if (sAeAaxActiveDsp) {
+			const uint32_t n = count < 64 ? count : 64;
+			for (uint32_t i = 0; i < n; ++i) out[i] = sAeAaxActiveDsp->meter.levels[i];
+		}
+	}
+	static void AeAaxEdSpectrum(void* ctx, float* out, uint32_t count) {
+		(void)ctx;
+		if (!out) return;
+		for (uint32_t i = 0; i < count; ++i) out[i] = 0.0f;
+		if (sAeAaxActiveDsp) {
+			const uint32_t n = count < 64 ? count : 64;
+			for (uint32_t i = 0; i < n; ++i) out[i] = sAeAaxActiveDsp->analyzer.bands[i];
+		}
+	}
 
 	AeEditorState* state_ = nullptr;
 };
@@ -4868,7 +4916,6 @@ void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc) {
 	err = outDesc->AddDataInPort(ePortBypass, sizeof(int32_t));
 	err = outDesc->AddDataInPort(ePortCoefs, sizeof(AeAaxCoefs));
 	err = outDesc->AddSampleRate(eFieldSampleRate);
-	err = outDesc->AddDataInPort(ePortDsp, sizeof(AeDspState));
 	if (kIsSynth || kMidiInput) {
 		err = outDesc->AddMIDINode(eFieldMidiIn, AAX_eMIDINodeType_LocalInput,
 								   "MIDI In", 0xFFFFu);
@@ -4879,7 +4926,6 @@ void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc) {
 	err = properties->AddProperty(AAX_eProperty_ManufacturerID, kAaxManufacturerId);
 	err = properties->AddProperty(AAX_eProperty_ProductID, kAaxProductId);
 	err = properties->AddProperty(AAX_eProperty_CanBypass, true);
-	err = properties->AddProperty(AAX_eProperty_UsesClientGUI, true); // client GUI (custom editor; page table fallback)
 	err = properties->AddProperty(AAX_eProperty_InputStemFormat, @@AAX_STEM_IN@@);
 	err = properties->AddProperty(AAX_eProperty_OutputStemFormat, @@AAX_STEM_OUT@@);
 	err = properties->AddProperty(AAX_eProperty_PlugInID_Native, kAaxPlugInIdNative);
@@ -4974,6 +5020,11 @@ using AeAuElement = AudioUnitElement;
 using AeAuElement = AudioUnitElementInstance;
 #endif
 
+// Per-instance DSP state lookup for the Cocoa editor view (levels/meters).
+// The view's AudioUnit handle equals the instance handle, so this is
+// per-instance correct (unlike a single global active pointer).
+static std::map<AudioUnit, AeDspState*> sAeAuDspStates;
+
 AudioUnitParameterUnit UnitFromString(const char* u) {
 	if (std::strcmp(u, "Hz") == 0) return kAudioUnitParameterUnit_Hertz;
 	if (std::strcmp(u, "dB") == 0) return kAudioUnitParameterUnit_Decibels;
@@ -4993,6 +5044,11 @@ public:
 #endif
 		for (uint32_t i = 0; i < kNumParams; ++i)
 			mValues[i] = static_cast<float>(kParamDefaults[i]);
+		sAeAuDspStates[static_cast<AudioUnit>(this)] = &mDsp;
+	}
+
+	~AeAU() override {
+		sAeAuDspStates.erase(static_cast<AudioUnit>(this));
 	}
 
 	OSStatus Initialize() override {
@@ -5136,6 +5192,11 @@ public:
 #endif
 		for (uint32_t i = 0; i < kNumParams; ++i)
 			mValues[i] = static_cast<float>(kParamDefaults[i]);
+		sAeAuDspStates[static_cast<AudioUnit>(this)] = &mDsp;
+	}
+
+	~AeAUSynth() override {
+		sAeAuDspStates.erase(static_cast<AudioUnit>(this));
 	}
 
 	OSStatus Initialize() override {
@@ -5343,6 +5404,32 @@ inline void AeAuEdSetValue(void* ctx, uint32_t i, double real) {
 							  static_cast<Float32>(real), 0);
 }
 
+inline void AeAuEdLevels(void* ctx, float* out, uint32_t count) {
+	if (!out) return;
+	for (uint32_t i = 0; i < count; ++i) out[i] = -60.0f;
+	auto* c = static_cast<AeAuViewCtx*>(ctx);
+	if (c && c->au) {
+		auto it = sAeAuDspStates.find(c->au);
+		if (it != sAeAuDspStates.end() && it->second) {
+			const uint32_t n = count < 64 ? count : 64;
+			for (uint32_t i = 0; i < n; ++i) out[i] = it->second->meter.levels[i];
+		}
+	}
+}
+
+inline void AeAuEdSpectrum(void* ctx, float* out, uint32_t count) {
+	if (!out) return;
+	for (uint32_t i = 0; i < count; ++i) out[i] = 0.0f;
+	auto* c = static_cast<AeAuViewCtx*>(ctx);
+	if (c && c->au) {
+		auto it = sAeAuDspStates.find(c->au);
+		if (it != sAeAuDspStates.end() && it->second) {
+			const uint32_t n = count < 64 ? count : 64;
+			for (uint32_t i = 0; i < n; ++i) out[i] = it->second->analyzer.bands[i];
+		}
+	}
+}
+
 } // namespace
 
 #if defined(__APPLE__) && defined(__OBJC__)
@@ -5371,6 +5458,8 @@ inline void AeAuEdSetValue(void* ctx, uint32_t i, double real) {
 	st->params.minValue = &AeAuEdMin;
 	st->params.maxValue = &AeAuEdMax;
 	st->params.setValue = &AeAuEdSetValue;
+	st->params.levels = &AeAuEdLevels;
+	st->params.spectrumBands = &AeAuEdSpectrum;
 	st->params.assetPath = &AeAssetPathImpl;
 	st->params.ctx = ctx;
 	self = [super initWithFrame:NSMakeRect(0, 0, st->width, st->height)
@@ -6063,6 +6152,26 @@ String VsCodeWorkspaceJson() {
 	return o.Dump(true);
 }
 
+// Back up an existing file to <file>.pre-export.bak when its content
+// differs from the new content (line-ending normalized). Returns true
+// when a backup was made. Used before overwriting wrappers/CMakeLists
+// on re-export so hand-fixes are never silently lost.
+static bool BackupIfChanged(const Path& file, const std::string& newContent,
+							ExportManifest& m) {
+	if (!File::Exists(file)) return false;
+	auto r = File::ReadAllText(file);
+	if (!r) return false;
+	const std::string existing = NormalizeLineEndings(r.Value().Std());
+	const std::string fresh = NormalizeLineEndings(newContent);
+	if (existing == fresh) return false;
+	const Path bak = Path(file.ToString().Std() + ".pre-export.bak");
+	if (auto cr = File::Copy(file, bak); cr) {
+		m.backedUpFiles.push_back(bak);
+		return true;
+	}
+	return false;
+}
+
 } // namespace
 
 Result<ExportManifest> ExportBundle::Export(const ExportRequest& reqIn) {
@@ -6144,6 +6253,7 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& reqIn) {
 		return Error(r.Error());
 
 	// 5) Write the build skeleton + plugin source template + presets/readme.
+	BackupIfChanged(m.cmakeFile, CMakeSkeleton(req).Std(), m);
 	if (auto r = File::WriteAllText(m.cmakeFile, CMakeSkeleton(req).Std()); !r)
 		return Error(r.Error());
 	// Generate the full plugin source, then split into scaffold + format wrappers.
@@ -6186,34 +6296,40 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& reqIn) {
 			}
 		}
 		// Write format wrappers (always overwrite - they're boilerplate).
+		// Hand-fixes are backed up to .pre-export.bak first (see BackupIfChanged).
 		const std::string clapSection = ExtractFormatSection(fullSource, "CLAP").Std();
 		if (!clapSection.empty()) {
-			if (auto r = File::WriteAllText(m.pluginClapFile,
-											FormatWrapperSource(clapSection, "CLAP").Std()); !r)
+			const std::string clapSrc = FormatWrapperSource(clapSection, "CLAP").Std();
+			BackupIfChanged(m.pluginClapFile, clapSrc, m);
+			if (auto r = File::WriteAllText(m.pluginClapFile, clapSrc); !r)
 				return Error(r.Error());
 		}
 		const std::string vst3Section = ExtractFormatSection(fullSource, "VST3").Std();
 		if (!vst3Section.empty()) {
-			if (auto r = File::WriteAllText(m.pluginVst3File,
-											FormatWrapperSource(vst3Section, "VST3").Std()); !r)
+			const std::string vst3Src = FormatWrapperSource(vst3Section, "VST3").Std();
+			BackupIfChanged(m.pluginVst3File, vst3Src, m);
+			if (auto r = File::WriteAllText(m.pluginVst3File, vst3Src); !r)
 				return Error(r.Error());
 		}
 		const std::string aaxSection = ExtractFormatSection(fullSource, "AAX").Std();
 		if (!aaxSection.empty()) {
-			if (auto r = File::WriteAllText(m.pluginAaxFile,
-											FormatWrapperSource(aaxSection, "AAX").Std()); !r)
+			const std::string aaxSrc = FormatWrapperSource(aaxSection, "AAX").Std();
+			BackupIfChanged(m.pluginAaxFile, aaxSrc, m);
+			if (auto r = File::WriteAllText(m.pluginAaxFile, aaxSrc); !r)
 				return Error(r.Error());
 		}
 		const std::string auSection = ExtractFormatSection(fullSource, "AU").Std();
 		if (!auSection.empty()) {
-			if (auto r = File::WriteAllText(m.pluginAuFile,
-											FormatWrapperSource(auSection, "AU").Std()); !r)
+			const std::string auSrc = FormatWrapperSource(auSection, "AU").Std();
+			BackupIfChanged(m.pluginAuFile, auSrc, m);
+			if (auto r = File::WriteAllText(m.pluginAuFile, auSrc); !r)
 				return Error(r.Error());
 		}
 		const std::string standaloneSection = ExtractFormatSection(fullSource, "STANDALONE").Std();
 		if (!standaloneSection.empty()) {
-			if (auto r = File::WriteAllText(m.pluginStandaloneFile,
-											FormatWrapperSource(standaloneSection, "Standalone").Std()); !r)
+			const std::string standaloneSrc = FormatWrapperSource(standaloneSection, "Standalone").Std();
+			BackupIfChanged(m.pluginStandaloneFile, standaloneSrc, m);
+			if (auto r = File::WriteAllText(m.pluginStandaloneFile, standaloneSrc); !r)
 				return Error(r.Error());
 		}
 	}
