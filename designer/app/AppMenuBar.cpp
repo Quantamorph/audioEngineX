@@ -29,7 +29,7 @@ namespace ae::designer {
 namespace {
 
 // Modal About dialog: logo, version, release date (the build date - release
-// builds are built at release time), description, project link, copyright.
+// builds are built at release time), description, copyright.
 void ShowAboutDialog(QWidget* parent) {
 	QDialog dlg(parent);
 	dlg.setWindowTitle(QStringLiteral("About audioEngine X"));
@@ -86,15 +86,7 @@ void ShowAboutDialog(QWidget* parent) {
 	desc->setWordWrap(true);
 	layout->addWidget(desc);
 
-	QLabel* link = new QLabel(
-		QStringLiteral("<a href=\"https://github.com/Quantamorph/audioEngineX\">"
-					   "github.com/Quantamorph/audioEngineX</a>"),
-		&dlg);
-	link->setAlignment(Qt::AlignCenter);
-	link->setOpenExternalLinks(true);
-	layout->addWidget(link);
-
-	QLabel* copyright = new QLabel(QStringLiteral("© 2026 Quantamorph"), &dlg);
+	QLabel* copyright = new QLabel(QStringLiteral("© 2026 audioEngine X Inc."), &dlg);
 	copyright->setAlignment(Qt::AlignCenter);
 	copyright->setStyleSheet("color:#8a8a8f; font-size:11px;");
 	layout->addWidget(copyright);
