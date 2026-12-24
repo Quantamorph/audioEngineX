@@ -3,14 +3,111 @@
 #include "AppMenuBar.h"
 
 #include <QAction>
+#include <QDate>
+#include <QDialog>
+#include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
-#include <QMessageBox>
+#include <QPainter>
+#include <QPixmap>
+#include <QPushButton>
+#include <QVBoxLayout>
 #include <QWidget>
+#include <QSvgRenderer>
 
 #include <algorithm>
 
+// App version for the About dialog. Set by CMake from AE_VERSION (release
+// tag) or PROJECT_VERSION; the fallback keeps any target that compiles this
+// file without the define building.
+#ifndef AE_APP_VERSION
+#define AE_APP_VERSION "1.1.14"
+#endif
+
 namespace ae::designer {
+
+namespace {
+
+// Modal About dialog: logo, version, release date (the build date - release
+// builds are built at release time), description, project link, copyright.
+void ShowAboutDialog(QWidget* parent) {
+	QDialog dlg(parent);
+	dlg.setWindowTitle(QStringLiteral("About audioEngine X"));
+	dlg.setMinimumWidth(400);
+
+	QVBoxLayout* layout = new QVBoxLayout(&dlg);
+	layout->setContentsMargins(28, 24, 28, 20);
+	layout->setSpacing(6);
+
+	// Logo mark (same AEX core resource as the window icon), centered at
+	// the top. Expanding width guarantees the label spans the dialog so
+	// the center alignment always takes effect.
+	QLabel* logo = new QLabel(&dlg);
+	logo->setAlignment(Qt::AlignCenter);
+	logo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+	{
+		QSvgRenderer renderer(QStringLiteral(":/assets/AEX_CORE.svg"));
+		if (renderer.isValid()) {
+			QPixmap pix(96, 96);
+			pix.fill(Qt::transparent);
+			QPainter p(&pix);
+			renderer.render(&p);
+			p.end();
+			logo->setPixmap(pix);
+		}
+	}
+	layout->addWidget(logo);
+
+	QLabel* title = new QLabel(QStringLiteral("audioEngine X"), &dlg);
+	title->setAlignment(Qt::AlignCenter);
+	title->setStyleSheet("font-size:20px; font-weight:bold; color:#1a1a1e;");
+	layout->addWidget(title);
+
+	QLabel* version = new QLabel(QStringLiteral("Version %1").arg(QStringLiteral(AE_APP_VERSION)), &dlg);
+	version->setAlignment(Qt::AlignCenter);
+	version->setStyleSheet("color:#55555c;");
+	layout->addWidget(version);
+
+	// __DATE__ is "Mmm dd yyyy" (day space-padded); simplified() collapses
+	// the padding so "MMM d yyyy" parses it. Falls back to the raw string.
+	const QString buildDate = QStringLiteral(__DATE__);
+	const QDate parsed = QDate::fromString(buildDate.simplified(), QStringLiteral("MMM d yyyy"));
+	const QString releaseDate = parsed.isValid() ? parsed.toString(QStringLiteral("MMMM d, yyyy")) : buildDate;
+	QLabel* date = new QLabel(QStringLiteral("Release date: %1").arg(releaseDate), &dlg);
+	date->setAlignment(Qt::AlignCenter);
+	date->setStyleSheet("color:#55555c;");
+	layout->addWidget(date);
+
+	QLabel* desc = new QLabel(
+		QStringLiteral("AI-powered audio plugin creation environment.\n"
+					   "Design, build and export VST3, CLAP, AAX, AU and Standalone plugins."),
+		&dlg);
+	desc->setAlignment(Qt::AlignCenter);
+	desc->setWordWrap(true);
+	layout->addWidget(desc);
+
+	QLabel* link = new QLabel(
+		QStringLiteral("<a href=\"https://github.com/Quantamorph/audioEngineX\">"
+					   "github.com/Quantamorph/audioEngineX</a>"),
+		&dlg);
+	link->setAlignment(Qt::AlignCenter);
+	link->setOpenExternalLinks(true);
+	layout->addWidget(link);
+
+	QLabel* copyright = new QLabel(QStringLiteral("© 2026 Quantamorph"), &dlg);
+	copyright->setAlignment(Qt::AlignCenter);
+	copyright->setStyleSheet("color:#8a8a8f; font-size:11px;");
+	layout->addWidget(copyright);
+
+	QPushButton* ok = new QPushButton(QStringLiteral("OK"), &dlg);
+	ok->setDefault(true);
+	QObject::connect(ok, &QPushButton::clicked, &dlg, &QDialog::accept);
+	layout->addWidget(ok);
+
+	dlg.exec();
+}
+
+} // namespace
 
 AppMenuBar::AppMenuBar(QMenuBar* bar, QObject* parent)
 	: QObject(parent) {
@@ -55,11 +152,8 @@ AppMenuBar::AppMenuBar(QMenuBar* bar, QObject* parent)
 
 	// ---- Help ----
 	QMenu* help = bar->addMenu("Help");
-	help->addAction("About audioEngine Designer", this, [this] {
-		QMessageBox::about(qobject_cast<QWidget*>(this->parent()), "About audioEngine Designer",
-						   "audioEngine Designer\n\n"
-						   "A reference host that drives the generation UI and "
-						   "persists a plugin project (.aeproj).");
+	help->addAction("About", this, [this] {
+		ShowAboutDialog(qobject_cast<QWidget*>(this->parent()));
 	});
 }
 
