@@ -4623,6 +4623,7 @@ END_FACTORY
 #include "AAX_IPropertyMap.h"
 #include "AAX_CEffectParameters.h"
 #include "AAX_CEffectGUI.h"
+#include "AAX_IViewContainer.h"
 #include "AAX_IMIDINode.h"
 #include "AAX_CParameter.h"
 #include "AAX_CBinaryTaperDelegate.h"
@@ -4686,8 +4687,8 @@ static AeDspState* AeAaxGetDspState(AeAaxContext* inst) {
 	if (it != sAeAaxDspStates.end()) return it->second;
 	AeDspState* state = new AeDspState();
 	for (int i = 0; i < kNumParams; ++i) state->params[i] = kParamDefaults[i];
-	state->analyzer.init(64);
-	state->meter.init(64);
+	state->analyzer.Init(2048, 44100.0);
+	state->meter.Reset();
 	sAeAaxDspStates[inst] = state;
 	return state;
 }
@@ -4900,6 +4901,8 @@ private:
 		if (i >= kNumParams) return;
 		auto* gui = static_cast<AeAaxGUI*>(ctx);
 		if (gui) {
+			if (AAX_IViewContainer* vc = gui->GetViewContainer())
+				vc->HandleParameterMouseDown(kParamNames[i], 0);
 			if (AAX_IEffectParameters* ep = gui->GetEffectParameters())
 				ep->TouchParameter(kParamNames[i]);
 		}
@@ -4908,6 +4911,8 @@ private:
 		if (i >= kNumParams) return;
 		auto* gui = static_cast<AeAaxGUI*>(ctx);
 		if (gui) {
+			if (AAX_IViewContainer* vc = gui->GetViewContainer())
+				vc->HandleParameterMouseUp(kParamNames[i], 0);
 			if (AAX_IEffectParameters* ep = gui->GetEffectParameters())
 				ep->ReleaseParameter(kParamNames[i]);
 		}
@@ -6042,30 +6047,30 @@ int AeRunInteractive() {
 	if (cfg.channels == 0) cfg.channels = kNumOutputs > 0 ? kNumOutputs : 2;
 	if (cfg.channels > 16) cfg.channels = 16;
 
-	AeAudioEngine engine;
-	engine.cfg = cfg;
-	engine.muted = cfg.muted;
-	engine.dsp.sampleRate = static_cast<double>(cfg.sampleRate);
-	engine.dsp.analyzer.Init(2048, static_cast<double>(cfg.sampleRate));
-	engine.dsp.meter.Reset();
+	auto engine = std::make_unique<AeAudioEngine>();
+	engine->cfg = cfg;
+	engine->muted = cfg.muted;
+	engine->dsp.sampleRate = static_cast<double>(cfg.sampleRate);
+	engine->dsp.analyzer.Init(2048, static_cast<double>(cfg.sampleRate));
+	engine->dsp.meter.Reset();
 	for (uint32_t i = 0; i < kNumParams; ++i)
-		engine.dsp.params[i] = static_cast<float>(kParamDefaults[i]);
+		engine->dsp.params[i] = static_cast<float>(kParamDefaults[i]);
 
 	AeMidiStub midi;
 
 	// Editor state bound to the live DSP.
-	AeEditorState editor;
-	editor.title = "@@PLUGIN_NAME@@";
-	editor.params.count = kNumParams;
-	editor.params.name = &AeLiveName;
-	editor.params.value = &AeLiveValue;
-	editor.params.minValue = &AeLiveMin;
-	editor.params.maxValue = &AeLiveMax;
-	editor.params.setValue = &AeLiveSet;
-	editor.params.spectrumBands = &AeLiveSpectrum;
-	editor.params.levels = &AeLiveLevels;
-	editor.params.assetPath = &AeAssetPathImpl;
-	editor.params.ctx = &engine.dsp;
+	auto editor = std::make_unique<AeEditorState>();
+	editor->title = "@@PLUGIN_NAME@@";
+	editor->params.count = kNumParams;
+	editor->params.name = &AeLiveName;
+	editor->params.value = &AeLiveValue;
+	editor->params.minValue = &AeLiveMin;
+	editor->params.maxValue = &AeLiveMax;
+	editor->params.setValue = &AeLiveSet;
+	editor->params.spectrumBands = &AeLiveSpectrum;
+	editor->params.levels = &AeLiveLevels;
+	editor->params.assetPath = &AeAssetPathImpl;
+	editor->params.ctx = &engine->dsp;
 
 #if defined(_WIN32)
 	// Parent window: settings bar at top, editor child below.
@@ -6161,16 +6166,16 @@ int AeRunInteractive() {
 								  CW_USEDEFAULT, CW_USEDEFAULT, 800, 500,
 								  nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
 	if (!parent) return 1;
-	SetWindowLongPtrW(parent, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&engine));
-	SetWindowLongPtrW(parent, GWLP_USERDATA + sizeof(void*), reinterpret_cast<LONG_PTR>(&editor));
-	if (!AeEditorCreateWindow(editor, parent)) {
+	SetWindowLongPtrW(parent, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(engine.get()));
+	SetWindowLongPtrW(parent, GWLP_USERDATA + sizeof(void*), reinterpret_cast<LONG_PTR>(editor.get()));
+	if (!AeEditorCreateWindow(*editor, parent)) {
 		DestroyWindow(parent);
 		return 1;
 	}
-	AeEditorResize(editor, 800, 500 - AeSettingsBar::kHeight);
-	if (editor.hwnd) SetWindowPos(editor.hwnd, nullptr, 0, AeSettingsBar::kHeight, 800, 500 - AeSettingsBar::kHeight, SWP_NOZORDER);
-	AeEditorShowWindow(editor, true);
-	if (!engine.Start()) {
+	AeEditorResize(*editor, 800, 500 - AeSettingsBar::kHeight);
+	if (editor->hwnd) SetWindowPos(editor->hwnd, nullptr, 0, AeSettingsBar::kHeight, 800, 500 - AeSettingsBar::kHeight, SWP_NOZORDER);
+	AeEditorShowWindow(*editor, true);
+	if (!engine->Start()) {
 		std::fprintf(stderr, "warning: audio device failed to start (editor only)\n");
 	}
 	MSG msg{};
@@ -6179,8 +6184,8 @@ int AeRunInteractive() {
 		DispatchMessageW(&msg);
 		midi.Poll();
 	}
-	engine.Stop();
-	AeEditorDestroyWindow(editor);
+	engine->Stop();
+	AeEditorDestroyWindow(*editor);
 	DestroyWindow(parent);
 	return 0;
 #elif defined(AE_EDITOR_MACOS)
@@ -6189,43 +6194,43 @@ int AeRunInteractive() {
 	// (Full Cocoa implementation via the scaffold's NSView glue.)
 	std::fprintf(stderr, "@@PLUGIN_NAME@@ standalone: interactive mode (macOS)\n");
 	std::fprintf(stderr, "Audio: %u Hz, %u ch, buffer %u\n", cfg.sampleRate, cfg.channels, cfg.bufferSize);
-	if (!engine.Start()) {
+	if (!engine->Start()) {
 		std::fprintf(stderr, "warning: audio device failed to start (editor only)\n");
 	}
 	// Editor window (no parent settings bar on macOS yet; use the editor
 	// window directly and log settings to stderr).
-	if (!AeEditorCreateWindow(editor, nullptr)) return 1;
-	AeEditorShowWindow(editor, true);
+	if (!AeEditorCreateWindow(*editor, nullptr)) return 1;
+	AeEditorShowWindow(*editor, true);
 	// Run the Cocoa run loop until the editor window closes.
 	// The scaffold's NSView handles events; we spin here.
 	// (A full NSWindow parent with settings bar is a future enhancement.)
-	engine.Stop();
-	AeEditorDestroyWindow(editor);
+	engine->Stop();
+	AeEditorDestroyWindow(*editor);
 	return 0;
 #elif defined(AE_EDITOR_LINUX_X11)
 	// Linux: X11 parent window + editor child. Settings bar drawn in parent.
 	std::fprintf(stderr, "@@PLUGIN_NAME@@ standalone: interactive mode (Linux)\n");
 	std::fprintf(stderr, "Audio: %u Hz, %u ch, buffer %u\n", cfg.sampleRate, cfg.channels, cfg.bufferSize);
-	if (!engine.Start()) {
+	if (!engine->Start()) {
 		std::fprintf(stderr, "warning: audio device failed to start (editor only)\n");
 	}
-	if (!AeEditorCreateWindow(editor, nullptr)) return 1;
-	AeEditorShowWindow(editor, true);
+	if (!AeEditorCreateWindow(*editor, nullptr)) return 1;
+	AeEditorShowWindow(*editor, true);
 	// The scaffold's X11 thread handles events; spin until killed.
 	// (A parent window with settings bar is a future enhancement.)
-	engine.Stop();
-	AeEditorDestroyWindow(editor);
+	engine->Stop();
+	AeEditorDestroyWindow(*editor);
 	return 0;
 #else
 	// No window system: headless fallback (audio only, no UI).
 	std::fprintf(stderr, "@@PLUGIN_NAME@@ standalone: no window system, audio only\n");
-	if (!engine.Start()) {
+	if (!engine->Start()) {
 		std::fprintf(stderr, "error: audio device failed to start\n");
 		return 1;
 	}
 	// Run audio for 10 seconds then exit (smoke test).
 	// In a real app this would run until the user quits.
-	engine.Stop();
+	engine->Stop();
 	return 0;
 #endif
 }

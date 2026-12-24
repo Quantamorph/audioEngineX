@@ -1137,6 +1137,23 @@ void TestAaxTemplateFixes() {
 					  "AAX: levels wired in GUI");
 				Check(s.find("params.spectrumBands") != std::string::npos,
 					  "AAX: spectrum wired in GUI");
+				Check(s.find("analyzer.Init(2048, 44100.0)") !=
+						  std::string::npos,
+					  "AAX: analyzer.Init (not init)");
+				Check(s.find("meter.Reset()") != std::string::npos,
+					  "AAX: meter.Reset (not init)");
+				Check(s.find("analyzer.init(") == std::string::npos,
+					  "AAX: no analyzer.init (lowercase)");
+				Check(s.find("meter.init(") == std::string::npos,
+					  "AAX: no meter.init (lowercase)");
+				Check(s.find("AAX_IViewContainer.h") != std::string::npos,
+					  "AAX: IViewContainer include for mouse forwarding");
+				Check(s.find("HandleParameterMouseDown") !=
+						  std::string::npos,
+					  "AAX: mouse down forwarded to host");
+				Check(s.find("HandleParameterMouseUp") !=
+						  std::string::npos,
+					  "AAX: mouse up forwarded to host");
 			}
 		}
 		// Scaffold inputs-null guard.
@@ -1238,6 +1255,12 @@ void TestStandaloneInteractive() {
 					  "standalone has offline runner");
 				Check(s.find("AeRunScreenshot") != std::string::npos,
 					  "standalone has screenshot runner");
+				Check(s.find("std::make_unique<AeAudioEngine>") !=
+						  std::string::npos,
+					  "standalone heap-allocates AeAudioEngine (no stack overflow)");
+				Check(s.find("std::make_unique<AeEditorState>") !=
+						  std::string::npos,
+					  "standalone heap-allocates AeEditorState");
 			}
 		}
 		// AGENTS.md must document the interactive app.
