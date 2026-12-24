@@ -1890,6 +1890,13 @@ END_FACTORY
 // note melody for synths) through the processor at its default parameters.
 // No audio device is opened.
 // ---------------------------------------------------------------------------
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
 namespace {
 
 struct AeExWavData {
@@ -2102,5 +2109,27 @@ int main(int argc, char** argv) {
 				AE_EX_NAME, outPath, sampleRate, channels, seconds);
 	return 0;
 }
+
+#if defined(_WIN32)
+// WinMain wrapper for GUI subsystem (WIN32_EXECUTABLE TRUE).
+// Forwards command-line arguments to main().
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+	int argc = 0;
+	LPWSTR* argvW = CommandLineToArgvW(GetCommandLineW(), &argc);
+	if (!argvW) return 1;
+	char** argv = new char*[argc + 1];
+	for (int i = 0; i < argc; ++i) {
+		const int len = WideCharToMultiByte(CP_UTF8, 0, argvW[i], -1, nullptr, 0, nullptr, nullptr);
+		argv[i] = new char[len];
+		WideCharToMultiByte(CP_UTF8, 0, argvW[i], -1, argv[i], len, nullptr, nullptr);
+	}
+	argv[argc] = nullptr;
+	const int rc = main(argc, argv);
+	for (int i = 0; i < argc; ++i) delete[] argv[i];
+	delete[] argv;
+	LocalFree(argvW);
+	return rc;
+}
+#endif
 
 #endif // AE_FORMAT_STANDALONE
