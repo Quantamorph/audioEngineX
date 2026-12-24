@@ -13,6 +13,13 @@
 #include "SetupPage.h"
 #include "SidebarWidget.h"
 
+// App version for the status-bar label (bottom-right). Set by CMake from
+// AE_VERSION (release tag) or PROJECT_VERSION; the fallback keeps any
+// target that compiles this file without the define building.
+#ifndef AE_APP_VERSION
+#define AE_APP_VERSION "1.1.14"
+#endif
+
 #include <ae/ai/AiPipeline.h>
 #include <ae/ai/FalImageProvider.h>
 #include <ae/core/File.h>
@@ -864,6 +871,11 @@ void MainWindow::BuildSidebar() {
 			[this](int i) { ShowPage(i); });
 	connect(sidebar_, &SidebarWidget::launchIdeRequested, this, &MainWindow::OnLaunchIde);
 	statusBar()->setStyleSheet("QStatusBar { background:transparent; color:#8a8a8f; }");
+	// Version label pinned to the bottom-right of the status bar: small and
+	// muted so it stays out of the way of the status messages on the left.
+	auto* versionLabel = new QLabel(QStringLiteral("v") + QStringLiteral(AE_APP_VERSION), this);
+	versionLabel->setStyleSheet("color:#8a8a8f; font-size:9px; padding-right:8px;");
+	statusBar()->addPermanentWidget(versionLabel);
 }
 
 void MainWindow::BuildDesignerPage() {

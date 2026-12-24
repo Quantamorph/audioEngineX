@@ -97,6 +97,15 @@ if(Qt6_FOUND)
 		app/resources.qrc
 	)
 	target_link_libraries(ae_designer_app PRIVATE ae::designer ae::ai Qt6::Widgets Qt6::Network Qt6::Svg)
+	# App version shown in the status bar (bottom-right). Release builds set
+	# AE_VERSION from the git tag (same source as the CPack archive name);
+	# local builds fall back to PROJECT_VERSION.
+	if(DEFINED ENV{AE_VERSION} AND NOT "$ENV{AE_VERSION}" STREQUAL "")
+		set(AE_APP_VERSION "$ENV{AE_VERSION}")
+	else()
+		set(AE_APP_VERSION "${PROJECT_VERSION}")
+	endif()
+	target_compile_definitions(ae_designer_app PRIVATE AE_APP_VERSION="${AE_APP_VERSION}")
 	set_target_properties(ae_designer_app PROPERTIES AUTORCC ON)
 	# GUI subsystem on Windows: end users get no console window. Developers
 	# set AE_DESIGNER_CONSOLE=1 to attach a terminal (see app/main.cpp).
@@ -182,6 +191,7 @@ if(Qt6_FOUND)
 		)
 		target_include_directories(ae_designer_test_qt_app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/app)
 		target_link_libraries(ae_designer_test_qt_app PRIVATE ae::designer ae::ai Qt6::Widgets Qt6::Network Qt6::Svg)
+		target_compile_definitions(ae_designer_test_qt_app PRIVATE AE_APP_VERSION="${AE_APP_VERSION}")
 		set_target_properties(ae_designer_test_qt_app PROPERTIES AUTORCC ON)
 		# Qt DLLs must be on PATH at runtime; prepend the Qt bin dir for the test.
 		# Qt6_DIR is <prefix>/lib/cmake/Qt6; bin is ../../.. relative to it.
@@ -231,6 +241,7 @@ if(Qt6_FOUND)
 		)
 		target_include_directories(ae_designer_test_qtest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/app)
 		target_link_libraries(ae_designer_test_qtest PRIVATE ae::designer ae::ai Qt6::Widgets Qt6::Network Qt6::Svg Qt6::Test)
+		target_compile_definitions(ae_designer_test_qtest PRIVATE AE_APP_VERSION="${AE_APP_VERSION}")
 		set_target_properties(ae_designer_test_qtest PROPERTIES AUTORCC ON)
 		add_test(NAME ae_designer_test_qtest COMMAND ae_designer_test_qtest)
 		set_tests_properties(ae_designer_test_qtest PROPERTIES
