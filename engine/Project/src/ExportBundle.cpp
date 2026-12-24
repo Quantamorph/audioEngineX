@@ -4693,6 +4693,30 @@ static AeDspState* AeAaxGetDspState(AeAaxContext* inst) {
 	return state;
 }
 
+static void AeAaxReleaseDspState(AeAaxContext* inst) {
+	std::lock_guard<std::mutex> lock(sAeAaxDspMutex);
+	auto it = sAeAaxDspStates.find(inst);
+	if (it != sAeAaxDspStates.end()) {
+		delete it->second;
+		sAeAaxDspStates.erase(it);
+	}
+	if (sAeAaxActiveDsp && sAeAaxDspStates.find(inst) == sAeAaxDspStates.end()) {
+		// Active pointer may dangle if it pointed to the deleted state.
+		// It will be reset on next process call.
+		sAeAaxActiveDsp = nullptr;
+	}
+}
+
+AAX_Result AAX_CALLBACK AeAaxInit(AeAaxContext* inst) {
+	(void)AeAaxGetDspState(inst);
+	return AAX_SUCCESS;
+}
+
+AAX_Result AAX_CALLBACK AeAaxTerminate(AeAaxContext* inst) {
+	AeAaxReleaseDspState(inst);
+	return AAX_SUCCESS;
+}
+
 void AAX_CALLBACK AeAaxProcess(AeAaxContext* const inInstancesBegin[],
 							   const void* inInstancesEnd) {
 	for (AeAaxContext* const* walk = inInstancesBegin;
@@ -4968,6 +4992,8 @@ void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc) {
 	err = properties->AddProperty(AAX_eProperty_OutputStemFormat, @@AAX_STEM_OUT@@);
 	err = properties->AddProperty(AAX_eProperty_PlugInID_Native, kAaxPlugInIdNative);
 	err = properties->AddProperty(AAX_eProperty_PlugInID_AudioSuite, kAaxPlugInIdAudioSuite);
+	err = outDesc->AddInitProc(AeAaxInit);
+	err = outDesc->AddTerminateProc(AeAaxTerminate);
 	err = outDesc->AddProcessProc_Native(AeAaxProcess, properties);
 }
 

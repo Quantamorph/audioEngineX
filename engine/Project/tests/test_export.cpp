@@ -1154,6 +1154,16 @@ void TestAaxTemplateFixes() {
 				Check(s.find("HandleParameterMouseUp") !=
 						  std::string::npos,
 					  "AAX: mouse up forwarded to host");
+				Check(s.find("AeAaxInit") != std::string::npos,
+					  "AAX: init proc for DSP state");
+				Check(s.find("AeAaxTerminate") != std::string::npos,
+					  "AAX: terminate proc for DSP state cleanup");
+				Check(s.find("AeAaxReleaseDspState") != std::string::npos,
+					  "AAX: DSP state release helper");
+				Check(s.find("AddInitProc") != std::string::npos,
+					  "AAX: AddInitProc registered");
+				Check(s.find("AddTerminateProc") != std::string::npos,
+					  "AAX: AddTerminateProc registered");
 			}
 		}
 		// Scaffold inputs-null guard.
