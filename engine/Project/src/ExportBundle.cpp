@@ -6376,16 +6376,16 @@ int AeRunOffline(const char* inPath, const char* outPath) {
 }
 
 int AeRunScreenshot(const char* path) {
-	AeEditorState st;
-	st.title = "@@PLUGIN_NAME@@";
-	st.params.count = kNumParams;
-	st.params.name = &AeShotName;
-	st.params.value = &AeShotValue;
-	st.params.minValue = &AeShotMin;
-	st.params.maxValue = &AeShotMax;
-	st.params.setValue = &AeShotSet;
-	st.params.assetPath = &AeAssetPathImpl;
-	const bool ok = AeEditorRenderOffscreen(st, path);
+	auto st = std::make_unique<AeEditorState>();
+	st->title = "@@PLUGIN_NAME@@";
+	st->params.count = kNumParams;
+	st->params.name = &AeShotName;
+	st->params.value = &AeShotValue;
+	st->params.minValue = &AeShotMin;
+	st->params.maxValue = &AeShotMax;
+	st->params.setValue = &AeShotSet;
+	st->params.assetPath = &AeAssetPathImpl;
+	const bool ok = AeEditorRenderOffscreen(*st, path);
 	std::printf("@@PLUGIN_NAME@@ editor screenshot: %s -> %s\n",
 				ok ? "ok" : "FAILED", path);
 	return ok ? 0 : 1;
