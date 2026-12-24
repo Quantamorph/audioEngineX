@@ -1879,12 +1879,15 @@ void MainWindow::OnLaunchIde() {
 	} else if (ide.id == QStringLiteral("vscode")) {
 		EnsureVsCodeExtensions(exe);
 		// Open the .code-workspace file so VS Code shows THIS project, not
-		// whatever workspace was open last.
+		// whatever workspace was open last. --reuse-window focuses the
+		// existing window (preserving Copilot chat sessions) instead of
+		// opening a new window with a fresh session context.
 		const QString ws = dir + QStringLiteral("/") +
 						   Qs(controller_.GetProject().description.name) +
 						   QStringLiteral(".code-workspace");
 		started = QProcess::startDetached(
-			exe, QStringList() << (QFileInfo::exists(ws) ? ws : dir));
+			exe, QStringList() << QStringLiteral("--reuse-window")
+							   << (QFileInfo::exists(ws) ? ws : dir));
 	} else if (ide.id == QStringLiteral("xcode")) {
 		// Xcode cannot open a CMake folder: configure first so a real
 		// .xcodeproj exists, then open it.
