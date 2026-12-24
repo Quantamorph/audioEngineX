@@ -5566,6 +5566,10 @@ extern "C" void* AeAUFactory(void* inComponentInstanceStorage) {
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#include <shellapi.h> // CommandLineToArgvW for WinMain
+#endif
+
 #if defined(__has_include)
 #	if __has_include("miniaudio.h")
 #		define AE_HAS_MINIAUDIO 1
@@ -6426,6 +6430,33 @@ int main(int argc, char** argv) {
 	// Default: interactive app.
 	return AeRunInteractive();
 }
+
+#if defined(_WIN32)
+// WinMain entry point for WIN32_EXECUTABLE (GUI subsystem, no console window).
+// Forwards to main() with parsed command-line arguments.
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+	int argc = 0;
+	LPWSTR* argvW = CommandLineToArgvW(GetCommandLineW(), &argc);
+	if (!argvW) return 1;
+	std::vector<std::string> args;
+	std::vector<char*> argv;
+	args.reserve(static_cast<size_t>(argc));
+	argv.reserve(static_cast<size_t>(argc) + 1);
+	for (int i = 0; i < argc; ++i) {
+		const int len = WideCharToMultiByte(CP_UTF8, 0, argvW[i], -1,
+											nullptr, 0, nullptr, nullptr);
+		args.emplace_back(static_cast<size_t>(len > 0 ? len : 1), '\0');
+		if (len > 0)
+			WideCharToMultiByte(CP_UTF8, 0, argvW[i], -1,
+								args.back().data(), len, nullptr, nullptr);
+		argv.push_back(args.back().data());
+	}
+	argv.push_back(nullptr);
+	const int rc = main(argc, argv.data());
+	LocalFree(argvW);
+	return rc;
+}
+#endif
 
 #endif // AE_FORMAT_STANDALONE
 )AEPLUG";

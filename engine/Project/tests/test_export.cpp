@@ -1261,6 +1261,8 @@ void TestStandaloneInteractive() {
 				Check(s.find("std::make_unique<AeEditorState>") !=
 						  std::string::npos,
 					  "standalone heap-allocates AeEditorState");
+				Check(s.find("WinMain") != std::string::npos,
+					  "standalone has WinMain for WIN32_EXECUTABLE (no console window)");
 			}
 		}
 		// AGENTS.md must document the interactive app.
@@ -1277,6 +1279,16 @@ void TestStandaloneInteractive() {
 					  "AGENTS.md documents --offline");
 				Check(s.find("--screenshot") != std::string::npos,
 					  "AGENTS.md documents --screenshot");
+			}
+		}
+		// AEPlugin.cmake must build Standalone as GUI-subsystem (no console window).
+		const Path aeplugin = dir.Child("cmake").Child("AEPlugin.cmake");
+		if (File::Exists(aeplugin)) {
+			auto text = File::ReadAllText(aeplugin);
+			if (text) {
+				const std::string s = text.Value().Std();
+				Check(s.find("WIN32_EXECUTABLE") != std::string::npos,
+					  "AEPlugin.cmake sets WIN32_EXECUTABLE for standalone (no console window)");
 			}
 		}
 	}

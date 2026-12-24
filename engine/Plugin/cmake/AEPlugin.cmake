@@ -1038,7 +1038,8 @@ function(ae_plugin_add_format_targets target formats bundle_root)
 					endif()
 					set_target_properties(${target}_standalone PROPERTIES
 						OUTPUT_NAME "${AE_PLUGIN_NAME}"
-						RUNTIME_OUTPUT_DIRECTORY "${bundle_root}")
+						RUNTIME_OUTPUT_DIRECTORY "${bundle_root}"
+						WIN32_EXECUTABLE TRUE)
 					# Multi-config generators append the configuration name to
 					# RUNTIME_OUTPUT_DIRECTORY; pin every config to bundles/.
 					if(CMAKE_CONFIGURATION_TYPES)
