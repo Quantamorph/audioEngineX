@@ -874,7 +874,7 @@ void MainWindow::BuildSidebar() {
 	// Version label pinned to the bottom-right of the status bar: small and
 	// muted so it stays out of the way of the status messages on the left.
 	auto* versionLabel = new QLabel(QStringLiteral("v") + QStringLiteral(AE_APP_VERSION), this);
-	versionLabel->setStyleSheet("color:#8a8a8f; font-size:18px; padding-right:24px; padding-bottom:8px;");
+	versionLabel->setStyleSheet("color:#8a8a8f; font-size:12px; padding-right:24px; padding-bottom:8px;");
 	statusBar()->addPermanentWidget(versionLabel);
 }
 
