@@ -63,6 +63,10 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\bin\{#MyAppExeName}"; Tasks
 ; Runtime-created asset library folders next to the exe (empty when the
 ; app never generated assets there) - Inno only removes tracked files.
 Type: filesandordirs; Name: "{app}\bin\UI Generation"
+; Pre-rename exe (<= 1.1.14): the app is now audioEngineX.exe. Inno runs
+; the old uninstaller before an upgrade, so this removes the stale exe
+; on both uninstall and upgrade. Harmless when the file is absent.
+Type: files; Name: "{app}\bin\ae_designer_app.exe"
 
 [Run]
 Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "Installing Microsoft Visual C++ Runtime..."; Flags: waituntilterminated
