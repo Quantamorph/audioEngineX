@@ -6078,6 +6078,7 @@ int AeRunInteractive() {
 	if (!classRegistered) {
 		WNDCLASSEXW wc{};
 		wc.cbSize = sizeof(wc);
+		wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
 		wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
 			auto* eng = reinterpret_cast<AeAudioEngine*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 			auto* ed = reinterpret_cast<AeEditorState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA + sizeof(void*)));
