@@ -18,7 +18,7 @@
 #endif
 
 #define MyAppName "audioEngine X"
-#define MyAppExeName "ae_designer_app.exe"
+#define MyAppExeName "audioEngineX.exe"
 
 [Setup]
 ; Fixed AppId GUID - do not change after first release (used for upgrades).

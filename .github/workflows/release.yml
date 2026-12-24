@@ -113,7 +113,7 @@ jobs:
       - name: Deploy Qt runtime (windeployqt)
         shell: pwsh
         run: |
-          & "$env:QT_DIR\bin\windeployqt.exe" --release --no-translations --dir "$PWD\packaging\windows\stage\bin" "$PWD\packaging\windows\stage\bin\ae_designer_app.exe"
+          & "$env:QT_DIR\bin\windeployqt.exe" --release --no-translations --dir "$PWD\packaging\windows\stage\bin" "$PWD\packaging\windows\stage\bin\audioEngineX.exe"
           if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
           Get-ChildItem packaging\windows\stage\bin\platforms
 

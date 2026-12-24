@@ -938,7 +938,7 @@ String AiInstructionsMd(const ExportRequest& req,
 	s += "   view it to map numbers to controls. Tool location:\n";
 	s += "   `tools/ae_ui_slice` in this project folder (copied at\n";
 	s += "   export; `.exe` on Windows); otherwise next to the Designer\n";
-	s += "   app (same `bin/` as `ae_designer_app` - search the\n";
+	s += "   app (same `bin/` as `audioEngineX` - search the\n";
 	s += "   audioEngine repo recursively for `ae_ui_slice*`). The\n";
 	s += "   Designer's Review\n";
 	s += "   Slices -> Re-slice button also runs it. If unavailable,\n";

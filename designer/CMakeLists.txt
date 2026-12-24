@@ -106,7 +106,9 @@ if(Qt6_FOUND)
 		set(AE_APP_VERSION "${PROJECT_VERSION}")
 	endif()
 	target_compile_definitions(ae_designer_app PRIVATE AE_APP_VERSION="${AE_APP_VERSION}")
-	set_target_properties(ae_designer_app PROPERTIES AUTORCC ON)
+	# The installed exe is audioEngineX.exe (target name stays ae_designer_app
+	# so all target_* commands keep working).
+	set_target_properties(ae_designer_app PROPERTIES AUTORCC ON OUTPUT_NAME "audioEngineX")
 	# GUI subsystem on Windows: end users get no console window. Developers
 	# set AE_DESIGNER_CONSOLE=1 to attach a terminal (see app/main.cpp).
 	set_target_properties(ae_designer_app PROPERTIES WIN32_EXECUTABLE ON)
@@ -156,7 +158,7 @@ if(Qt6_FOUND)
 		get_filename_component(_ae_qt_bin_dir "${Qt6Core_DIR}/../../../bin" ABSOLUTE)
 		install(CODE "
 			if(EXISTS \"${_ae_qt_bin_dir}/windeployqt.exe\")
-				execute_process(COMMAND \"${_ae_qt_bin_dir}/windeployqt.exe\" --release --no-translations --dir \"\${CMAKE_INSTALL_PREFIX}/bin\" \"\${CMAKE_INSTALL_PREFIX}/bin/ae_designer_app.exe\")
+				execute_process(COMMAND \"${_ae_qt_bin_dir}/windeployqt.exe\" --release --no-translations --dir \"\${CMAKE_INSTALL_PREFIX}/bin\" \"\${CMAKE_INSTALL_PREFIX}/bin/audioEngineX.exe\")
 			endif()
 		")
 	endif()
