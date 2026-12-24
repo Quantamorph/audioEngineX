@@ -4707,13 +4707,18 @@ static void AeAaxReleaseDspState(AeAaxContext* inst) {
 	}
 }
 
-AAX_Result AAX_CALLBACK AeAaxInit(AeAaxContext* inst) {
-	(void)AeAaxGetDspState(inst);
-	return AAX_SUCCESS;
-}
-
-AAX_Result AAX_CALLBACK AeAaxTerminate(AeAaxContext* inst) {
-	AeAaxReleaseDspState(inst);
+int32_t AAX_CALLBACK AeAaxInstanceInit(const AeAaxContext* inInstanceContextPtr,
+									   AAX_EComponentInstanceInitAction iAction) {
+	AeAaxContext* inst = const_cast<AeAaxContext*>(inInstanceContextPtr);
+	switch (iAction) {
+	case AAX_eComponentInstanceInitAction_AddingNewInstance:
+	case AAX_eComponentInstanceInitAction_ResetInstance:
+		(void)AeAaxGetDspState(inst);
+		break;
+	case AAX_eComponentInstanceInitAction_RemovingInstance:
+		AeAaxReleaseDspState(inst);
+		break;
+	}
 	return AAX_SUCCESS;
 }
 
@@ -4992,9 +4997,7 @@ void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc) {
 	err = properties->AddProperty(AAX_eProperty_OutputStemFormat, @@AAX_STEM_OUT@@);
 	err = properties->AddProperty(AAX_eProperty_PlugInID_Native, kAaxPlugInIdNative);
 	err = properties->AddProperty(AAX_eProperty_PlugInID_AudioSuite, kAaxPlugInIdAudioSuite);
-	err = outDesc->AddInitProc(AeAaxInit);
-	err = outDesc->AddTerminateProc(AeAaxTerminate);
-	err = outDesc->AddProcessProc_Native(AeAaxProcess, properties);
+	err = outDesc->AddProcessProc_Native(AeAaxProcess, properties, AeAaxInstanceInit);
 }
 
 } // namespace

@@ -1154,16 +1154,23 @@ void TestAaxTemplateFixes() {
 				Check(s.find("HandleParameterMouseUp") !=
 						  std::string::npos,
 					  "AAX: mouse up forwarded to host");
-				Check(s.find("AeAaxInit") != std::string::npos,
-					  "AAX: init proc for DSP state");
-				Check(s.find("AeAaxTerminate") != std::string::npos,
-					  "AAX: terminate proc for DSP state cleanup");
+				Check(s.find("AeAaxInstanceInit") != std::string::npos,
+					  "AAX: instance init callback for DSP state");
 				Check(s.find("AeAaxReleaseDspState") != std::string::npos,
 					  "AAX: DSP state release helper");
-				Check(s.find("AddInitProc") != std::string::npos,
-					  "AAX: AddInitProc registered");
-				Check(s.find("AddTerminateProc") != std::string::npos,
-					  "AAX: AddTerminateProc registered");
+				Check(s.find("AAX_eComponentInstanceInitAction_AddingNewInstance") !=
+						  std::string::npos,
+					  "AAX: AddingNewInstance action handled");
+				Check(s.find("AAX_eComponentInstanceInitAction_RemovingInstance") !=
+						  std::string::npos,
+					  "AAX: RemovingInstance action handled");
+				Check(s.find("AddProcessProc_Native(AeAaxProcess, properties, AeAaxInstanceInit)") !=
+						  std::string::npos,
+					  "AAX: instance init passed to AddProcessProc_Native");
+				Check(s.find("AddInitProc") == std::string::npos,
+					  "AAX: no AddInitProc (does not exist in SDK)");
+				Check(s.find("AddTerminateProc") == std::string::npos,
+					  "AAX: no AddTerminateProc (does not exist in SDK)");
 			}
 		}
 		// Scaffold inputs-null guard.
