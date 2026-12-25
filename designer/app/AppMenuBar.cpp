@@ -29,7 +29,7 @@ namespace ae::designer {
 namespace {
 
 // Modal About dialog: logo, version, release date (the build date - release
-// builds are built at release time), description, copyright.
+// builds are built at release time), description, website, copyright.
 void ShowAboutDialog(QWidget* parent) {
 	QDialog dlg(parent);
 	dlg.setWindowTitle(QStringLiteral("About audioEngine X"));
@@ -85,6 +85,11 @@ void ShowAboutDialog(QWidget* parent) {
 	desc->setAlignment(Qt::AlignCenter);
 	desc->setWordWrap(true);
 	layout->addWidget(desc);
+
+	QLabel* website = new QLabel(QStringLiteral("<a href=\"https://www.audioenginex.com\">www.audioenginex.com</a>"), &dlg);
+	website->setAlignment(Qt::AlignCenter);
+	website->setOpenExternalLinks(true);
+	layout->addWidget(website);
 
 	QLabel* copyright = new QLabel(QStringLiteral("© 2026 audioEngine X Inc."), &dlg);
 	copyright->setAlignment(Qt::AlignCenter);
