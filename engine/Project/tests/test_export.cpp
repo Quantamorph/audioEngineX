@@ -1312,6 +1312,76 @@ void TestStandaloneInteractive() {
 	File::RemoveAll(dir);
 }
 
+void TestLiveDspWiring() {
+	// liveDsp must be wired in every wrapper, and the scaffold must
+	// provide per-instance live storage + peak-hold state.
+	Path dir = File::TempDirectory().Value().Child("ae_export_live_dsp");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "live-dsp export ok");
+	if (r) {
+		// Scaffold: liveDsp callback, live storage, peak-hold.
+		const Path scaffold = dir.Child("source").Child("PluginEntry.cpp");
+		Check(File::Exists(scaffold), "scaffold exists");
+		if (File::Exists(scaffold)) {
+			auto text = File::ReadAllText(scaffold);
+			if (text) {
+				const std::string s = text.Value().Std();
+				Check(s.find("liveDsp") != std::string::npos,
+					  "scaffold declares liveDsp callback");
+				Check(s.find("std::atomic<float> live[4]") != std::string::npos,
+					  "scaffold has per-instance live storage");
+				Check(s.find("AePeakHoldState") != std::string::npos,
+					  "scaffold has AePeakHoldState");
+				Check(s.find("AeEditorUpdatePeakHold") != std::string::npos,
+					  "scaffold has peak-hold update");
+				Check(s.find("AePeakHoldState peakHold") != std::string::npos,
+					  "scaffold editor state holds peak-hold");
+			}
+		}
+		// Every wrapper must wire params.liveDsp.
+		const char* wrappers[] = {"PluginEntry_CLAP.cpp", "PluginEntry_VST3.cpp",
+								  "PluginEntry_AAX.cpp", "PluginEntry_AU.cpp",
+								  "PluginEntry_Standalone.cpp"};
+		for (const char* w : wrappers) {
+			const Path p = dir.Child("source").Child(w);
+			Check(File::Exists(p), "wrapper exists");
+			if (File::Exists(p)) {
+				auto text = File::ReadAllText(p);
+				if (text) {
+					const std::string s = text.Value().Std();
+					Check(s.find("params.liveDsp") != std::string::npos,
+						  "wrapper wires liveDsp");
+				}
+			}
+		}
+		// VST3 needs the LiveDsp accessor on AePlugin.
+		const Path vst3 = dir.Child("source").Child("PluginEntry_VST3.cpp");
+		if (File::Exists(vst3)) {
+			auto text = File::ReadAllText(vst3);
+			if (text) {
+				const std::string s = text.Value().Std();
+				Check(s.find("LiveDsp()") != std::string::npos,
+					  "VST3 has LiveDsp accessor");
+			}
+		}
+		// AGENTS.md must document the multi-instance contract.
+		const Path agents = dir.Child("AGENTS.md");
+		if (File::Exists(agents)) {
+			auto text = File::ReadAllText(agents);
+			if (text) {
+				const std::string s = text.Value().Std();
+				Check(s.find("liveDsp") != std::string::npos,
+					  "AGENTS.md documents liveDsp");
+				Check(s.find("peakHold") != std::string::npos,
+					  "AGENTS.md documents peak-hold");
+			}
+		}
+	}
+	File::RemoveAll(dir);
+}
+
 int main() {
 	TestExportWritesBundle();
 	TestExportParamRanges();
@@ -1329,6 +1399,7 @@ int main() {
 	TestAaxTemplateFixes();
 	TestWrapperBackup();
 	TestStandaloneInteractive();
+	TestLiveDspWiring();
 
 	if (g_failures != 0) {
 		std::printf("%d test(s) failed\n", g_failures);

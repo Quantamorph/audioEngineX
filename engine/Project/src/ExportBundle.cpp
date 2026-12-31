@@ -726,6 +726,18 @@ String AiInstructionsMd(const ExportRequest& req,
 	s += "  In the SDK, `ae::dsp::Biquad` provides Lowpass/Highpass/\n";
 	s += "  Bandpass/Notch/Allpass/Peaking/LowShelf/HighShelf (RBJ) plus\n";
 	s += "  `MagnitudeResponse(freqHz)` for drawing summed EQ curves.\n";
+	s += "- **Multi-instance live animation** (`liveDsp`): custom editor\n";
+	s += "  animation (needles, custom meters) must read per-instance\n";
+	s += "  values, never process-global atomics - with 2+ instances in\n";
+	s += "  a host, globals make every editor follow whichever instance\n";
+	s += "  wrote last. Write animation values from `AeProcessAudio()`\n";
+	s += "  into `AeDspState::live[]` (or your own atomic fields on\n";
+	s += "  `AeDspState`) and read them in the editor via\n";
+	s += "  `AeEditorParams::liveDsp` (wired in every wrapper; AAX\n";
+	s += "  returns the last-processed instance - the AAX GUI cannot\n";
+	s += "  resolve its own instance context). Peak-hold meter state\n";
+	s += "  lives in `AeEditorState::peakHold` (per editor) - never in\n";
+	s += "  globals.\n";
 	s += "- **Editor scaffold** (`PaintAeEditor`, `AeEditorCanvas`,\n";
 	s += "  `AeEditorState`): see the Editor section below.\n";
 	s += "- **CLAP entry** (`AE_FORMAT_CLAP`): descriptor, audio/note ports,\n";
@@ -765,7 +777,9 @@ String AiInstructionsMd(const ExportRequest& req,
 	s += "  meter ballistics run on the GUI thread in `Process()` - never\n";
 	s += "  in `process()`. Draw your EQ response curve over the spectrum\n";
 	s += "  via the `overlay` callback in `AeEditorParams` (geometry:\n";
-	s += "  `AeSpectrumRect`). LUFS/true-peak metering is not included.\n";
+	s += "  `AeSpectrumRect`). Meters include peak-hold ticks (1 s hold,\n";
+	s += "  20 dB/s fall; state in `AeEditorState::peakHold`).\n";
+	s += "  LUFS/true-peak metering is not included.\n";
 	s += "- **Windows**: real embedded window (HWND child, GDI replay,\n";
 	s += "  double-buffered). CLAP hosts use `clap.gui` (win32 API); VST3\n";
 	s += "  hosts use `IPlugView` (`createView(\"editor\")`) plus\n";
@@ -1827,6 +1841,9 @@ struct AeKnobHit {
 	uint32_t param = 0;
 };
 
+// Forward declaration: AeDspState is defined with the DSP section below.
+struct AeDspState;
+
 // Parameter access for the editor. Values are real-world (denormalized);
 // the editor converts to/from normalized for knob angles and dragging.
 struct AeEditorParams {
@@ -1845,6 +1862,11 @@ struct AeEditorParams {
 	// levels returns display peak/RMS (linear) for L/R meters.
 	void (*levels)(void* ctx, float* peakL, float* peakR, float* rmsL,
 				   float* rmsR) = nullptr;
+	// liveDsp returns THIS instance's AeDspState for per-instance live
+	// animation values (needle phase, custom meters). Multi-instance
+	// safe: each editor reads its own instance, never shared globals.
+	// Optional; null = no per-instance live state.
+	const AeDspState* (*liveDsp)(void* ctx) = nullptr;
 	// overlay draws custom content (e.g. an EQ response curve) over the
 	// spectrum area; use AeSpectrumRect() for its geometry.
 	void (*overlay)(void* ctx, AeEditorCanvas& c, int w, int h) = nullptr;
@@ -1893,12 +1915,53 @@ inline int AeEditorHitTest(const std::vector<AeKnobHit>& hits, float x,
 	return -1;
 }
 
+// Peak-hold ballistics for the L/R meters: hold the peak for 1 s, then
+// fall at 20 dB/s. State lives in AeEditorState (per editor), never in
+// globals, so multiple editors never fight over one hold value.
+struct AePeakHoldState {
+	float holdDbL = -60.0f;
+	float holdDbR = -60.0f;
+	int64_t peakMsL = 0;
+	int64_t peakMsR = 0;
+	int64_t lastMs = 0;
+};
+
+inline int64_t AeEditorNowMs() {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(
+			   std::chrono::steady_clock::now().time_since_epoch())
+		.count();
+}
+
+inline void AeEditorUpdatePeakHold(AePeakHoldState& s, float peakL,
+								   float peakR) {
+	const int64_t nowMs = AeEditorNowMs();
+	auto dbOf = [](float v) {
+		const float db = v > 1.0e-4f ? 20.0f * std::log10(v) : -60.0f;
+		return db < -60.0f ? -60.0f : db;
+	};
+	auto update = [&](float& holdDb, int64_t& peakMs, float peak) {
+		const float db = dbOf(peak);
+		if (db > holdDb) {
+			holdDb = db;
+			peakMs = nowMs;
+		} else if (nowMs - peakMs > 1000) {
+			holdDb -= static_cast<float>(nowMs - s.lastMs) * 0.02f;
+			if (holdDb < db) holdDb = db;
+			if (holdDb < -60.0f) holdDb = -60.0f;
+		}
+	};
+	update(s.holdDbL, s.peakMsL, peakL);
+	update(s.holdDbR, s.peakMsR, peakR);
+	s.lastMs = nowMs;
+}
+
 // Default scaffold UI: dark panel, title, one knob per parameter (drag
 // vertically or use the mouse wheel). Replace this body with custom
 // drawing (curves, meters, artwork) for a real plugin interface.
 inline void PaintAeEditor(AeEditorCanvas& c, int w, int h, const char* title,
 						  const AeEditorParams& p,
-						  std::vector<AeKnobHit>* hits) {
+						  std::vector<AeKnobHit>* hits,
+						  AePeakHoldState* peakHold = nullptr) {
 	c.Clear();
 	if (hits) hits->clear();
 
@@ -2028,6 +2091,21 @@ inline void PaintAeEditor(AeEditorCanvas& c, int w, int h, const char* title,
 		};
 		drawMeter(static_cast<float>(w) - 64.0f, peakL, rmsL);
 		drawMeter(static_cast<float>(w) - 40.0f, peakR, rmsR);
+		if (peakHold) {
+			const AeColor holdColor{255, 220, 120, 255};
+			auto holdY = [&](float holdDb) {
+				float frac = (holdDb + 60.0f) / 60.0f;
+				if (frac < 0.0f) frac = 0.0f;
+				if (frac > 1.0f) frac = 1.0f;
+				return meterBottom - frac * meterH;
+			};
+			if (peakHold->holdDbL > -59.0f)
+				c.FillRect(static_cast<float>(w) - 64.0f,
+						   holdY(peakHold->holdDbL), 14.0f, 2.0f, holdColor);
+			if (peakHold->holdDbR > -59.0f)
+				c.FillRect(static_cast<float>(w) - 40.0f,
+						   holdY(peakHold->holdDbR), 14.0f, 2.0f, holdColor);
+		}
 		c.DrawText(static_cast<float>(w) - 60.0f,
 				   static_cast<float>(h) - 8.0f, "L", 11.0f, value);
 		c.DrawText(static_cast<float>(w) - 36.0f,
@@ -2112,6 +2190,7 @@ struct AeEditorState {
 	int dragParam = -1;
 	int dragStartY = 0;
 	double dragStartNorm = 0.0;
+	AePeakHoldState peakHold;
 };
 
 // Platform glue implemented below per OS (window creation, repaint
@@ -2124,7 +2203,13 @@ inline void AeEditorShowWindow(AeEditorState& st, bool show);
 // Shared input handling: every platform glue translates native events
 // into these calls (canvas coordinates, y down, origin top-left).
 inline void AeEditorRecordPaint(AeEditorState& st, int w, int h) {
-	PaintAeEditor(st.canvas, w, h, st.title, st.params, &st.hits);
+	if (st.params.levels) {
+		float peakL = 0.0f, peakR = 0.0f, rmsL = 0.0f, rmsR = 0.0f;
+		st.params.levels(st.params.ctx, &peakL, &peakR, &rmsL, &rmsR);
+		AeEditorUpdatePeakHold(st.peakHold, peakL, peakR);
+	}
+	PaintAeEditor(st.canvas, w, h, st.title, st.params, &st.hits,
+				  &st.peakHold);
 }
 
 inline bool AeEditorMouseDown(AeEditorState& st, float x, float y) {
@@ -3499,6 +3584,11 @@ struct AeDspState {
 	double sampleRate = 44100.0;
 	float params[kNumParams > 0 ? kNumParams : 1] = {};
 	bool bypass = false;
+	// Per-instance live animation values: user DSP writes these in
+	// AeProcessAudio(), the editor reads them via
+	// AeEditorParams::liveDsp. Multi-instance safe (no shared
+	// globals). Add your own named atomics here if you need more.
+	std::atomic<float> live[4]{};
 };
 
 // Template DSP: first parameter = linear gain. Synths render the template
@@ -3995,6 +4085,10 @@ bool GuiCreate(const clap_plugin_t* plugin, const char* api, bool is_floating) {
 	st->params.setValue = &EdSetValue;
 	st->params.spectrumBands = &EdSpectrum;
 	st->params.levels = &EdLevels;
+	st->params.liveDsp = [](void* ctx) -> const AeDspState* {
+		auto* i = static_cast<Instance*>(ctx);
+		return i ? &i->dsp : nullptr;
+	};
 	st->params.assetPath = &AeAssetPathImpl;
 	st->params.ctx = inst;
 	if (!AeEditorCreateWindow(*st, nullptr)) {
@@ -4409,6 +4503,7 @@ public:
 		*rmsL = dsp_.meter.rmsL;
 		*rmsR = dsp_.meter.rmsR;
 	}
+	const AeDspState* LiveDsp() { return &dsp_; }
 
 	OBJ_METHODS(AePlugin, SingleComponentEffect)
 	REFCOUNT_METHODS(SingleComponentEffect)
@@ -4505,6 +4600,10 @@ public:
 			state_->params.editEnd = &AeEdEnd;
 			state_->params.spectrumBands = &AeEdSpectrum;
 			state_->params.levels = &AeEdLevels;
+			state_->params.liveDsp = [](void* ctx) -> const AeDspState* {
+				auto* p = static_cast<AePlugin*>(ctx);
+				return p ? p->LiveDsp() : nullptr;
+			};
 			state_->params.assetPath = &AeAssetPathImpl;
 			state_->params.ctx = controller_;
 		}
@@ -4855,6 +4954,9 @@ public:
 		state_->params.editEnd = &AeAaxEdEnd;
 		state_->params.levels = &AeAaxEdLevels;
 		state_->params.spectrumBands = &AeAaxEdSpectrum;
+		state_->params.liveDsp = [](void*) -> const AeDspState* {
+			return sAeAaxActiveDsp;
+		};
 		state_->params.assetPath = &AeAssetPathImpl;
 		state_->params.ctx = this;
 	}
@@ -5534,6 +5636,14 @@ inline int AeAuEdSpectrum(void* ctx, float* outDb, int maxBands) {
 	st->params.setValue = &AeAuEdSetValue;
 	st->params.levels = &AeAuEdLevels;
 	st->params.spectrumBands = &AeAuEdSpectrum;
+	st->params.liveDsp = [](void* ctx) -> const AeDspState* {
+		auto* c = static_cast<AeAuViewCtx*>(ctx);
+		if (c && c->au) {
+			auto it = sAeAuDspStates.find(c->au);
+			if (it != sAeAuDspStates.end()) return it->second;
+		}
+		return nullptr;
+	};
 	st->params.assetPath = &AeAssetPathImpl;
 	st->params.ctx = ctx;
 	self = [super initWithFrame:NSMakeRect(0, 0, st->width, st->height)
@@ -6102,6 +6212,9 @@ int AeRunInteractive() {
 	editor->params.setValue = &AeLiveSet;
 	editor->params.spectrumBands = &AeLiveSpectrum;
 	editor->params.levels = &AeLiveLevels;
+	editor->params.liveDsp = [](void* ctx) -> const AeDspState* {
+		return static_cast<const AeDspState*>(ctx);
+	};
 	editor->params.assetPath = &AeAssetPathImpl;
 	editor->params.ctx = &engine->dsp;
 
