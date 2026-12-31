@@ -5357,14 +5357,9 @@ public:
 			// Host tempo for tempo-sync DSP (0 = unavailable).
 			mDsp.hostTempoBpm = 0.0;
 			{
-				CallHostTransportState transportState{};
-				UInt32 outSize = sizeof(transportState);
-				if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
-									 kAudioOutputUnitProperty_HostTransportState,
-									 kAudioUnitScope_Global, 0,
-									 &transportState, &outSize) == noErr &&
-					transportState.mTempo > 0.0)
-					mDsp.hostTempoBpm = transportState.mTempo;
+				Float64 tempo = 0.0;
+				if (CallHostBeatAndTempo(nullptr, &tempo) == noErr && tempo > 0.0)
+					mDsp.hostTempoBpm = tempo;
 			}
 			mDsp.sampleRate =
 				GetStreamFormat(kAudioUnitScope_Output, 0).mSampleRate;
@@ -5394,14 +5389,9 @@ public:
 			// Host tempo for tempo-sync DSP (0 = unavailable).
 			mDsp.hostTempoBpm = 0.0;
 			{
-				CallHostTransportState transportState{};
-				UInt32 outSize = sizeof(transportState);
-				if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
-									 kAudioOutputUnitProperty_HostTransportState,
-									 kAudioUnitScope_Global, 0,
-									 &transportState, &outSize) == noErr &&
-					transportState.mTempo > 0.0)
-					mDsp.hostTempoBpm = transportState.mTempo;
+				Float64 tempo = 0.0;
+				if (CallHostBeatAndTempo(nullptr, &tempo) == noErr && tempo > 0.0)
+					mDsp.hostTempoBpm = tempo;
 			}
 			mDsp.sampleRate =
 				GetOutputElement()->GetStreamFormat().mSampleRate;
@@ -5568,14 +5558,9 @@ public:
 		// Host tempo for tempo-sync DSP (0 = unavailable).
 		mDsp.hostTempoBpm = 0.0;
 		{
-			CallHostTransportState transportState{};
-			UInt32 outSize = sizeof(transportState);
-			if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
-								 kAudioOutputUnitProperty_HostTransportState,
-								 kAudioUnitScope_Global, 0,
-								 &transportState, &outSize) == noErr &&
-					transportState.mTempo > 0.0)
-				mDsp.hostTempoBpm = transportState.mTempo;
+			Float64 tempo = 0.0;
+			if (CallHostBeatAndTempo(nullptr, &tempo) == noErr && tempo > 0.0)
+				mDsp.hostTempoBpm = tempo;
 		}
 		mDsp.sampleRate =
 			GetStreamFormat(kAudioUnitScope_Output, 0).mSampleRate;
@@ -5605,14 +5590,9 @@ public:
 		// Host tempo for tempo-sync DSP (0 = unavailable).
 		mDsp.hostTempoBpm = 0.0;
 		{
-			CallHostTransportState transportState{};
-			UInt32 outSize = sizeof(transportState);
-			if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
-								 kAudioOutputUnitProperty_HostTransportState,
-								 kAudioUnitScope_Global, 0,
-								 &transportState, &outSize) == noErr &&
-					transportState.mTempo > 0.0)
-				mDsp.hostTempoBpm = transportState.mTempo;
+			Float64 tempo = 0.0;
+			if (CallHostBeatAndTempo(nullptr, &tempo) == noErr && tempo > 0.0)
+				mDsp.hostTempoBpm = tempo;
 		}
 		mDsp.sampleRate =
 			GetOutputElement()->GetStreamFormat().mSampleRate;
