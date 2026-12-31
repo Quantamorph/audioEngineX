@@ -1298,6 +1298,100 @@ void TestAaxTemplateFixes() {
 	File::RemoveAll(dir);
 }
 
+void TestAaxBindMechanism() {
+	// Regression checks for AAX multi-instance bind mechanism: GUI posts
+	// its pointer to its algorithm instance via PostPacket, process proc
+	// registers GUI→DSP mapping, editor callbacks resolve own state.
+	Path dir = File::TempDirectory().Value().Child("ae_export_aax_bind");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	req.project.description.formats =
+		plugin::PluginFormat::Aax | plugin::PluginFormat::Clap;
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "aax-bind export ok");
+	if (r) {
+		const Path aax = dir.Child("source").Child("PluginEntry_AAX.cpp");
+		Check(File::Exists(aax), "PluginEntry_AAX.cpp exists (aax bind)");
+		if (File::Exists(aax)) {
+			auto text = File::ReadAllText(aax);
+			Check(text.HasValue(), "PluginEntry_AAX.cpp readable (aax bind)");
+			if (text) {
+				const std::string& s = text.Value().Std();
+				Check(s.find("struct AeAaxBind") != std::string::npos,
+					  "AAX bind: AeAaxBind struct defined");
+				Check(s.find("void* mGui") != std::string::npos,
+					  "AAX bind: AeAaxBind has mGui field");
+				Check(s.find("ePortBind") != std::string::npos,
+					  "AAX bind: ePortBind port defined");
+				Check(s.find("mBindP") != std::string::npos,
+					  "AAX bind: mBindP field in AeAaxContext");
+				Check(s.find("sAeAaxGuiDsp") != std::string::npos,
+					  "AAX bind: GUI→DSP map defined");
+				Check(s.find("AeAaxDspForGui") != std::string::npos,
+					  "AAX bind: AeAaxDspForGui helper defined");
+				Check(s.find("AeBindToInstance") != std::string::npos,
+					  "AAX bind: AeBindToInstance method defined");
+				Check(s.find("PostPacket(ePortBind") != std::string::npos,
+					  "AAX bind: GUI posts bind packet");
+				Check(s.find("sAeAaxGuiDsp[inst->mBindP->mGui]") !=
+						  std::string::npos,
+					  "AAX bind: process proc registers binding");
+				Check(s.find("AeAaxDspForGui(ctx)") != std::string::npos,
+					  "AAX bind: editor callbacks use AeAaxDspForGui");
+				Check(s.find("sAeAaxGuiDsp.erase(this)") !=
+						  std::string::npos,
+					  "AAX bind: GUI destructor erases binding");
+				Check(s.find("AddDataInPort(ePortBind") !=
+						  std::string::npos,
+					  "AAX bind: bind port registered in Describe");
+			}
+		}
+	}
+	File::RemoveAll(dir);
+}
+
+void TestAaxMultiDescriptor() {
+	// Regression checks for AAX multi-descriptor registration: effects
+	// with stereo output register Mono, Stereo, and Mono-to-Stereo
+	// descriptors so Pro Tools shows the right option per track type.
+	Path dir = File::TempDirectory().Value().Child("ae_export_aax_multi");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	req.project.description.formats =
+		plugin::PluginFormat::Aax | plugin::PluginFormat::Clap;
+	req.project.description.numInputs = 2;
+	req.project.description.numOutputs = 2;
+	req.project.description.isSynth = false;
+	req.project.description.midiInput = false;
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "aax-multi export ok");
+	if (r) {
+		const Path aax = dir.Child("source").Child("PluginEntry_AAX.cpp");
+		Check(File::Exists(aax), "PluginEntry_AAX.cpp exists (aax multi)");
+		if (File::Exists(aax)) {
+			auto text = File::ReadAllText(aax);
+			Check(text.HasValue(), "PluginEntry_AAX.cpp readable (aax multi)");
+			if (text) {
+				const std::string& s = text.Value().Std();
+				Check(s.find("AeAaxAddDescriptor") != std::string::npos,
+					  "AAX multi: AeAaxAddDescriptor helper defined");
+				Check(s.find("AAX_eStemFormat_Mono") != std::string::npos,
+					  "AAX multi: Mono stem format used");
+				Check(s.find("AAX_eStemFormat_Stereo") != std::string::npos,
+					  "AAX multi: Stereo stem format used");
+				Check(s.find(".mono\"") != std::string::npos,
+					  "AAX multi: Mono descriptor effect ID");
+				Check(s.find(".mono2stereo\"") != std::string::npos,
+					  "AAX multi: Mono-to-Stereo descriptor effect ID");
+				Check(s.find("DescribeAeAaxAlgorithm(compDesc, inStem, outStem)") !=
+						  std::string::npos,
+					  "AAX multi: Describe takes stem format params");
+			}
+		}
+	}
+	File::RemoveAll(dir);
+}
+
 void TestWrapperBackup() {
 	// Re-export with a hand-modified wrapper must back it up to
 	// .pre-export.bak and record it in the manifest.
@@ -1615,6 +1709,8 @@ int main() {
 	TestEditorScaffoldFixes();
 	TestDspInScaffold();
 	TestAaxTemplateFixes();
+	TestAaxBindMechanism();
+	TestAaxMultiDescriptor();
 	TestWrapperBackup();
 	TestStandaloneInteractive();
 	TestLiveDspWiring();

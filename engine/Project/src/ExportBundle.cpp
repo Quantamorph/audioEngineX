@@ -4796,6 +4796,14 @@ struct AeAaxCoefs {
 	float mValues[kNumParams > 0 ? kNumParams : 1];
 };
 
+// GUI-to-instance bind packet: the GUI posts its own pointer to its
+// algorithm instance so editor callbacks can resolve their own DSP state
+// (fixes multi-instance glitch where all editors followed the last-
+// processed instance via the sAeAaxActiveDsp global).
+struct AeAaxBind {
+	void* mGui;
+};
+
 // Algorithm context: host-provided field pointers (see Describe below).
 struct AeAaxContext {
 	int32_t* mBypassP;
@@ -4806,6 +4814,7 @@ struct AeAaxContext {
 	AAX_IMIDINode* mMidiInP;
 	AAX_IMIDINode* mTransportP;
 	float* mSampleRateP;
+	AeAaxBind* mBindP;
 };
 
 enum AeAaxPort {
@@ -4817,6 +4826,7 @@ enum AeAaxPort {
 	eFieldMidiIn = AAX_FIELD_INDEX(AeAaxContext, mMidiInP),
 	eFieldTransport = AAX_FIELD_INDEX(AeAaxContext, mTransportP),
 	eFieldSampleRate = AAX_FIELD_INDEX(AeAaxContext, mSampleRateP),
+	ePortBind = AAX_FIELD_INDEX(AeAaxContext, mBindP),
 };
 
 // Wrapper-owned DSP state: AAX data-in ports are destinations for packets
@@ -4825,6 +4835,18 @@ enum AeAaxPort {
 static std::map<AeAaxContext*, AeDspState*> sAeAaxDspStates;
 static std::mutex sAeAaxDspMutex;
 static AeDspState* sAeAaxActiveDsp = nullptr;
+
+// GUI-to-DSP binding: each GUI posts its pointer to its own algorithm
+// instance via PostPacket. The process proc registers the mapping here
+// so editor callbacks can resolve their own instance's DSP state.
+static std::map<void*, AeDspState*> sAeAaxGuiDsp;
+
+static AeDspState* AeAaxDspForGui(void* gui) {
+	std::lock_guard<std::mutex> lock(sAeAaxDspMutex);
+	auto it = sAeAaxGuiDsp.find(gui);
+	if (it != sAeAaxGuiDsp.end()) return it->second;
+	return sAeAaxActiveDsp; // fallback until first bind lands
+}
 
 static AeDspState* AeAaxGetDspState(AeAaxContext* inst) {
 	std::lock_guard<std::mutex> lock(sAeAaxDspMutex);
@@ -4842,7 +4864,16 @@ static void AeAaxReleaseDspState(AeAaxContext* inst) {
 	std::lock_guard<std::mutex> lock(sAeAaxDspMutex);
 	auto it = sAeAaxDspStates.find(inst);
 	if (it != sAeAaxDspStates.end()) {
-		delete it->second;
+		AeDspState* state = it->second;
+		// Erase GUI bindings pointing at this state BEFORE delete
+		// (prevents dangling pointers in sAeAaxGuiDsp).
+		for (auto git = sAeAaxGuiDsp.begin(); git != sAeAaxGuiDsp.end();) {
+			if (git->second == state)
+				git = sAeAaxGuiDsp.erase(git);
+			else
+				++git;
+		}
+		delete state;
 		sAeAaxDspStates.erase(it);
 	}
 	if (sAeAaxActiveDsp && sAeAaxDspStates.find(inst) == sAeAaxDspStates.end()) {
@@ -4876,6 +4907,11 @@ void AAX_CALLBACK AeAaxProcess(AeAaxContext* const inInstancesBegin[],
 		if (!dspP) continue;
 		AeDspState& dsp = *dspP;
 		sAeAaxActiveDsp = dspP;
+		// Register GUI binding if the GUI posted its pointer.
+		if (inst->mBindP && inst->mBindP->mGui) {
+			std::lock_guard<std::mutex> lock(sAeAaxDspMutex);
+			sAeAaxGuiDsp[inst->mBindP->mGui] = dspP;
+		}
 		const int32_t numSamples = inst->mBufferSizeP ? *inst->mBufferSizeP : 0;
 		// Sync host state into scaffold DSP state.
 		dsp.bypass = inst->mBypassP ? (*inst->mBypassP != 0) : false;
@@ -4988,11 +5024,25 @@ public:
 	AeAaxGUI() = default;
 	~AeAaxGUI() AAX_OVERRIDE {
 		DeleteViewContainer();
+		// Erase GUI binding before destruction (prevents dangling pointer).
+		{
+			std::lock_guard<std::mutex> lock(sAeAaxDspMutex);
+			sAeAaxGuiDsp.erase(this);
+		}
 		delete state_;
 	}
 
 	static AAX_IEffectGUI* AAX_CALLBACK Create() {
 		return new AeAaxGUI();
+	}
+
+	// Post this GUI's pointer to its algorithm instance so the process
+	// proc can register the GUI→DSP mapping (multi-instance fix).
+	void AeBindToInstance() {
+		if (AAX_IController* ctrl = GetController()) {
+			AeAaxBind bind{this};
+			ctrl->PostPacket(ePortBind, &bind, sizeof(bind));
+		}
 	}
 
 	void CreateViewContents() AAX_OVERRIDE {
@@ -5009,8 +5059,8 @@ public:
 		state_->params.editEnd = &AeAaxEdEnd;
 		state_->params.levels = &AeAaxEdLevels;
 		state_->params.spectrumBands = &AeAaxEdSpectrum;
-		state_->params.liveDsp = [](void*) -> const AeDspState* {
-			return sAeAaxActiveDsp;
+		state_->params.liveDsp = [](void* ctx) -> const AeDspState* {
+			return AeAaxDspForGui(ctx);
 		};
 		state_->params.assetPath = &AeAssetPathImpl;
 		state_->params.ctx = this;
@@ -5021,6 +5071,7 @@ public:
 		if (!state_) CreateViewContents();
 		if (state_ && AeEditorCreateWindow(*state_, GetViewContainerPtr()))
 			AeEditorShowWindow(*state_, true);
+		AeBindToInstance();
 #endif
 	}
 
@@ -5041,6 +5092,7 @@ public:
 
 	AAX_Result ParameterUpdated(AAX_CParamID) AAX_OVERRIDE {
 		if (state_) AeEditorRequestPaint(*state_);
+		AeBindToInstance();
 		return AAX_SUCCESS;
 	}
 
@@ -5052,7 +5104,7 @@ private:
 	static double AeAaxEdValue(void* ctx, uint32_t i) {
 		if (i >= kNumParams) return 0.0;
 		double out;
-		if (AeEditorValueOverride(sAeAaxActiveDsp, i, out)) return out;
+		if (AeEditorValueOverride(AeAaxDspForGui(ctx), i, out)) return out;
 		auto* gui = static_cast<AeAaxGUI*>(ctx);
 		if (gui) {
 			if (AAX_IEffectParameters* ep = gui->GetEffectParameters()) {
@@ -5107,24 +5159,24 @@ private:
 	}
 	static void AeAaxEdLevels(void* ctx, float* peakL, float* peakR,
 							  float* rmsL, float* rmsR) {
-		(void)ctx;
-		if (sAeAaxActiveDsp) {
-			sAeAaxActiveDsp->meter.Process();
-			*peakL = sAeAaxActiveDsp->meter.peakL;
-			*peakR = sAeAaxActiveDsp->meter.peakR;
-			*rmsL = sAeAaxActiveDsp->meter.rmsL;
-			*rmsR = sAeAaxActiveDsp->meter.rmsR;
+		AeDspState* dsp = AeAaxDspForGui(ctx);
+		if (dsp) {
+			dsp->meter.Process();
+			*peakL = dsp->meter.peakL;
+			*peakR = dsp->meter.peakR;
+			*rmsL = dsp->meter.rmsL;
+			*rmsR = dsp->meter.rmsR;
 		} else {
 			*peakL = *peakR = *rmsL = *rmsR = 0.0f;
 		}
 	}
 	static int AeAaxEdSpectrum(void* ctx, float* outDb, int maxBands) {
-		(void)ctx;
+		AeDspState* dsp = AeAaxDspForGui(ctx);
 		const int bands = maxBands < 48 ? maxBands : 48;
-		if (sAeAaxActiveDsp) {
-			sAeAaxActiveDsp->analyzer.Process();
+		if (dsp) {
+			dsp->analyzer.Process();
 			for (int i = 0; i < bands; ++i)
-				outDb[i] = sAeAaxActiveDsp->analyzer.BandLevelDb(i, bands);
+				outDb[i] = dsp->analyzer.BandLevelDb(i, bands);
 		} else {
 			for (int i = 0; i < bands; ++i) outDb[i] = -90.0f;
 		}
@@ -5134,13 +5186,15 @@ private:
 	AeEditorState* state_ = nullptr;
 };
 
-void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc) {
+void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc,
+							AAX_EStemFormat inStem, AAX_EStemFormat outStem) {
 	AAX_CheckedResult err;
 	err = outDesc->AddAudioIn(eFieldAudioIn);
 	err = outDesc->AddAudioOut(eFieldAudioOut);
 	err = outDesc->AddAudioBufferLength(eFieldBufferSize);
 	err = outDesc->AddDataInPort(ePortBypass, sizeof(int32_t));
 	err = outDesc->AddDataInPort(ePortCoefs, sizeof(AeAaxCoefs));
+	err = outDesc->AddDataInPort(ePortBind, sizeof(AeAaxBind));
 	err = outDesc->AddSampleRate(eFieldSampleRate);
 	if (kIsSynth || kMidiInput) {
 		err = outDesc->AddMIDINode(eFieldMidiIn, AAX_eMIDINodeType_LocalInput,
@@ -5157,48 +5211,58 @@ void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc) {
 	err = properties->AddProperty(AAX_eProperty_ProductID, kAaxProductId);
 	err = properties->AddProperty(AAX_eProperty_CanBypass, true);
 	err = properties->AddProperty(AAX_eProperty_UsesTransport, true);
-	err = properties->AddProperty(AAX_eProperty_InputStemFormat, @@AAX_STEM_IN@@);
-	err = properties->AddProperty(AAX_eProperty_OutputStemFormat, @@AAX_STEM_OUT@@);
+	err = properties->AddProperty(AAX_eProperty_InputStemFormat, inStem);
+	err = properties->AddProperty(AAX_eProperty_OutputStemFormat, outStem);
 	err = properties->AddProperty(AAX_eProperty_PlugInID_Native, kAaxPlugInIdNative);
 	err = properties->AddProperty(AAX_eProperty_PlugInID_AudioSuite, kAaxPlugInIdAudioSuite);
 	err = outDesc->AddProcessProc_Native(AeAaxProcess, properties, AeAaxInstanceInit);
+}
+
+// Register one effect descriptor with the given stem formats.
+// Each descriptor gets its own PlugInID so Pro Tools can distinguish
+// Mono vs Stereo vs Mono-to-Stereo configurations.
+static AAX_Result AeAaxAddDescriptor(AAX_ICollection* outCollection,
+									 const char* effectId,
+									 AAX_EStemFormat inStem,
+									 AAX_EStemFormat outStem) {
+	AAX_CheckedResult err;
+	AAX_IEffectDescriptor* const plugInDescriptor = outCollection->NewDescriptor();
+	if (!plugInDescriptor) return AAX_ERROR_NULL_OBJECT;
+
+	err = plugInDescriptor->AddName(kPluginName);
+@@AAX_NAMES@@	err = plugInDescriptor->AddCategory(@@AAX_CATEGORY@@);
+
+	AAX_IComponentDescriptor* const compDesc =
+		plugInDescriptor->NewComponentDescriptor();
+	if (!compDesc) {
+		err = AAX_ERROR_NULL_OBJECT;
+	} else {
+		err = compDesc->Clear();
+		DescribeAeAaxAlgorithm(compDesc, inStem, outStem);
+		err = plugInDescriptor->AddComponent(compDesc);
+	}
+
+	err = plugInDescriptor->AddProcPtr(
+		reinterpret_cast<void*>(AeAaxParameters::Create),
+		kAAX_ProcPtrID_Create_EffectParameters);
+#if !defined(__linux__)
+	// Custom editor GUI (Windows/macOS); Linux hosts fall back to
+	// the generic page-table GUI.
+	err = plugInDescriptor->AddProcPtr(
+		reinterpret_cast<void*>(&AeAaxGUI::Create),
+		kAAX_ProcPtrID_Create_EffectGUI);
+#endif
+	err = plugInDescriptor->AddResourceInfo(AAX_eResourceType_PageTable,
+											"@@AAX_PAGES@@");
+	err = outCollection->AddEffect(effectId, plugInDescriptor);
+	return err;
 }
 
 } // namespace
 
 AAX_Result GetEffectDescriptions(AAX_ICollection* outCollection) {
 	AAX_CheckedResult err;
-	AAX_IEffectDescriptor* const plugInDescriptor = outCollection->NewDescriptor();
-	if (plugInDescriptor) {
-		err = plugInDescriptor->AddName(kPluginName);
-@@AAX_NAMES@@		err = plugInDescriptor->AddCategory(@@AAX_CATEGORY@@);
-
-		AAX_IComponentDescriptor* const compDesc =
-			plugInDescriptor->NewComponentDescriptor();
-		if (!compDesc) {
-			err = AAX_ERROR_NULL_OBJECT;
-		} else {
-			err = compDesc->Clear();
-			DescribeAeAaxAlgorithm(compDesc);
-			err = plugInDescriptor->AddComponent(compDesc);
-		}
-
-		err = plugInDescriptor->AddProcPtr(
-			reinterpret_cast<void*>(AeAaxParameters::Create),
-			kAAX_ProcPtrID_Create_EffectParameters);
-#if !defined(__linux__)
-		// Custom editor GUI (Windows/macOS); Linux hosts fall back to
-		// the generic page-table GUI.
-		err = plugInDescriptor->AddProcPtr(
-			reinterpret_cast<void*>(&AeAaxGUI::Create),
-			kAAX_ProcPtrID_Create_EffectGUI);
-#endif
-		err = plugInDescriptor->AddResourceInfo(AAX_eResourceType_PageTable,
-												"@@AAX_PAGES@@");
-		err = outCollection->AddEffect(kPluginId, plugInDescriptor);
-	} else {
-		err = AAX_ERROR_NULL_OBJECT;
-	}
+@@AAX_DESCRIPTORS@@
 	err = outCollection->SetManufacturerName(kPluginVendor);
 	err = outCollection->AddPackageName(kPluginName);
 	err = outCollection->SetPackageVersion(@@AAX_PACKAGE_VERSION@@);
@@ -6736,8 +6800,29 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
 	ReplaceAll(s, "@@AAX_PLUGIN_ID@@", hexId(aaxNativeId));
 	ReplaceAll(s, "@@AAX_PLUGIN_ID_AS@@", hexId(AaxAudioSuiteId(aaxNativeId)));
 	ReplaceAll(s, "@@AAX_CATEGORY@@", AaxCategoryExpr(d));
-	ReplaceAll(s, "@@AAX_STEM_IN@@", AaxStemFormatExpr(d.numInputs));
-	ReplaceAll(s, "@@AAX_STEM_OUT@@", AaxStemFormatExpr(d.numOutputs));
+	// Generate AAX descriptor registrations. Effects with stereo output
+	// get 3 descriptors (Mono, Stereo, Mono-to-Stereo) so Pro Tools shows
+	// the right option for each track type. Synths and other configs get
+	// a single descriptor matching numInputs/numOutputs.
+	{
+		std::string descriptors;
+		const std::string baseId = EscapeCppString(d.name.Std());
+		if (!d.isSynth && !d.midiInput && d.numOutputs >= 2) {
+			// Effect with stereo output: register Mono, Stereo, Mono-to-Stereo.
+			descriptors += "\terr = AeAaxAddDescriptor(outCollection, \"" + baseId +
+						   ".mono\", AAX_eStemFormat_Mono, AAX_eStemFormat_Mono);\n";
+			descriptors += "\terr = AeAaxAddDescriptor(outCollection, \"" + baseId +
+						   "\", AAX_eStemFormat_Stereo, AAX_eStemFormat_Stereo);\n";
+			descriptors += "\terr = AeAaxAddDescriptor(outCollection, \"" + baseId +
+						   ".mono2stereo\", AAX_eStemFormat_Mono, AAX_eStemFormat_Stereo);\n";
+		} else {
+			// Single descriptor matching the configured channel counts.
+			descriptors += "\terr = AeAaxAddDescriptor(outCollection, \"" + baseId +
+						   "\", " + AaxStemFormatExpr(d.numInputs) + ", " +
+						   AaxStemFormatExpr(d.numOutputs) + ");\n";
+		}
+		ReplaceAll(s, "@@AAX_DESCRIPTORS@@", descriptors);
+	}
 	ReplaceAll(s, "@@AAX_NAMES@@", aaxNames);
 	ReplaceAll(s, "@@AAX_PAGES@@", EscapeCppString(d.name.Std() + "Pages.xml"));
 	ReplaceAll(s, "@@AAX_PACKAGE_VERSION@@", std::to_string(AaxPackageVersion(d)));
