@@ -976,6 +976,117 @@ void TestScaffoldIdentityPatch() {
 	File::RemoveAll(dir);
 }
 
+void TestScaffoldFeaturePatch() {
+	// Verify that missing scaffold feature symbols (liveDsp, hostTempoBpm,
+	// AeEditorValueOverride, peak-hold) are added to old scaffolds on re-export.
+	Path dir = File::TempDirectory().Value().Child("ae_export_feature_patch");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "feature patch test initial export ok");
+	if (!r) {
+		File::RemoveAll(dir);
+		return;
+	}
+	const Path scaffold = dir.Child("source").Child("PluginEntry.cpp");
+	Check(File::Exists(scaffold), "feature patch test scaffold exists");
+	if (!File::Exists(scaffold)) {
+		File::RemoveAll(dir);
+		return;
+	}
+	// Simulate old scaffold: remove the new feature symbols.
+	{
+		auto text = File::ReadAllText(scaffold);
+		Check(text.HasValue(), "feature patch test scaffold readable");
+		if (!text) {
+			File::RemoveAll(dir);
+			return;
+		}
+		std::string modified = text.Value().Std();
+		// Remove liveDsp callback.
+		size_t pos = modified.find("\tconst AeDspState* (*liveDsp)(void* ctx) = nullptr;");
+		if (pos != std::string::npos) {
+			size_t end = modified.find('\n', pos);
+			modified.erase(pos, end - pos + 1);
+		}
+		// Remove live[4] and hostTempoBpm from AeDspState.
+		pos = modified.find("\tstd::atomic<float> live[4]{};");
+		if (pos != std::string::npos) {
+			size_t end = modified.find('\n', pos);
+			modified.erase(pos, end - pos + 1);
+		}
+		pos = modified.find("\tstd::atomic<double> hostTempoBpm{0.0};");
+		if (pos != std::string::npos) {
+			size_t end = modified.find('\n', pos);
+			modified.erase(pos, end - pos + 1);
+		}
+		// Remove AeEditorValueOverride function.
+		pos = modified.find("inline bool AeEditorValueOverride");
+		if (pos != std::string::npos) {
+			size_t end = modified.find("\n}\n", pos);
+			if (end != std::string::npos) {
+				modified.erase(pos, end - pos + 3);
+			}
+		}
+		// Remove peak-hold structs/functions.
+		pos = modified.find("struct AePeakHoldState {");
+		if (pos != std::string::npos) {
+			size_t end = modified.find("\n}\n", pos);
+			if (end != std::string::npos) {
+				modified.erase(pos, end - pos + 3);
+			}
+		}
+		pos = modified.find("inline int64_t AeEditorNowMs()");
+		if (pos != std::string::npos) {
+			size_t end = modified.find("\n}\n", pos);
+			if (end != std::string::npos) {
+				modified.erase(pos, end - pos + 3);
+			}
+		}
+		pos = modified.find("inline void AeEditorUpdatePeakHold");
+		if (pos != std::string::npos) {
+			size_t end = modified.find("\n}\n", pos);
+			if (end != std::string::npos) {
+				modified.erase(pos, end - pos + 3);
+			}
+		}
+		// Remove peakHold member from AeEditorState.
+		pos = modified.find("\tAePeakHoldState peakHold;");
+		if (pos != std::string::npos) {
+			size_t end = modified.find('\n', pos);
+			modified.erase(pos, end - pos + 1);
+		}
+		auto wr = File::WriteAllText(scaffold, modified);
+		Check(wr.HasValue(), "feature patch test scaffold modified (old version)");
+	}
+	// Re-export: feature patch should add missing symbols back.
+	auto r2 = ExportBundle::Export(req);
+	Check(r2.HasValue(), "feature patch test re-export ok");
+	if (File::Exists(scaffold)) {
+		auto text = File::ReadAllText(scaffold);
+		Check(text.HasValue(), "feature patch test scaffold readable after re-export");
+		if (text) {
+			const std::string& s = text.Value().Std();
+			// Feature symbols should be present again.
+			Check(s.find("(*liveDsp)") != std::string::npos,
+				  "feature patch adds liveDsp callback");
+			Check(s.find("std::atomic<float> live[4]") != std::string::npos,
+				  "feature patch adds live[4] to AeDspState");
+			Check(s.find("std::atomic<double> hostTempoBpm") != std::string::npos,
+				  "feature patch adds hostTempoBpm to AeDspState");
+			Check(s.find("AeEditorValueOverride") != std::string::npos,
+				  "feature patch adds AeEditorValueOverride function");
+			Check(s.find("struct AePeakHoldState") != std::string::npos,
+				  "feature patch adds AePeakHoldState struct");
+			Check(s.find("AeEditorUpdatePeakHold") != std::string::npos,
+				  "feature patch adds AeEditorUpdatePeakHold function");
+			Check(s.find("AePeakHoldState peakHold;") != std::string::npos,
+				  "feature patch adds peakHold member to AeEditorState");
+		}
+	}
+	File::RemoveAll(dir);
+}
+
 void TestEditorScaffoldFixes() {
 	// Regression checks for the editor scaffold fixes (DPI scaling,
 	// text rendering, hit-testing): the generated PluginEntry.cpp must
@@ -1500,6 +1611,7 @@ int main() {
 	TestSkiaTemplate();
 	TestSplitPluginEntry();
 	TestScaffoldIdentityPatch();
+	TestScaffoldFeaturePatch();
 	TestEditorScaffoldFixes();
 	TestDspInScaffold();
 	TestAaxTemplateFixes();

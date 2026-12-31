@@ -6939,6 +6939,157 @@ std::string PatchScaffoldIdentity(const std::string& existingIn,
 	return s;
 }
 
+// Patch in missing scaffold feature symbols that new wrappers reference.
+// Old scaffolds (pre-v1.1.17) lack liveDsp, hostTempoBpm, AeEditorValueOverride,
+// and peak-hold. New wrappers call these, so we add them if missing.
+// This is safe: only adds symbols that don't exist, never modifies existing code.
+std::string PatchScaffoldFeatures(const std::string& existingIn) {
+	std::string s = NormalizeLineEndings(existingIn);
+
+	// 1. Add liveDsp callback to AeEditorParams if missing.
+	if (s.find("(*liveDsp)") == std::string::npos) {
+		// Find the levels callback and add liveDsp after it.
+		size_t levelsPos = s.find("void (*levels)(void* ctx, float* peakL, float* peakR, float* rmsL,");
+		if (levelsPos != std::string::npos) {
+			size_t endPos = s.find("= nullptr;", levelsPos);
+			if (endPos != std::string::npos) {
+				endPos += 10; // past "= nullptr;"
+				std::string liveDspCode = "\n\t// liveDsp returns THIS instance's AeDspState for per-instance live\n"
+					"\t// animation values (needle phase, custom meters). Multi-instance\n"
+					"\t// safe: each editor reads its own instance, never shared globals.\n"
+					"\t// Optional; null = no per-instance live state.\n"
+					"\tconst AeDspState* (*liveDsp)(void* ctx) = nullptr;";
+				s.insert(endPos, liveDspCode);
+			}
+		}
+	}
+
+	// 2. Add live[4] and hostTempoBpm to AeDspState if missing.
+	if (s.find("std::atomic<float> live[4]") == std::string::npos) {
+		// Find AeDspState struct and add live[4] before the closing brace.
+		size_t dspPos = s.find("struct AeDspState {");
+		if (dspPos != std::string::npos) {
+			size_t endPos = s.find("\n};", dspPos);
+			if (endPos != std::string::npos) {
+				std::string liveCode = "\n\t// Per-instance live animation values: user DSP writes these in\n"
+					"\t// AeProcessAudio(), the editor reads them via\n"
+					"\t// AeEditorParams::liveDsp. Multi-instance safe (no shared\n"
+					"\t// globals). Add your own named atomics here if you need more.\n"
+					"\tstd::atomic<float> live[4]{};";
+				s.insert(endPos, liveCode);
+			}
+		}
+	}
+
+	if (s.find("std::atomic<double> hostTempoBpm") == std::string::npos) {
+		// Find AeDspState struct and add hostTempoBpm before the closing brace.
+		size_t dspPos = s.find("struct AeDspState {");
+		if (dspPos != std::string::npos) {
+			size_t endPos = s.find("\n};", dspPos);
+			if (endPos != std::string::npos) {
+				std::string tempoCode = "\n\t// Host tempo in BPM, filled by wrappers every block from the host\n"
+					"\t// transport (VST3 process context, CLAP transport, AAX transport\n"
+					"\t// node, AU transport state). 0 = unavailable. Tempo-sync DSP\n"
+					"\t// reads this; the editor value override below makes displays\n"
+					"\t// follow the host.\n"
+					"\tstd::atomic<double> hostTempoBpm{0.0};";
+				s.insert(endPos, tempoCode);
+			}
+		}
+	}
+
+	// 3. Add AeEditorValueOverride function if missing.
+	if (s.find("AeEditorValueOverride") == std::string::npos) {
+		// Find AeDspState closing brace and add function after it.
+		size_t dspPos = s.find("struct AeDspState {");
+		if (dspPos != std::string::npos) {
+			size_t endPos = s.find("\n};", dspPos);
+			if (endPos != std::string::npos) {
+				endPos += 3; // past "\n};"
+				std::string overrideCode = "\n\n// Optional editor value override: return true + out if the editor\n"
+					"// should display a DSP-side value instead of the host parameter\n"
+					"// (e.g. tempo-synced BPM while sync is on). Override in your\n"
+					"// scaffold (preserved across re-exports); wrappers call this in\n"
+					"// their value callbacks. Default: no override.\n"
+					"inline bool AeEditorValueOverride(const AeDspState* /*dsp*/, uint32_t /*param*/,\n"
+					"\t\t\t\t\t\t\t   double& /*out*/) {\n"
+					"\treturn false;\n"
+					"}";
+				s.insert(endPos, overrideCode);
+			}
+		}
+	}
+
+	// 4. Add peak-hold structs/functions if missing.
+	if (s.find("struct AePeakHoldState") == std::string::npos) {
+		// Find PaintAeEditor function and add peak-hold before it.
+		size_t paintPos = s.find("void PaintAeEditor(");
+		if (paintPos != std::string::npos) {
+			// Find the start of the line containing PaintAeEditor.
+			size_t lineStart = s.rfind('\n', paintPos);
+			if (lineStart != std::string::npos) {
+				lineStart += 1;
+				std::string peakHoldCode = "// Peak-hold ballistics for the L/R meters: hold the peak for 1 s, then\n"
+					"// fall at 20 dB/s. State lives in AeEditorState (per editor), never in\n"
+					"// globals, so multiple editors never fight over one hold value.\n"
+					"struct AePeakHoldState {\n"
+					"\tfloat holdDbL = -60.0f;\n"
+					"\tfloat holdDbR = -60.0f;\n"
+					"\tint64_t peakMsL = 0;\n"
+					"\tint64_t peakMsR = 0;\n"
+					"\tint64_t lastMs = 0;\n"
+					"};\n"
+					"\n"
+					"inline int64_t AeEditorNowMs() {\n"
+					"\treturn std::chrono::duration_cast<std::chrono::milliseconds>(\n"
+					"\t\t\t   std::chrono::steady_clock::now().time_since_epoch())\n"
+					"\t\t.count();\n"
+					"}\n"
+					"\n"
+					"inline void AeEditorUpdatePeakHold(AePeakHoldState& s, float peakL,\n"
+					"\t\t\t\t\t\t\t   float peakR) {\n"
+					"\tconst int64_t nowMs = AeEditorNowMs();\n"
+					"\tauto dbOf = [](float v) {\n"
+					"\t\tconst float db = v > 1.0e-4f ? 20.0f * std::log10(v) : -60.0f;\n"
+					"\t\treturn db < -60.0f ? -60.0f : db;\n"
+					"\t};\n"
+					"\tauto update = [&](float& holdDb, int64_t& peakMs, float peak) {\n"
+					"\t\tconst float db = dbOf(peak);\n"
+					"\t\tif (db > holdDb) {\n"
+					"\t\t\tholdDb = db;\n"
+					"\t\t\tpeakMs = nowMs;\n"
+					"\t\t} else if (nowMs - peakMs > 1000) {\n"
+					"\t\t\tholdDb -= static_cast<float>(nowMs - s.lastMs) * 0.02f;\n"
+					"\t\t\tif (holdDb < db) holdDb = db;\n"
+					"\t\t\tif (holdDb < -60.0f) holdDb = -60.0f;\n"
+					"\t\t}\n"
+					"\t};\n"
+					"\tupdate(s.holdDbL, s.peakMsL, peakL);\n"
+					"\tupdate(s.holdDbR, s.peakMsR, peakR);\n"
+					"\ts.lastMs = nowMs;\n"
+					"}\n"
+					"\n";
+				s.insert(lineStart, peakHoldCode);
+			}
+		}
+	}
+
+	// 5. Add peakHold member to AeEditorState if missing.
+	if (s.find("AePeakHoldState peakHold;") == std::string::npos) {
+		// Find AeEditorState struct and add peakHold member.
+		size_t statePos = s.find("struct AeEditorState {");
+		if (statePos != std::string::npos) {
+			size_t endPos = s.find("\n};", statePos);
+			if (endPos != std::string::npos) {
+				std::string memberCode = "\n\tAePeakHoldState peakHold;";
+				s.insert(endPos, memberCode);
+			}
+		}
+	}
+
+	return s;
+}
+
 // Generate a format wrapper file that includes the scaffold.
 String FormatWrapperSource(const std::string& formatSection, const std::string& formatName) {
 	std::string s;
@@ -7160,6 +7311,9 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& reqIn) {
 	// kNumInputs/Outputs, kIsSynth/kMidiInput) are patched to match the
 	// current Plugin Setup, so changing Unique Id, Bundle Id, Website,
 	// Channels & MIDI, etc. propagates without touching DSP/editor/params.
+	// Feature patch: missing scaffold symbols (liveDsp, hostTempoBpm,
+	// AeEditorValueOverride, peak-hold) are added if absent, so old
+	// scaffolds work with new wrappers.
 	{
 		const std::string fullSource = PluginEntrySource(req).Std();
 		const std::string scaffold = ExtractScaffold(fullSource).Std();
@@ -7177,13 +7331,14 @@ Result<ExportManifest> ExportBundle::Export(const ExportRequest& reqIn) {
 				const std::string scaffoldBase = isOldLayout
 											 ? ExtractScaffold(existing).Std()
 											 : existing;
-				const std::string patched = PatchScaffoldIdentity(scaffoldBase, req);
+				const std::string patchedIdentity = PatchScaffoldIdentity(scaffoldBase, req);
+				const std::string patched = PatchScaffoldFeatures(patchedIdentity);
 				if (isOldLayout || patched != scaffoldBase) {
 					if (auto wr = File::WriteAllText(m.pluginSourceFile, patched);
 						!wr)
 						return Error(wr.Error());
 				}
-				// Else: scaffold-only with no identity change - leave untouched
+				// Else: scaffold-only with no identity/feature change - leave untouched
 				// (preserves CRLF and timestamp).
 			}
 		}
