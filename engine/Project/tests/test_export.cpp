@@ -1383,9 +1383,12 @@ void TestAaxMultiDescriptor() {
 					  "AAX multi: Mono descriptor effect ID");
 				Check(s.find(".mono2stereo\"") != std::string::npos,
 					  "AAX multi: Mono-to-Stereo descriptor effect ID");
-				Check(s.find("DescribeAeAaxAlgorithm(compDesc, inStem, outStem)") !=
+				Check(s.find("DescribeAeAaxAlgorithm(compDesc, inStem, outStem, plugInIdNative, plugInIdAudioSuite)") !=
 						  std::string::npos,
-					  "AAX multi: Describe takes stem format params");
+					  "AAX multi: Describe takes stem format and PlugInID params");
+				Check(s.find("AeAaxAddDescriptor(outCollection,") != std::string::npos &&
+					  s.find("plugInIdNative") != std::string::npos,
+					  "AAX multi: AddDescriptor takes PlugInID params");
 			}
 		}
 	}

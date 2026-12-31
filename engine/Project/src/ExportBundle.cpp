@@ -4947,6 +4947,9 @@ void AAX_CALLBACK AeAaxProcess(AeAaxContext* const inInstancesBegin[],
 			}
 		}
 		// Delegate to scaffold DSP.
+		// Note: The AAX SDK allocates the pointer arrays with kNumOutputs/kNumInputs
+		// elements (the maximum), initializing unused entries to nullptr for
+		// Mono descriptors. AeProcessAudio handles nullptr channels safely.
 		const float* inPtrs[64] = {};
 		float* outPtrs[64] = {};
 		for (uint32_t ch = 0; ch < kNumOutputs && ch < 64; ++ch) {
@@ -5187,7 +5190,8 @@ private:
 };
 
 void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc,
-							AAX_EStemFormat inStem, AAX_EStemFormat outStem) {
+							AAX_EStemFormat inStem, AAX_EStemFormat outStem,
+							AAX_CTypeID plugInIdNative, AAX_CTypeID plugInIdAudioSuite) {
 	AAX_CheckedResult err;
 	err = outDesc->AddAudioIn(eFieldAudioIn);
 	err = outDesc->AddAudioOut(eFieldAudioOut);
@@ -5213,8 +5217,8 @@ void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc,
 	err = properties->AddProperty(AAX_eProperty_UsesTransport, true);
 	err = properties->AddProperty(AAX_eProperty_InputStemFormat, inStem);
 	err = properties->AddProperty(AAX_eProperty_OutputStemFormat, outStem);
-	err = properties->AddProperty(AAX_eProperty_PlugInID_Native, kAaxPlugInIdNative);
-	err = properties->AddProperty(AAX_eProperty_PlugInID_AudioSuite, kAaxPlugInIdAudioSuite);
+	err = properties->AddProperty(AAX_eProperty_PlugInID_Native, plugInIdNative);
+	err = properties->AddProperty(AAX_eProperty_PlugInID_AudioSuite, plugInIdAudioSuite);
 	err = outDesc->AddProcessProc_Native(AeAaxProcess, properties, AeAaxInstanceInit);
 }
 
@@ -5224,7 +5228,9 @@ void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc,
 static AAX_Result AeAaxAddDescriptor(AAX_ICollection* outCollection,
 									 const char* effectId,
 									 AAX_EStemFormat inStem,
-									 AAX_EStemFormat outStem) {
+									 AAX_EStemFormat outStem,
+									 AAX_CTypeID plugInIdNative,
+									 AAX_CTypeID plugInIdAudioSuite) {
 	AAX_CheckedResult err;
 	AAX_IEffectDescriptor* const plugInDescriptor = outCollection->NewDescriptor();
 	if (!plugInDescriptor) return AAX_ERROR_NULL_OBJECT;
@@ -5238,7 +5244,7 @@ static AAX_Result AeAaxAddDescriptor(AAX_ICollection* outCollection,
 		err = AAX_ERROR_NULL_OBJECT;
 	} else {
 		err = compDesc->Clear();
-		DescribeAeAaxAlgorithm(compDesc, inStem, outStem);
+		DescribeAeAaxAlgorithm(compDesc, inStem, outStem, plugInIdNative, plugInIdAudioSuite);
 		err = plugInDescriptor->AddComponent(compDesc);
 	}
 
@@ -6804,22 +6810,30 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
 	// get 3 descriptors (Mono, Stereo, Mono-to-Stereo) so Pro Tools shows
 	// the right option for each track type. Synths and other configs get
 	// a single descriptor matching numInputs/numOutputs.
+	// Each descriptor gets distinct PlugInIDs (Pro Tools keys by PlugInID).
 	{
 		std::string descriptors;
 		const std::string baseId = EscapeCppString(d.name.Std());
 		if (!d.isSynth && !d.midiInput && d.numOutputs >= 2) {
 			// Effect with stereo output: register Mono, Stereo, Mono-to-Stereo.
+			// Distinct PlugInIDs: Mono (last byte 'M'), Stereo (base), Mono2Stereo (last byte '2').
+			const u32 monoNative = (aaxNativeId & 0xFFFFFF00u) | static_cast<u32>('M');
+			const u32 mono2StereoNative = (aaxNativeId & 0xFFFFFF00u) | static_cast<u32>('2');
 			descriptors += "\terr = AeAaxAddDescriptor(outCollection, \"" + baseId +
-						   ".mono\", AAX_eStemFormat_Mono, AAX_eStemFormat_Mono);\n";
+						   ".mono\", AAX_eStemFormat_Mono, AAX_eStemFormat_Mono, " +
+						   hexId(monoNative) + ", " + hexId(AaxAudioSuiteId(monoNative)) + ");\n";
 			descriptors += "\terr = AeAaxAddDescriptor(outCollection, \"" + baseId +
-						   "\", AAX_eStemFormat_Stereo, AAX_eStemFormat_Stereo);\n";
+						   "\", AAX_eStemFormat_Stereo, AAX_eStemFormat_Stereo, " +
+						   hexId(aaxNativeId) + ", " + hexId(AaxAudioSuiteId(aaxNativeId)) + ");\n";
 			descriptors += "\terr = AeAaxAddDescriptor(outCollection, \"" + baseId +
-						   ".mono2stereo\", AAX_eStemFormat_Mono, AAX_eStemFormat_Stereo);\n";
+						   ".mono2stereo\", AAX_eStemFormat_Mono, AAX_eStemFormat_Stereo, " +
+						   hexId(mono2StereoNative) + ", " + hexId(AaxAudioSuiteId(mono2StereoNative)) + ");\n";
 		} else {
 			// Single descriptor matching the configured channel counts.
 			descriptors += "\terr = AeAaxAddDescriptor(outCollection, \"" + baseId +
 						   "\", " + AaxStemFormatExpr(d.numInputs) + ", " +
-						   AaxStemFormatExpr(d.numOutputs) + ");\n";
+						   AaxStemFormatExpr(d.numOutputs) + ", " +
+						   hexId(aaxNativeId) + ", " + hexId(AaxAudioSuiteId(aaxNativeId)) + ");\n";
 		}
 		ReplaceAll(s, "@@AAX_DESCRIPTORS@@", descriptors);
 	}
@@ -7050,7 +7064,8 @@ std::string PatchScaffoldFeatures(const std::string& existingIn) {
 	}
 
 	// 2. Add live[4] and hostTempoBpm to AeDspState if missing.
-	if (s.find("std::atomic<float> live[4]") == std::string::npos) {
+	// Check for any live[ field (atomic or not) to avoid duplicates.
+	if (s.find("live[4]") == std::string::npos && s.find("live[") == std::string::npos) {
 		// Find AeDspState struct and add live[4] before the closing brace.
 		size_t dspPos = s.find("struct AeDspState {");
 		if (dspPos != std::string::npos) {
@@ -7066,7 +7081,8 @@ std::string PatchScaffoldFeatures(const std::string& existingIn) {
 		}
 	}
 
-	if (s.find("std::atomic<double> hostTempoBpm") == std::string::npos) {
+	// Check for any hostTempoBpm field (atomic or not) to avoid duplicates.
+	if (s.find("hostTempoBpm") == std::string::npos) {
 		// Find AeDspState struct and add hostTempoBpm before the closing brace.
 		size_t dspPos = s.find("struct AeDspState {");
 		if (dspPos != std::string::npos) {
