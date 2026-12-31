@@ -1312,6 +1312,112 @@ void TestStandaloneInteractive() {
 	File::RemoveAll(dir);
 }
 
+void TestHostTempoWiring() {
+	// Host tempo must be read in every wrapper into
+	// AeDspState::hostTempoBpm, and the editor value override hook
+	// must be called in every wrapper's value callback.
+	Path dir = File::TempDirectory().Value().Child("ae_export_host_tempo");
+	File::RemoveAll(dir);
+	ExportRequest req = MakeRequest(dir);
+	auto r = ExportBundle::Export(req);
+	Check(r.HasValue(), "host-tempo export ok");
+	if (r) {
+		// Scaffold: hostTempoBpm field + override hook.
+		const Path scaffold = dir.Child("source").Child("PluginEntry.cpp");
+		Check(File::Exists(scaffold), "scaffold exists");
+		if (File::Exists(scaffold)) {
+			auto text = File::ReadAllText(scaffold);
+			if (text) {
+				const std::string s = text.Value().Std();
+				Check(s.find("hostTempoBpm") != std::string::npos,
+					  "scaffold has hostTempoBpm");
+				Check(s.find("AeEditorValueOverride") != std::string::npos,
+					  "scaffold has AeEditorValueOverride hook");
+			}
+		}
+		// VST3: processContext tempo + override in EditorParamValue.
+		const Path vst3 = dir.Child("source").Child("PluginEntry_VST3.cpp");
+		if (File::Exists(vst3)) {
+			auto text = File::ReadAllText(vst3);
+			if (text) {
+				const std::string s = text.Value().Std();
+				Check(s.find("processContext->tempo") != std::string::npos,
+					  "VST3 reads processContext tempo");
+				Check(s.find("kTempoValid") != std::string::npos,
+					  "VST3 checks kTempoValid");
+				Check(s.find("AeEditorValueOverride") != std::string::npos,
+					  "VST3 calls AeEditorValueOverride");
+			}
+		}
+		// CLAP: transport tempo + override in EdValue.
+		const Path clap = dir.Child("source").Child("PluginEntry_CLAP.cpp");
+		if (File::Exists(clap)) {
+			auto text = File::ReadAllText(clap);
+			if (text) {
+				const std::string s = text.Value().Std();
+				Check(s.find("transport->tempo") != std::string::npos,
+					  "CLAP reads transport tempo");
+				Check(s.find("CLAP_TRANSPORT_HAS_TEMPO") != std::string::npos,
+					  "CLAP checks CLAP_TRANSPORT_HAS_TEMPO");
+				Check(s.find("AeEditorValueOverride") != std::string::npos,
+					  "CLAP calls AeEditorValueOverride");
+			}
+		}
+		// AAX: Transport node + UsesTransport + GetCurrentTempo + override.
+		const Path aax = dir.Child("source").Child("PluginEntry_AAX.cpp");
+		if (File::Exists(aax)) {
+			auto text = File::ReadAllText(aax);
+			if (text) {
+				const std::string s = text.Value().Std();
+				Check(s.find("AAX_eMIDINodeType_Transport") != std::string::npos,
+					  "AAX registers Transport node");
+				Check(s.find("AAX_eProperty_UsesTransport") != std::string::npos,
+					  "AAX sets UsesTransport property");
+				Check(s.find("GetCurrentTempo") != std::string::npos,
+					  "AAX reads GetCurrentTempo");
+				Check(s.find("AeEditorValueOverride") != std::string::npos,
+					  "AAX calls AeEditorValueOverride");
+			}
+		}
+		// AU: transport state + override in AeAuEdValue.
+		const Path au = dir.Child("source").Child("PluginEntry_AU.cpp");
+		if (File::Exists(au)) {
+			auto text = File::ReadAllText(au);
+			if (text) {
+				const std::string s = text.Value().Std();
+				Check(s.find("AUTransportState") != std::string::npos,
+					  "AU reads AUTransportState");
+				Check(s.find("AeEditorValueOverride") != std::string::npos,
+					  "AU calls AeEditorValueOverride");
+			}
+		}
+		// Standalone: override in AeLiveValue.
+		const Path standalone =
+			dir.Child("source").Child("PluginEntry_Standalone.cpp");
+		if (File::Exists(standalone)) {
+			auto text = File::ReadAllText(standalone);
+			if (text) {
+				const std::string s = text.Value().Std();
+				Check(s.find("AeEditorValueOverride") != std::string::npos,
+					  "Standalone calls AeEditorValueOverride");
+			}
+		}
+		// AGENTS.md must document host tempo.
+		const Path agents = dir.Child("AGENTS.md");
+		if (File::Exists(agents)) {
+			auto text = File::ReadAllText(agents);
+			if (text) {
+				const std::string s = text.Value().Std();
+				Check(s.find("hostTempoBpm") != std::string::npos,
+					  "AGENTS.md documents hostTempoBpm");
+				Check(s.find("AeEditorValueOverride") != std::string::npos,
+					  "AGENTS.md documents AeEditorValueOverride");
+			}
+		}
+	}
+	File::RemoveAll(dir);
+}
+
 void TestLiveDspWiring() {
 	// liveDsp must be wired in every wrapper, and the scaffold must
 	// provide per-instance live storage + peak-hold state.
@@ -1400,6 +1506,7 @@ int main() {
 	TestWrapperBackup();
 	TestStandaloneInteractive();
 	TestLiveDspWiring();
+	TestHostTempoWiring();
 
 	if (g_failures != 0) {
 		std::printf("%d test(s) failed\n", g_failures);

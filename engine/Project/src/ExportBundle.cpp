@@ -738,6 +738,15 @@ String AiInstructionsMd(const ExportRequest& req,
 	s += "  resolve its own instance context). Peak-hold meter state\n";
 	s += "  lives in `AeEditorState::peakHold` (per editor) - never in\n";
 	s += "  globals.\n";
+	s += "- **Host tempo** (`hostTempoBpm`): wrappers fill\n";
+	s += "  `AeDspState::hostTempoBpm` every block from the host\n";
+	s += "  transport (VST3 process context, CLAP transport, AAX\n";
+	s += "  transport node, AU transport state; 0 = unavailable).\n";
+	s += "  Tempo-sync DSP reads this in `AeProcessAudio()`. To make\n";
+	s += "  the editor display follow the host (e.g. BPM readout\n";
+	s += "  while sync is on), override `AeEditorValueOverride()`\n";
+	s += "  in the scaffold to return the DSP-side value for\n";
+	s += "  host-driven params.\n";
 	s += "- **Editor scaffold** (`PaintAeEditor`, `AeEditorCanvas`,\n";
 	s += "  `AeEditorState`): see the Editor section below.\n";
 	s += "- **CLAP entry** (`AE_FORMAT_CLAP`): descriptor, audio/note ports,\n";
@@ -3589,7 +3598,23 @@ struct AeDspState {
 	// AeEditorParams::liveDsp. Multi-instance safe (no shared
 	// globals). Add your own named atomics here if you need more.
 	std::atomic<float> live[4]{};
+	// Host tempo in BPM, filled by wrappers every block from the host
+	// transport (VST3 process context, CLAP transport, AAX transport
+	// node, AU transport state). 0 = unavailable. Tempo-sync DSP
+	// reads this; the editor value override below makes displays
+	// follow the host.
+	std::atomic<double> hostTempoBpm{0.0};
 };
+
+// Optional editor value override: return true + out if the editor
+// should display a DSP-side value instead of the host parameter
+// (e.g. tempo-synced BPM while sync is on). Override in your
+// scaffold (preserved across re-exports); wrappers call this in
+// their value callbacks. Default: no override.
+inline bool AeEditorValueOverride(const AeDspState* /*dsp*/, uint32_t /*param*/,
+								   double& /*out*/) {
+	return false;
+}
 
 // Template DSP: first parameter = linear gain. Synths render the template
 // voice instead of the input. Replace with real DSP. Inputs/outputs are
@@ -3816,6 +3841,13 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
 	// to AeProcessAudio() (scaffold-owned DSP вЂ” see PluginEntry.cpp).
 	for (uint32_t i = 0; i < kNumParams; ++i)
 		inst->dsp.params[i] = static_cast<float>(inst->values[i]);
+	// Host tempo for tempo-sync DSP (0 = unavailable).
+	if (process->transport &&
+		(process->transport->flags & CLAP_TRANSPORT_HAS_TEMPO) &&
+		process->transport->tempo > 0.0)
+		inst->dsp.hostTempoBpm = process->transport->tempo;
+	else
+		inst->dsp.hostTempoBpm = 0.0;
 	if (process->audio_outputs_count == 0 || !process->audio_outputs[0].data32)
 		return CLAP_PROCESS_CONTINUE;
 	const clap_audio_buffer_t* out = &process->audio_outputs[0];
@@ -3995,7 +4027,10 @@ const clap_plugin_note_ports_t kNotePortsExt = { NotePortsCount, NotePortsGet };
 
 const char* EdName(void*, uint32_t i) { return kParamNames[i]; }
 double EdValue(void* ctx, uint32_t i) {
-	return static_cast<Instance*>(ctx)->values[i];
+	Instance* inst = static_cast<Instance*>(ctx);
+	double out;
+	if (AeEditorValueOverride(&inst->dsp, i, out)) return out;
+	return inst->values[i];
 }
 double EdMin(void*, uint32_t i) { return kParamMins[i]; }
 double EdMax(void*, uint32_t i) { return kParamMaxs[i]; }
@@ -4425,6 +4460,13 @@ public:
 				dsp_.params[i] =
 					static_cast<float>(p->toPlain(p->getNormalized()));
 		}
+		// Host tempo for tempo-sync DSP (0 = unavailable).
+		if (data.processContext &&
+			(data.processContext->state & ProcessContext::kTempoValid) &&
+			data.processContext->tempo > 0.0)
+			dsp_.hostTempoBpm = data.processContext->tempo;
+		else
+			dsp_.hostTempoBpm = 0.0;
 		const int32 numInCh = data.numInputs > 0 ? data.inputs[0].numChannels : 0;
 		const int32 numOutCh = data.outputs[0].numChannels;
 		const float* inPtrs[64] = {};
@@ -4468,6 +4510,8 @@ public:
 
 	const char* EditorParamName(uint32_t i) { return kParamNames[i]; }
 	double EditorParamValue(uint32_t i) {
+		double out;
+		if (AeEditorValueOverride(&dsp_, i, out)) return out;
 		auto* p = parameters.getParameter(static_cast<ParamID>(i + 1));
 		return p ? p->toPlain(p->getNormalized()) : kParamDefaults[i];
 	}
@@ -4760,6 +4804,7 @@ struct AeAaxContext {
 	float** mOutputPP;
 	int32_t* mBufferSizeP;
 	AAX_IMIDINode* mMidiInP;
+	AAX_IMIDINode* mTransportP;
 	float* mSampleRateP;
 };
 
@@ -4770,6 +4815,7 @@ enum AeAaxPort {
 	eFieldAudioOut = AAX_FIELD_INDEX(AeAaxContext, mOutputPP),
 	eFieldBufferSize = AAX_FIELD_INDEX(AeAaxContext, mBufferSizeP),
 	eFieldMidiIn = AAX_FIELD_INDEX(AeAaxContext, mMidiInP),
+	eFieldTransport = AAX_FIELD_INDEX(AeAaxContext, mTransportP),
 	eFieldSampleRate = AAX_FIELD_INDEX(AeAaxContext, mSampleRateP),
 };
 
@@ -4837,6 +4883,15 @@ void AAX_CALLBACK AeAaxProcess(AeAaxContext* const inInstancesBegin[],
 		if (inst->mCoefsP) {
 			for (uint32_t i = 0; i < kNumParams; ++i)
 				dsp.params[i] = inst->mCoefsP->mValues[i];
+		}
+		// Host tempo for tempo-sync DSP (0 = unavailable).
+		dsp.hostTempoBpm = 0.0;
+		if (inst->mTransportP) {
+			if (AAX_ITransport* transport = inst->mTransportP->GetTransport()) {
+				double bpm = 0.0;
+				if (transport->GetCurrentTempo(&bpm) == AAX_SUCCESS && bpm > 0.0)
+					dsp.hostTempoBpm = bpm;
+			}
 		}
 		// MIDI input -> scaffold synth voice (AAX Native only).
 		// Compile-time gated: on effects the MIDI node is never registered,
@@ -4996,6 +5051,8 @@ private:
 	}
 	static double AeAaxEdValue(void* ctx, uint32_t i) {
 		if (i >= kNumParams) return 0.0;
+		double out;
+		if (AeEditorValueOverride(sAeAaxActiveDsp, i, out)) return out;
 		auto* gui = static_cast<AeAaxGUI*>(ctx);
 		if (gui) {
 			if (AAX_IEffectParameters* ep = gui->GetEffectParameters()) {
@@ -5089,12 +5146,17 @@ void DescribeAeAaxAlgorithm(AAX_IComponentDescriptor* outDesc) {
 		err = outDesc->AddMIDINode(eFieldMidiIn, AAX_eMIDINodeType_LocalInput,
 								   "MIDI In", 0xFFFFu);
 	}
+	// Transport node for host tempo (inert if unused). Registered
+	// unconditionally so effects can read tempo for tempo-sync DSP.
+	err = outDesc->AddMIDINode(eFieldTransport, AAX_eMIDINodeType_Transport,
+							   "Transport", 0xFFFFu);
 
 	AAX_IPropertyMap* const properties = outDesc->NewPropertyMap();
 	if (!properties) err = AAX_ERROR_NULL_OBJECT;
 	err = properties->AddProperty(AAX_eProperty_ManufacturerID, kAaxManufacturerId);
 	err = properties->AddProperty(AAX_eProperty_ProductID, kAaxProductId);
 	err = properties->AddProperty(AAX_eProperty_CanBypass, true);
+	err = properties->AddProperty(AAX_eProperty_UsesTransport, true);
 	err = properties->AddProperty(AAX_eProperty_InputStemFormat, @@AAX_STEM_IN@@);
 	err = properties->AddProperty(AAX_eProperty_OutputStemFormat, @@AAX_STEM_OUT@@);
 	err = properties->AddProperty(AAX_eProperty_PlugInID_Native, kAaxPlugInIdNative);
@@ -5292,6 +5354,18 @@ public:
 									UInt32 inNumFrames) AE_AU_RTSAFE override {
 			for (uint32_t i = 0; i < kNumParams; ++i)
 				mDsp.params[i] = mValues[i];
+			// Host tempo for tempo-sync DSP (0 = unavailable).
+			mDsp.hostTempoBpm = 0.0;
+			{
+				AUTransportState transportState{};
+				UInt32 outSize = sizeof(transportState);
+				if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
+									 kAudioUnitProperty_AUTransportState,
+									 kAudioUnitScope_Global, 0,
+									 &transportState, &outSize) == noErr &&
+					transportState.mTempo > 0.0)
+					mDsp.hostTempoBpm = transportState.mTempo;
+			}
 			mDsp.sampleRate =
 				GetStreamFormat(kAudioUnitScope_Output, 0).mSampleRate;
 			const UInt32 numOut = outBuffer.mNumberBuffers;
@@ -5317,6 +5391,18 @@ public:
 										   UInt32 inStartIoCycle) override {
 			for (uint32_t i = 0; i < kNumParams; ++i)
 				mDsp.params[i] = mValues[i];
+			// Host tempo for tempo-sync DSP (0 = unavailable).
+			mDsp.hostTempoBpm = 0.0;
+			{
+				AUTransportState transportState{};
+				UInt32 outSize = sizeof(transportState);
+				if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
+									 kAudioUnitProperty_AUTransportState,
+									 kAudioUnitScope_Global, 0,
+									 &transportState, &outSize) == noErr &&
+					transportState.mTempo > 0.0)
+					mDsp.hostTempoBpm = transportState.mTempo;
+			}
 			mDsp.sampleRate =
 				GetOutputElement()->GetStreamFormat().mSampleRate;
 			const UInt32 numOut = outBufferList ? outBufferList->mNumberBuffers : 0;
@@ -5479,6 +5565,18 @@ public:
 								UInt32 inNumFrames) AE_AU_RTSAFE override {
 		for (uint32_t i = 0; i < kNumParams; ++i)
 			mDsp.params[i] = mValues[i];
+		// Host tempo for tempo-sync DSP (0 = unavailable).
+		mDsp.hostTempoBpm = 0.0;
+		{
+			AUTransportState transportState{};
+			UInt32 outSize = sizeof(transportState);
+			if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
+								 kAudioUnitProperty_AUTransportState,
+								 kAudioUnitScope_Global, 0,
+								 &transportState, &outSize) == noErr &&
+					transportState.mTempo > 0.0)
+				mDsp.hostTempoBpm = transportState.mTempo;
+		}
 		mDsp.sampleRate =
 			GetStreamFormat(kAudioUnitScope_Output, 0).mSampleRate;
 		const UInt32 numOut = outBuffer.mNumberBuffers;
@@ -5504,6 +5602,18 @@ public:
 									   UInt32 inStartIoCycle) override {
 		for (uint32_t i = 0; i < kNumParams; ++i)
 			mDsp.params[i] = mValues[i];
+		// Host tempo for tempo-sync DSP (0 = unavailable).
+		mDsp.hostTempoBpm = 0.0;
+		{
+			AUTransportState transportState{};
+			UInt32 outSize = sizeof(transportState);
+			if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
+								 kAudioUnitProperty_AUTransportState,
+								 kAudioUnitScope_Global, 0,
+								 &transportState, &outSize) == noErr &&
+					transportState.mTempo > 0.0)
+				mDsp.hostTempoBpm = transportState.mTempo;
+		}
 		mDsp.sampleRate =
 			GetOutputElement()->GetStreamFormat().mSampleRate;
 		const UInt32 numOut = outBufferList ? outBufferList->mNumberBuffers : 0;
@@ -5547,6 +5657,11 @@ inline double AeAuEdValue(void* ctx, uint32_t i) {
 	if (i >= kNumParams) return 0.0;
 	auto* c = static_cast<AeAuViewCtx*>(ctx);
 	if (c && c->au) {
+		double out;
+		if (auto it = sAeAuDspStates.find(c->au);
+			it != sAeAuDspStates.end() &&
+			AeEditorValueOverride(it->second, i, out))
+			return out;
 		Float32 v = 0.0f;
 		if (AudioUnitGetParameter(c->au, i + 1, kAudioUnitScope_Global, 0,
 								  &v) == noErr)
@@ -6110,7 +6225,10 @@ struct AeMidiStub {
 // Editor param accessors bound to the live AeDspState (interactive mode).
 const char* AeLiveName(void*, uint32_t i) { return kParamNames[i]; }
 double AeLiveValue(void* ctx, uint32_t i) {
-	return static_cast<double>(static_cast<AeDspState*>(ctx)->params[i]);
+	auto* dsp = static_cast<AeDspState*>(ctx);
+	double out;
+	if (AeEditorValueOverride(dsp, i, out)) return out;
+	return static_cast<double>(dsp->params[i]);
 }
 double AeLiveMin(void*, uint32_t i) { return kParamMins[i]; }
 double AeLiveMax(void*, uint32_t i) { return kParamMaxs[i]; }
