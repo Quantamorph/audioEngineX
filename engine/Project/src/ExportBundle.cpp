@@ -5357,10 +5357,10 @@ public:
 			// Host tempo for tempo-sync DSP (0 = unavailable).
 			mDsp.hostTempoBpm = 0.0;
 			{
-				HostTransportState transportState{};
+				CallHostTransportState transportState{};
 				UInt32 outSize = sizeof(transportState);
 				if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
-									 kAudioUnitProperty_HostTransportState,
+									 kAudioOutputUnitProperty_HostTransportState,
 									 kAudioUnitScope_Global, 0,
 									 &transportState, &outSize) == noErr &&
 					transportState.mTempo > 0.0)
@@ -5394,10 +5394,10 @@ public:
 			// Host tempo for tempo-sync DSP (0 = unavailable).
 			mDsp.hostTempoBpm = 0.0;
 			{
-				HostTransportState transportState{};
+				CallHostTransportState transportState{};
 				UInt32 outSize = sizeof(transportState);
 				if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
-									 kAudioUnitProperty_HostTransportState,
+									 kAudioOutputUnitProperty_HostTransportState,
 									 kAudioUnitScope_Global, 0,
 									 &transportState, &outSize) == noErr &&
 					transportState.mTempo > 0.0)
@@ -5568,10 +5568,10 @@ public:
 		// Host tempo for tempo-sync DSP (0 = unavailable).
 		mDsp.hostTempoBpm = 0.0;
 		{
-			HostTransportState transportState{};
+			CallHostTransportState transportState{};
 			UInt32 outSize = sizeof(transportState);
 			if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
-								 kAudioUnitProperty_HostTransportState,
+								 kAudioOutputUnitProperty_HostTransportState,
 								 kAudioUnitScope_Global, 0,
 								 &transportState, &outSize) == noErr &&
 					transportState.mTempo > 0.0)
@@ -5605,10 +5605,10 @@ public:
 		// Host tempo for tempo-sync DSP (0 = unavailable).
 		mDsp.hostTempoBpm = 0.0;
 		{
-			HostTransportState transportState{};
+			CallHostTransportState transportState{};
 			UInt32 outSize = sizeof(transportState);
 			if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
-								 kAudioUnitProperty_HostTransportState,
+								 kAudioOutputUnitProperty_HostTransportState,
 								 kAudioUnitScope_Global, 0,
 								 &transportState, &outSize) == noErr &&
 					transportState.mTempo > 0.0)
