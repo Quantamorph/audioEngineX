@@ -1385,8 +1385,8 @@ void TestHostTempoWiring() {
 			auto text = File::ReadAllText(au);
 			if (text) {
 				const std::string s = text.Value().Std();
-				Check(s.find("AUTransportState") != std::string::npos,
-					  "AU reads AUTransportState");
+				Check(s.find("HostTransportState") != std::string::npos,
+					  "AU reads HostTransportState");
 				Check(s.find("AeEditorValueOverride") != std::string::npos,
 					  "AU calls AeEditorValueOverride");
 			}

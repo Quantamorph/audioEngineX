@@ -1,4 +1,4 @@
-﻿// audioEngine Project - ExportBundle implementation (M10.2).
+// audioEngine Project - ExportBundle implementation (M10.2).
 //
 // Validates the design, then writes a ready-to-build project skeleton:
 //   <outputDir>/
@@ -3583,7 +3583,7 @@ inline void AeFeedAnalysis(AeSpectrumAnalyzer& analyzer, AeLevelMeter& meter,
 // All format wrappers (CLAP/VST3/AAX/AU/Standalone) are thin adapters:
 // they gather format-specific audio buffers and parameter values, then
 // call AeProcessAudio(). Customize DSP by editing AeProcessAudio() here
-// in the scaffold вЂ” it is preserved across Designer re-exports, while
+// in the scaffold — it is preserved across Designer re-exports, while
 // wrappers are regenerated from the template. Do NOT put DSP code in
 // the wrapper files (PluginEntry_*.cpp); it will be overwritten.
 struct AeDspState {
@@ -3838,7 +3838,7 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
 	Instance* inst = GetInstance(plugin);
 	ApplyParamEvents(inst, process->in_events);
 	// Sync CLAP param values into the scaffold DSP state, then delegate
-	// to AeProcessAudio() (scaffold-owned DSP вЂ” see PluginEntry.cpp).
+	// to AeProcessAudio() (scaffold-owned DSP — see PluginEntry.cpp).
 	for (uint32_t i = 0; i < kNumParams; ++i)
 		inst->dsp.params[i] = static_cast<float>(inst->values[i]);
 	// Host tempo for tempo-sync DSP (0 = unavailable).
@@ -4454,7 +4454,7 @@ public:
 			}
 		}
 		// Sync VST3 param values into the scaffold DSP state, then delegate
-		// to AeProcessAudio() (scaffold-owned DSP вЂ” see PluginEntry.cpp).
+		// to AeProcessAudio() (scaffold-owned DSP — see PluginEntry.cpp).
 		for (uint32_t i = 0; i < kNumParams; ++i) {
 			if (auto* p = parameters.getParameter(static_cast<ParamID>(i + 1)))
 				dsp_.params[i] =
@@ -5357,10 +5357,10 @@ public:
 			// Host tempo for tempo-sync DSP (0 = unavailable).
 			mDsp.hostTempoBpm = 0.0;
 			{
-				AUTransportState transportState{};
+				HostTransportState transportState{};
 				UInt32 outSize = sizeof(transportState);
 				if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
-									 kAudioUnitProperty_AUTransportState,
+									 kAudioUnitProperty_HostTransportState,
 									 kAudioUnitScope_Global, 0,
 									 &transportState, &outSize) == noErr &&
 					transportState.mTempo > 0.0)
@@ -5394,10 +5394,10 @@ public:
 			// Host tempo for tempo-sync DSP (0 = unavailable).
 			mDsp.hostTempoBpm = 0.0;
 			{
-				AUTransportState transportState{};
+				HostTransportState transportState{};
 				UInt32 outSize = sizeof(transportState);
 				if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
-									 kAudioUnitProperty_AUTransportState,
+									 kAudioUnitProperty_HostTransportState,
 									 kAudioUnitScope_Global, 0,
 									 &transportState, &outSize) == noErr &&
 					transportState.mTempo > 0.0)
@@ -5568,10 +5568,10 @@ public:
 		// Host tempo for tempo-sync DSP (0 = unavailable).
 		mDsp.hostTempoBpm = 0.0;
 		{
-			AUTransportState transportState{};
+			HostTransportState transportState{};
 			UInt32 outSize = sizeof(transportState);
 			if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
-								 kAudioUnitProperty_AUTransportState,
+								 kAudioUnitProperty_HostTransportState,
 								 kAudioUnitScope_Global, 0,
 								 &transportState, &outSize) == noErr &&
 					transportState.mTempo > 0.0)
@@ -5605,10 +5605,10 @@ public:
 		// Host tempo for tempo-sync DSP (0 = unavailable).
 		mDsp.hostTempoBpm = 0.0;
 		{
-			AUTransportState transportState{};
+			HostTransportState transportState{};
 			UInt32 outSize = sizeof(transportState);
 			if (AudioUnitGetProperty(reinterpret_cast<AudioUnit>(this),
-								 kAudioUnitProperty_AUTransportState,
+								 kAudioUnitProperty_HostTransportState,
 								 kAudioUnitScope_Global, 0,
 								 &transportState, &outSize) == noErr &&
 					transportState.mTempo > 0.0)
